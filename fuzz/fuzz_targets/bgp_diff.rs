@@ -25,15 +25,23 @@ use bgpkit_parser::models::{
 };
 use bgpkit_parser::parser::bgp::messages::parse_bgp_update_message;
 use bytes::Bytes;
-use libfuzzer_sys::fuzz_target;
+use ggrt::bgp::wire::msg_notification::{BgpError, UpdateMessageError};
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::AsPathSegmentType;
+use ggrt::bgp::wire::utils::ParserError;
 use ggrt_fuzz::{check, decode_update, hex, prefix_set, Prefix};
+use libfuzzer_sys::fuzz_target;
 use std::collections::HashSet;
+use std::net::IpAddr;
 
+/// bgpkit-parser's prefixes, without IPv4 multicast ones: we ignore those
+/// (RFC 4271 Section 6.3).
 fn kit_prefixes(list: &[NetworkPrefix]) -> HashSet<Prefix> {
     list.iter()
-        .map(|p| Prefix::from_ip(p.prefix.addr(), p.prefix.prefix_len(), p.path_id))
+        .filter(|prefix| !matches!(prefix.prefix.addr(), IpAddr::V4(addr) if addr.is_multicast()))
+        .map(|prefix| {
+            Prefix::from_ip(prefix.prefix.addr(), prefix.prefix.prefix_len(), prefix.path_id)
+        })
         .collect()
 }
 
@@ -91,6 +99,16 @@ fuzz_target!(|data: &[u8]| {
         // bgpkit-parser skips some framing errors without a warning; only
         // trust it where our own decoder also finds the layout sound.
         Err(_) if decoded.is_none() => return,
+        // Resets RFC 4271 Section 6.3 and RFC 7606 Section 5.2 require;
+        // bgpkit-parser doesn't apply them.
+        Err(ParserError::BgpError {
+            error:
+                BgpError::UpdateMessageError(
+                    UpdateMessageError::UnrecognizedWellKnownAttribute
+                    | UpdateMessageError::MalformedAttributeList,
+                ),
+            ..
+        }) => return,
         Err(err) => {
             let debug = format!("{err:?}");
             check!(
@@ -115,15 +133,14 @@ fuzz_target!(|data: &[u8]| {
     {
         kit_withdrawn.extend(kit_prefixes(&nlri.prefixes));
     }
-    let foreign = decoded.map(|d| d.foreign).unwrap_or_default();
-    let ggrt_announced: HashSet<_> = prefix_set(&ggrt.nlri_list())
-        .difference(&foreign)
-        .cloned()
-        .collect();
-    let ggrt_withdrawn: HashSet<_> = prefix_set(&ggrt.withdrawn_routes())
-        .difference(&foreign)
-        .cloned()
-        .collect();
+    // bgpkit-parser guesses ADD-PATH for an NLRI block starting with 0x00;
+    // we follow the negotiated capability.
+    let guessed = |prefixes: &HashSet<Prefix>| prefixes.iter().any(|prefix| prefix.path_id.is_some());
+    if !add_path && (guessed(&kit_announced) || guessed(&kit_withdrawn)) {
+        return;
+    }
+    let ggrt_announced = prefix_set(&ggrt.nlri_list());
+    let ggrt_withdrawn = prefix_set(&ggrt.withdrawn_routes());
     if ggrt_announced.is_empty() && !kit_announced.is_empty() {
         // ggrt treated it as withdraw; bgpkit-parser has no such notion.
         return;
