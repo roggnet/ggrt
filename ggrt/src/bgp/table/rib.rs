@@ -15,6 +15,7 @@
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::peer::PendingRoute;
 use crate::bgp::rpki::vrp::RpkiValidation;
+use crate::bgp::table::intern::intern;
 use crate::bgp::table::path_id::{BitmapPathIdAllocator, PathIdAllocator};
 use crate::bgp::table::rib_in::AdjRibIn;
 use crate::bgp::table::rib_loc::{LocRib, LocRibConfig, LocRibError};
@@ -338,11 +339,11 @@ impl<A: PathIdAllocator> Rib<A> {
             remote_path_id: None,
             stale: false,
             rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
+            attrs: intern(Arc::new(PathAttrs {
                 source: RouteSource::Local,
                 local_pref: path_attrs.local_pref.or(Some(DEFAULT_LOCAL_PREF)),
                 ..path_attrs
-            }),
+            })),
         });
         if !self.upsert_path(&key, path) {
             return Err(LocRibError::MaxLsEntriesReached {
@@ -399,7 +400,9 @@ impl<A: PathIdAllocator> Rib<A> {
         import: impl Fn(&RouteKey, &mut Path) -> bool,
     ) -> (RouteDelta, HashSet<AfiSafi>) {
         let mut over_limit = HashSet::new();
-        routes.retain(|route| match route {
+        // Routes of one UPDATE share their attributes: intern them once.
+        let mut last: Option<(Arc<PathAttrs>, Arc<PathAttrs>)> = None;
+        routes.retain_mut(|route| match route {
             PendingRoute::Withdraw((key, path_id)) => {
                 self.edit(key, Some(peer_ip), false, |dest, _| {
                     dest.remove_received(peer_ip, *path_id)
@@ -414,6 +417,19 @@ impl<A: PathIdAllocator> Rib<A> {
                 if over {
                     over_limit.insert(family);
                     return false;
+                }
+                let attrs = match &last {
+                    Some((received, shared)) if Arc::ptr_eq(received, &route_path.path.attrs) => {
+                        Arc::clone(shared)
+                    }
+                    _ => {
+                        let shared = intern(Arc::clone(&route_path.path.attrs));
+                        last = Some((Arc::clone(&route_path.path.attrs), Arc::clone(&shared)));
+                        shared
+                    }
+                };
+                if !Arc::ptr_eq(&attrs, &route_path.path.attrs) {
+                    Arc::make_mut(&mut route_path.path).attrs = attrs;
                 }
                 self.edit(&route_path.key, Some(peer_ip), true, |dest, _| {
                     dest.insert_received(peer_ip, Arc::clone(&route_path.path))
@@ -491,7 +507,11 @@ impl<A: PathIdAllocator> Rib<A> {
                     path: received,
                 }) => {
                     let mut path = (**received).clone();
-                    if !import(key, &mut path) {
+                    let accepted = import(key, &mut path);
+                    if !Arc::ptr_eq(&path.attrs, &received.attrs) {
+                        path.attrs = intern(path.attrs);
+                    }
+                    if !accepted {
                         debug!(route_key = ?key, peer_ip = %peer_ip, "route rejected by import policy");
                         self.remove_peer_path(key, peer_ip, received.remote_path_id);
                     } else if self.upsert_path(key, Arc::new(path)) {

@@ -19,6 +19,7 @@ use crate::bgp::peer::PeerCapabilities;
 use crate::bgp::peer::PeerOp;
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::RpkiValidation;
+use crate::bgp::table::intern::intern;
 use crate::bgp::table::rib_loc::LocRib;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
@@ -677,7 +678,7 @@ fn compute_export_path(
     Some(Path {
         local_path_id: exported.local_path_id,
         remote_path_id: exported.remote_path_id,
-        attrs: build_export_attrs(&exported, ctx, route_key)?,
+        attrs: intern(build_export_attrs(&exported, ctx, route_key)?),
         stale: false,
         rpki_state: RpkiValidation::NotFound,
     })
@@ -846,16 +847,16 @@ fn select_paths_for_export(
 /// ADD-PATH mode: one withdrawal per path_id. Normal mode: one withdrawal if all paths removed.
 fn build_withdrawals_for_route(
     route_key: &RouteKey,
-    withdrawn_paths: &[Arc<Path>],
+    withdrawn_ids: &[u32],
     export_paths: &[RoutePath],
     send_add_path: bool,
 ) -> Vec<Withdrawal> {
     if send_add_path {
-        withdrawn_paths
+        withdrawn_ids
             .iter()
-            .filter_map(|path| path.local_path_id.map(|pid| (route_key.clone(), Some(pid))))
+            .map(|path_id| (route_key.clone(), Some(*path_id)))
             .collect()
-    } else if export_paths.is_empty() && !withdrawn_paths.is_empty() {
+    } else if export_paths.is_empty() && !withdrawn_ids.is_empty() {
         vec![(route_key.clone(), None)]
     } else {
         vec![]
@@ -912,22 +913,20 @@ pub fn propagate_routes_to_peer(
                     !encoded.skipped.contains(&(route.key.clone(), path_id))
                 });
             }
-            let withdrawn_paths = adj_rib_out.withdrawn_paths(route_key, &export_paths);
+            let withdrawn_ids = adj_rib_out.withdrawn_path_ids(route_key, &export_paths);
 
             withdrawals.extend(build_withdrawals_for_route(
                 route_key,
-                &withdrawn_paths,
+                &withdrawn_ids,
                 &export_paths,
                 send_add_path,
             ));
 
-            for path in &withdrawn_paths {
-                if let Some(pid) = path.local_path_id {
-                    adj_rib_out.remove_path(route_key, Some(pid));
-                }
+            for path_id in withdrawn_ids {
+                adj_rib_out.remove_path(route_key, Some(path_id));
             }
             for RoutePath { key, path } in export_paths {
-                adj_rib_out.insert_path(key, path);
+                adj_rib_out.insert_path(key, &path);
             }
         }
 

@@ -1052,6 +1052,7 @@ dependencies = [
  "russh",
  "serde",
  "serde_json",
+ "smallvec",
  "tokio",
  "tokio-stream",
  "tonic",

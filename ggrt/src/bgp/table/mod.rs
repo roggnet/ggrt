@@ -19,6 +19,7 @@
 //!   (Loc-RIB). AdjRibIn and LocRib are read views of it.
 //! - Adj-RIB-Out: the routes sent to each peer, one table per peer.
 
+pub mod intern;
 mod path;
 pub mod path_id;
 mod rib;

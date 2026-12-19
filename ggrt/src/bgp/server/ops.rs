@@ -19,6 +19,7 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
+use crate::bgp::table::intern;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
     filter_and_mark_llgr_stale, Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF,
@@ -418,6 +419,8 @@ impl BgpServer {
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info.gr_stale_afi_safis = gr_afi_safis.iter().copied().collect();
         }
+
+        intern::purge();
 
         // BMP: Peer Down notification (only if a PeerUp was emitted and no
         // Established connection remains).

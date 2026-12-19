@@ -31,6 +31,7 @@ use crate::bgp::peer::{LocalConfig, Peer, PeerCapabilities, PeerOp, PeerStatisti
 use crate::bgp::policy::{AfiSafiPolicies, Policy, PolicyContext};
 use crate::bgp::rpki::manager::{RpkiOp, RtrCacheConfig, RtrManager, RtrTransport, SshTransport};
 use crate::bgp::rpki::vrp::VrpTable;
+use crate::bgp::table::intern;
 use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::types::PeerDownReason;
@@ -1304,6 +1305,7 @@ impl BgpServer {
         self.rib.clear_adj_out(peer_ip);
         let delta = self.rib.remove_peer(peer_ip);
         self.propagate_routes(delta).await;
+        intern::purge();
 
         info!(%peer_ip, "peer removed");
     }
