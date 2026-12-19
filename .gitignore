@@ -1,5 +1,4 @@
 /target
 /release
-*.tar.gz/docs/public
-/docs/resources
+*.tar.gz
 .hugo_build.lock
