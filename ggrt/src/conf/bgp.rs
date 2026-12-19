@@ -19,13 +19,13 @@ use crate::conf::language_bgp::{
     BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerStmt, BodyStmt, CloudwatchEmfBlock,
     CloudwatchEmfStmt, CommunityOp, CommunityOpKind, CommunitySetBlock, Disposition,
     ExtCommunitySetBlock, FamilyBlock, FamilyDirective, GracefulRestartBlock, GracefulRestartStmt,
-    JsonBlock, LargeCommunitySetBlock, LlgrBlock, LlgrStmt, MasklengthRange, MatchClause,
-    MatchOptionKind, MatchSetRef, MaxPrefixActionKind, MedSet, NeighborSetBlock, OriginateLsBlock,
-    OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt, PolicyBlock, PolicyRule,
-    PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
+    JsonBlock, LabelRange, LargeCommunitySetBlock, LlgrBlock, LlgrStmt, MacAddr, MasklengthRange,
+    MatchClause, MatchOptionKind, MatchSetRef, MaxPrefixActionKind, MedSet, NeighborSetBlock,
+    OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt, PolicyBlock,
+    PolicyRule, PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
     RpkiCacheStmt, RpkiValidationKind, SetClause, Setting, StatementBlock, StatementStmt,
     TelemetryBlock, TelemetryStmt, TunnelBlock, TunnelEncapSet, TunnelEndpointConfig,
-    TunnelProtocol, TunnelSetBlock, TunnelStmt,
+    TunnelLabelHandling, TunnelProtocol, TunnelSetBlock, TunnelStmt, TunnelTypeConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -966,17 +966,19 @@ pub struct LargeCommunitySetConfig {
     pub large_communities: Vec<String>,
 }
 
-/// Named set of IP-in-IP tunnels (RFC 9012) for policy and origination.
+/// Named set of tunnels (RFC 9012) for policy and origination.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct TunnelSetConfig {
     pub name: String,
     pub tunnels: Vec<TunnelConfig>,
 }
 
-/// One IP-in-IP tunnel of a tunnel-set.
+/// One tunnel of a tunnel-set.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TunnelConfig {
+    #[serde(default)]
+    pub tunnel_type: TunnelTypeConfig,
     pub endpoint: TunnelEndpointConfig,
     #[serde(default)]
     pub colors: Vec<u32>,
@@ -984,6 +986,51 @@ pub struct TunnelConfig {
     pub protocols: Vec<TunnelProtocol>,
     #[serde(default)]
     pub ds: Option<u8>,
+    /// VXLAN VNI or NVGRE VSID.
+    #[serde(default)]
+    pub vn_id: Option<u32>,
+    #[serde(default)]
+    pub mac: Option<MacAddr>,
+    #[serde(default)]
+    pub session_id: Option<u32>,
+    #[serde(default)]
+    pub cookie: Vec<u8>,
+    #[serde(default)]
+    pub key: Option<u32>,
+    #[serde(default)]
+    pub udp_port: Option<u16>,
+    #[serde(default)]
+    pub label_handling: Option<TunnelLabelHandling>,
+    /// MPLS label stack, topmost first.
+    #[serde(default)]
+    pub labels: Vec<u32>,
+    #[serde(default)]
+    pub label_index: Option<u32>,
+    #[serde(default)]
+    pub srgb: Vec<LabelRange>,
+}
+
+impl TunnelConfig {
+    /// A tunnel of `tunnel_type` to `endpoint` with no other parameters.
+    pub fn new(tunnel_type: TunnelTypeConfig, endpoint: TunnelEndpointConfig) -> Self {
+        TunnelConfig {
+            tunnel_type,
+            endpoint,
+            colors: Vec::new(),
+            protocols: Vec::new(),
+            ds: None,
+            vn_id: None,
+            mac: None,
+            session_id: None,
+            cookie: Vec::new(),
+            key: None,
+            udp_port: None,
+            label_handling: None,
+            labels: Vec::new(),
+            label_index: None,
+            srgb: Vec::new(),
+        }
+    }
 }
 
 /// Enum wrapper for any defined set config type (used in management API)
@@ -2641,27 +2688,52 @@ fn large_community_set_block_to_config(block: &LargeCommunitySetBlock) -> LargeC
 fn tunnel_set_block_to_config(block: &TunnelSetBlock) -> TunnelSetConfig {
     TunnelSetConfig {
         name: block.name.clone(),
-        tunnels: block
-            .tunnels()
-            .filter_map(|tunnel| {
-                Some(TunnelConfig {
-                    endpoint: tunnel.endpoint()?,
-                    colors: tunnel.colors().collect(),
-                    protocols: tunnel.protocols().collect(),
-                    ds: tunnel.ds(),
-                })
-            })
-            .collect(),
+        tunnels: block.tunnels().filter_map(tunnel_block_to_config).collect(),
     }
+}
+
+/// None without an endpoint.
+fn tunnel_block_to_config(block: &TunnelBlock) -> Option<TunnelConfig> {
+    let mut tunnel = TunnelConfig::new(block.tunnel_type, block.endpoint()?);
+    for stmt in stmts(&block.items) {
+        match stmt {
+            TunnelStmt::Endpoint(_) => {}
+            TunnelStmt::Color(color) => tunnel.colors.push(*color),
+            TunnelStmt::Protocol(protocol) => tunnel.protocols.push(*protocol),
+            TunnelStmt::Ds(ds) => tunnel.ds = Some(*ds),
+            TunnelStmt::VnId(vn_id) => tunnel.vn_id = Some(*vn_id),
+            TunnelStmt::Mac(mac) => tunnel.mac = Some(*mac),
+            TunnelStmt::SessionId(session_id) => tunnel.session_id = Some(*session_id),
+            TunnelStmt::Cookie(cookie) => tunnel.cookie = cookie.clone(),
+            TunnelStmt::Key(key) => tunnel.key = Some(*key),
+            TunnelStmt::UdpPort(port) => tunnel.udp_port = Some(*port),
+            TunnelStmt::LabelHandling(handling) => tunnel.label_handling = Some(*handling),
+            TunnelStmt::Label(label) => tunnel.labels.push(*label),
+            TunnelStmt::LabelIndex(index) => tunnel.label_index = Some(*index),
+            TunnelStmt::Srgb(range) => tunnel.srgb.push(*range),
+        }
+    }
+    Some(tunnel)
 }
 
 fn tunnel_set_to_block(set: &TunnelSetConfig) -> TunnelSetBlock {
     let tunnels = set.tunnels.iter().map(|tunnel| {
         let tunnel_stmts = iter::once(TunnelStmt::Endpoint(tunnel.endpoint))
+            .chain(tunnel.vn_id.map(TunnelStmt::VnId))
+            .chain(tunnel.mac.map(TunnelStmt::Mac))
+            .chain(tunnel.session_id.map(TunnelStmt::SessionId))
+            .chain((!tunnel.cookie.is_empty()).then(|| TunnelStmt::Cookie(tunnel.cookie.clone())))
+            .chain(tunnel.key.map(TunnelStmt::Key))
             .chain(tunnel.colors.iter().copied().map(TunnelStmt::Color))
             .chain(tunnel.protocols.iter().copied().map(TunnelStmt::Protocol))
-            .chain(tunnel.ds.map(TunnelStmt::Ds));
+            .chain(tunnel.ds.map(TunnelStmt::Ds))
+            .chain(tunnel.udp_port.map(TunnelStmt::UdpPort))
+            .chain(tunnel.label_handling.map(TunnelStmt::LabelHandling))
+            .chain(tunnel.labels.iter().copied().map(TunnelStmt::Label))
+            .chain(tunnel.label_index.map(TunnelStmt::LabelIndex))
+            .chain(tunnel.srgb.iter().copied().map(TunnelStmt::Srgb));
         TunnelBlock {
+            tunnel_type: tunnel.tunnel_type,
             items: lines(tunnel_stmts),
         }
     });
@@ -3334,6 +3406,27 @@ service bgp {
     tunnel ip-in-ip {
       endpoint next-hop
     }
+    tunnel vxlan {
+      endpoint 10.0.0.20
+      vn-id 100
+      mac aa:bb:cc:00:00:01
+      udp-port 4790
+      label-handling vn-id
+    }
+    tunnel l2tpv3 {
+      endpoint 10.0.0.30
+      session-id 9
+      cookie 0xdead
+    }
+    tunnel mpls-in-gre {
+      endpoint 10.0.0.40
+      key 42
+      protocol mpls
+      label 16
+      label 17
+      label-index 5
+      srgb 16000-23999
+    }
   }
   policy p {
     statement {
@@ -3354,6 +3447,7 @@ service bgp {
   }
 }
 ";
+        let addr = |text: &str| TunnelEndpointConfig::Addr(text.parse().unwrap());
         let config = BgpConfig::from_conf_str(text).unwrap();
         assert_eq!(
             config.defined_sets.tunnel_sets,
@@ -3361,16 +3455,34 @@ service bgp {
                 name: "edge tunnels".to_string(),
                 tunnels: vec![
                     TunnelConfig {
-                        endpoint: TunnelEndpointConfig::Addr("10.0.0.10".parse().unwrap()),
                         colors: vec![10, 20],
                         protocols: vec![TunnelProtocol::Ipv4, TunnelProtocol::Ipv6],
                         ds: Some(46),
+                        ..TunnelConfig::new(TunnelTypeConfig::IpInIp, addr("10.0.0.10"))
+                    },
+                    TunnelConfig::new(TunnelTypeConfig::IpInIp, TunnelEndpointConfig::NextHop),
+                    TunnelConfig {
+                        vn_id: Some(100),
+                        mac: Some(MacAddr([0xaa, 0xbb, 0xcc, 0, 0, 1])),
+                        udp_port: Some(4790),
+                        label_handling: Some(TunnelLabelHandling::VnId),
+                        ..TunnelConfig::new(TunnelTypeConfig::Vxlan, addr("10.0.0.20"))
                     },
                     TunnelConfig {
-                        endpoint: TunnelEndpointConfig::NextHop,
-                        colors: vec![],
-                        protocols: vec![],
-                        ds: None,
+                        session_id: Some(9),
+                        cookie: vec![0xde, 0xad],
+                        ..TunnelConfig::new(TunnelTypeConfig::L2tpv3, addr("10.0.0.30"))
+                    },
+                    TunnelConfig {
+                        key: Some(42),
+                        protocols: vec![TunnelProtocol::Mpls],
+                        labels: vec![16, 17],
+                        label_index: Some(5),
+                        srgb: vec![LabelRange {
+                            first: 16000,
+                            last: 23999,
+                        }],
+                        ..TunnelConfig::new(TunnelTypeConfig::MplsInGre, addr("10.0.0.40"))
                     },
                 ],
             }]

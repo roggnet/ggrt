@@ -1562,7 +1562,7 @@ pub struct LargeCommunitySetBlock {
     pub items: Vec<Item<String>>,
 }
 
-/// `tunnel-set <name> { tunnel ip-in-ip { ... } }` block (RFC 9012).
+/// `tunnel-set <name> { tunnel <type> { ... } }` block (RFC 9012).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TunnelSetBlock {
     pub name: String,
@@ -1575,20 +1575,30 @@ impl TunnelSetBlock {
     }
 }
 
-/// `tunnel ip-in-ip { ... }` block of a tunnel-set. IP-in-IP is the only
-/// tunnel type a tunnel-set takes.
+/// `tunnel <type> { ... }` block of a tunnel-set.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TunnelBlock {
+    pub tunnel_type: TunnelTypeConfig,
     pub items: Vec<Item<TunnelStmt>>,
 }
 
-/// A statement of a `tunnel ip-in-ip` block.
+/// A statement of a `tunnel` block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TunnelStmt {
     Endpoint(TunnelEndpointConfig),
     Color(u32),
     Protocol(TunnelProtocol),
     Ds(u8),
+    VnId(u32),
+    Mac(MacAddr),
+    SessionId(u32),
+    Cookie(Vec<u8>),
+    Key(u32),
+    UdpPort(u16),
+    LabelHandling(TunnelLabelHandling),
+    Label(u32),
+    LabelIndex(u32),
+    Srgb(LabelRange),
 }
 
 /// Tunnel egress endpoint of a `tunnel` block.
@@ -1599,39 +1609,54 @@ pub enum TunnelEndpointConfig {
     Addr(IpAddr),
 }
 
-/// Payload of an IP-in-IP tunnel (RFC 9012 Section 3.4.1).
+/// Tunnel type of a `tunnel` block (RFC 9012 Section 14.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunnelTypeConfig {
+    L2tpv3,
+    Gre,
+    #[default]
+    IpInIp,
+    Vxlan,
+    Nvgre,
+    MplsInGre,
+    MplsInUdp,
+}
+
+/// Payload of a tunnel (RFC 9012 Section 3.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TunnelProtocol {
     Ipv4,
     Ipv6,
+    Mpls,
+}
+
+/// Embedded label handling of a VXLAN or NVGRE tunnel (RFC 9012 Section 3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunnelLabelHandling {
+    /// The label tops the payload's label stack.
+    Payload,
+    /// The label goes in the virtual network ID.
+    VnId,
+}
+
+/// MAC address, `aa:bb:cc:dd:ee:ff`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacAddr(pub [u8; 6]);
+
+/// Label range `<first>-<last>`, inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelRange {
+    pub first: u32,
+    pub last: u32,
 }
 
 impl TunnelBlock {
     pub fn endpoint(&self) -> Option<TunnelEndpointConfig> {
         stmts(&self.items).find_map(|stmt| match stmt {
             TunnelStmt::Endpoint(endpoint) => Some(*endpoint),
-            _ => None,
-        })
-    }
-
-    pub fn colors(&self) -> impl Iterator<Item = u32> + '_ {
-        stmts(&self.items).filter_map(|stmt| match stmt {
-            TunnelStmt::Color(color) => Some(*color),
-            _ => None,
-        })
-    }
-
-    pub fn protocols(&self) -> impl Iterator<Item = TunnelProtocol> + '_ {
-        stmts(&self.items).filter_map(|stmt| match stmt {
-            TunnelStmt::Protocol(protocol) => Some(*protocol),
-            _ => None,
-        })
-    }
-
-    pub fn ds(&self) -> Option<u8> {
-        stmts(&self.items).find_map(|stmt| match stmt {
-            TunnelStmt::Ds(ds) => Some(*ds),
             _ => None,
         })
     }
@@ -2280,7 +2305,7 @@ impl fmt::Display for TunnelSetBlock {
 
 impl fmt::Display for TunnelBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_block(f, "tunnel ip-in-ip", &self.items)
+        write_block(f, &format!("tunnel {}", self.tunnel_type), &self.items)
     }
 }
 
@@ -2291,6 +2316,16 @@ impl fmt::Display for TunnelStmt {
             TunnelStmt::Color(color) => write!(f, "color {}", color),
             TunnelStmt::Protocol(protocol) => write!(f, "protocol {}", protocol),
             TunnelStmt::Ds(ds) => write!(f, "ds {}", ds),
+            TunnelStmt::VnId(vn_id) => write!(f, "vn-id {}", vn_id),
+            TunnelStmt::Mac(mac) => write!(f, "mac {}", mac),
+            TunnelStmt::SessionId(session_id) => write!(f, "session-id {}", session_id),
+            TunnelStmt::Cookie(cookie) => write!(f, "cookie {}", format_hex(cookie)),
+            TunnelStmt::Key(key) => write!(f, "key {}", key),
+            TunnelStmt::UdpPort(port) => write!(f, "udp-port {}", port),
+            TunnelStmt::LabelHandling(handling) => write!(f, "label-handling {}", handling),
+            TunnelStmt::Label(label) => write!(f, "label {}", label),
+            TunnelStmt::LabelIndex(index) => write!(f, "label-index {}", index),
+            TunnelStmt::Srgb(range) => write!(f, "srgb {}", range),
         }
     }
 }
@@ -2323,6 +2358,7 @@ impl fmt::Display for TunnelProtocol {
         match self {
             TunnelProtocol::Ipv4 => write!(f, "ipv4"),
             TunnelProtocol::Ipv6 => write!(f, "ipv6"),
+            TunnelProtocol::Mpls => write!(f, "mpls"),
         }
     }
 }
@@ -2334,8 +2370,111 @@ impl FromStr for TunnelProtocol {
         match value {
             "ipv4" => Ok(TunnelProtocol::Ipv4),
             "ipv6" => Ok(TunnelProtocol::Ipv6),
-            _ => Err("expected ipv4 or ipv6".to_string()),
+            "mpls" => Ok(TunnelProtocol::Mpls),
+            _ => Err("expected ipv4, ipv6 or mpls".to_string()),
         }
+    }
+}
+
+impl TunnelTypeConfig {
+    const NAMES: [(TunnelTypeConfig, &'static str); 7] = [
+        (TunnelTypeConfig::L2tpv3, "l2tpv3"),
+        (TunnelTypeConfig::Gre, "gre"),
+        (TunnelTypeConfig::IpInIp, "ip-in-ip"),
+        (TunnelTypeConfig::Vxlan, "vxlan"),
+        (TunnelTypeConfig::Nvgre, "nvgre"),
+        (TunnelTypeConfig::MplsInGre, "mpls-in-gre"),
+        (TunnelTypeConfig::MplsInUdp, "mpls-in-udp"),
+    ];
+}
+
+impl fmt::Display for TunnelTypeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = Self::NAMES
+            .iter()
+            .find(|(tunnel_type, _)| tunnel_type == self)
+            .map_or("", |(_, name)| name);
+        write!(f, "{}", name)
+    }
+}
+
+impl FromStr for TunnelTypeConfig {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::NAMES
+            .iter()
+            .find(|(_, name)| *name == value)
+            .map(|(tunnel_type, _)| *tunnel_type)
+            .ok_or_else(|| {
+                let names: Vec<&str> = Self::NAMES.iter().map(|(_, name)| *name).collect();
+                format!("expected one of {}", names.join(", "))
+            })
+    }
+}
+
+impl fmt::Display for TunnelLabelHandling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TunnelLabelHandling::Payload => write!(f, "payload"),
+            TunnelLabelHandling::VnId => write!(f, "vn-id"),
+        }
+    }
+}
+
+impl FromStr for TunnelLabelHandling {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "payload" => Ok(TunnelLabelHandling::Payload),
+            "vn-id" => Ok(TunnelLabelHandling::VnId),
+            _ => Err("expected payload or vn-id".to_string()),
+        }
+    }
+}
+
+impl fmt::Display for MacAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let octets: Vec<String> = self.0.iter().map(|byte| format!("{:02x}", byte)).collect();
+        write!(f, "{}", octets.join(":"))
+    }
+}
+
+impl FromStr for MacAddr {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let octets: Vec<u8> = value
+            .split(':')
+            .map(|octet| match octet.len() {
+                1 | 2 => u8::from_str_radix(octet, 16).ok(),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or("expected aa:bb:cc:dd:ee:ff")?;
+        octets
+            .try_into()
+            .map(MacAddr)
+            .map_err(|_| "expected aa:bb:cc:dd:ee:ff".to_string())
+    }
+}
+
+impl fmt::Display for LabelRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.first, self.last)
+    }
+}
+
+impl FromStr for LabelRange {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (first, last) = value
+            .split_once('-')
+            .and_then(|(first, last)| Some((first.parse().ok()?, last.parse().ok()?)))
+            .ok_or("expected <first>-<last>")?;
+        Ok(LabelRange { first, last })
     }
 }
 
@@ -3770,7 +3909,7 @@ fn parse_optional_masklength_range(
     }
 }
 
-/// The `tunnel` blocks of a tunnel-set. Only IP-in-IP tunnels.
+/// The `tunnel` blocks of a tunnel-set.
 fn parse_tunnel_set_block(
     tokens: &[Token],
     pos: &mut usize,
@@ -3782,18 +3921,12 @@ fn parse_tunnel_set_block(
                 format!("unknown tunnel-set directive '{}'", key),
             ));
         }
-        let tunnel_type = expect_arg(key, "a tunnel type", line, tokens, pos)?;
-        if tunnel_type != "ip-in-ip" {
-            return Err(parse_err(
-                line,
-                format!(
-                    "tunnel type '{}' is not supported in a tunnel-set: only ip-in-ip",
-                    tunnel_type
-                ),
-            ));
-        }
+        let name = expect_arg(key, "a tunnel type", line, tokens, pos)?;
+        let tunnel_type = name
+            .parse()
+            .map_err(|err| parse_err(line, format!("invalid tunnel type '{}': {}", name, err)))?;
         open_block(tokens, pos)?;
-        let block = parse_tunnel_block(tokens, pos)?;
+        let block = parse_tunnel_block(tunnel_type, tokens, pos)?;
         if block.endpoint().is_none() {
             return Err(parse_err(line, "tunnel requires an endpoint"));
         }
@@ -3801,25 +3934,51 @@ fn parse_tunnel_set_block(
     })
 }
 
-fn parse_tunnel_block(tokens: &[Token], pos: &mut usize) -> Result<TunnelBlock, ParseError> {
+fn parse_tunnel_block(
+    tunnel_type: TunnelTypeConfig,
+    tokens: &[Token],
+    pos: &mut usize,
+) -> Result<TunnelBlock, ParseError> {
     let mut seen = Vec::new();
-    let items = parse_items(tokens, pos, "tunnel", |key, line, tokens, pos| match key {
-        "endpoint" => {
+    let items = parse_items(tokens, pos, "tunnel", |key, line, tokens, pos| {
+        if !matches!(key, "color" | "protocol" | "label" | "srgb") {
             check_once(&mut seen, key, line)?;
-            Ok(TunnelStmt::Endpoint(parse_scalar(key, line, tokens, pos)?))
         }
-        "color" => Ok(TunnelStmt::Color(parse_scalar(key, line, tokens, pos)?)),
-        "protocol" => Ok(TunnelStmt::Protocol(parse_scalar(key, line, tokens, pos)?)),
-        "ds" => {
-            check_once(&mut seen, key, line)?;
-            Ok(TunnelStmt::Ds(parse_scalar(key, line, tokens, pos)?))
-        }
-        other => Err(parse_err(
-            line,
-            format!("unknown tunnel directive '{}'", other),
-        )),
+        let stmt = match key {
+            "endpoint" => TunnelStmt::Endpoint(parse_scalar(key, line, tokens, pos)?),
+            "color" => TunnelStmt::Color(parse_scalar(key, line, tokens, pos)?),
+            "protocol" => TunnelStmt::Protocol(parse_scalar(key, line, tokens, pos)?),
+            "ds" => TunnelStmt::Ds(parse_scalar(key, line, tokens, pos)?),
+            "vn-id" => TunnelStmt::VnId(parse_scalar(key, line, tokens, pos)?),
+            "mac" => TunnelStmt::Mac(parse_scalar(key, line, tokens, pos)?),
+            "session-id" => TunnelStmt::SessionId(parse_scalar(key, line, tokens, pos)?),
+            "cookie" => {
+                let value = expect_arg(key, "a value", line, tokens, pos)?;
+                let cookie = parse_hex(&value).ok_or_else(|| {
+                    parse_err(
+                        line,
+                        format!("invalid cookie '{}': expected 0x and hex", value),
+                    )
+                })?;
+                finish_statement(tokens, pos)?;
+                TunnelStmt::Cookie(cookie)
+            }
+            "key" => TunnelStmt::Key(parse_scalar(key, line, tokens, pos)?),
+            "udp-port" => TunnelStmt::UdpPort(parse_scalar(key, line, tokens, pos)?),
+            "label-handling" => TunnelStmt::LabelHandling(parse_scalar(key, line, tokens, pos)?),
+            "label" => TunnelStmt::Label(parse_scalar(key, line, tokens, pos)?),
+            "label-index" => TunnelStmt::LabelIndex(parse_scalar(key, line, tokens, pos)?),
+            "srgb" => TunnelStmt::Srgb(parse_scalar(key, line, tokens, pos)?),
+            other => {
+                return Err(parse_err(
+                    line,
+                    format!("unknown tunnel directive '{}'", other),
+                ))
+            }
+        };
+        Ok(stmt)
     })?;
-    Ok(TunnelBlock { items })
+    Ok(TunnelBlock { tunnel_type, items })
 }
 
 /// The entries of a defined-set block, one word per line.
@@ -5320,6 +5479,27 @@ service bgp {
     tunnel ip-in-ip {
       endpoint next-hop
     }
+    tunnel vxlan {
+      endpoint 10.0.0.20
+      vn-id 100
+      mac aa:bb:cc:00:00:01
+      udp-port 4790
+      label-handling payload
+      label 16
+      label-index 5
+      srgb 16000-23999
+      srgb 100000-100009
+    }
+    tunnel l2tpv3 {
+      endpoint 10.0.0.30
+      session-id 9
+      cookie 0xdead
+    }
+    tunnel mpls-in-gre {
+      endpoint 10.0.0.40
+      key 42
+      protocol mpls
+    }
   }
 
   policy p {
@@ -5559,10 +5739,6 @@ service bgp {
     fn test_parse_tunnel_set_errors() {
         let cases = [
             (
-                "service bgp { tunnel-set t { tunnel vxlan { endpoint 10.0.0.1 } } }",
-                "tunnel type 'vxlan' is not supported in a tunnel-set: only ip-in-ip",
-            ),
-            (
                 "service bgp { tunnel-set t { tunnel ip-in-ip { color 10 } } }",
                 "tunnel requires an endpoint",
             ),
@@ -5575,8 +5751,36 @@ service bgp {
                 "invalid endpoint 'here'",
             ),
             (
-                "service bgp { tunnel-set t { tunnel ip-in-ip { endpoint next-hop\n protocol mpls } } }",
-                "invalid protocol 'mpls'",
+                "service bgp { tunnel-set t { tunnel ip-in-ip { endpoint next-hop\n protocol ipx } } }",
+                "invalid protocol 'ipx'",
+            ),
+            (
+                "service bgp { tunnel-set t { tunnel vxlan { endpoint next-hop\n vn-id 1\n vn-id 2 } } }",
+                "duplicate 'vn-id'",
+            ),
+            (
+                "service bgp { tunnel-set t { tunnel vxlan { endpoint next-hop\n mac aa:bb:cc:dd:ee } } }",
+                "invalid mac 'aa:bb:cc:dd:ee'",
+            ),
+            (
+                "service bgp { tunnel-set t { tunnel l2tpv3 { endpoint next-hop\n cookie dead } } }",
+                "invalid cookie 'dead'",
+            ),
+            (
+                "service bgp { tunnel-set t { tunnel vxlan { endpoint next-hop\n label-handling top } } }",
+                "invalid label-handling 'top'",
+            ),
+            (
+                "service bgp { tunnel-set t { tunnel gre { endpoint next-hop\n srgb 16000 } } }",
+                "invalid srgb '16000'",
+            ),
+            (
+                "service bgp { tunnel-set t { tunnel geneve { endpoint next-hop } } }",
+                "invalid tunnel type 'geneve': expected one of l2tpv3, gre, ip-in-ip",
+            ),
+            (
+                "service bgp { tunnel-set t { tunnel gre { endpoint next-hop\n weight 1 } } }",
+                "unknown tunnel directive 'weight'",
             ),
             (
                 "service bgp { tunnel-set t { tunnel ip-in-ip { endpoint next-hop\n ds 256 } } }",

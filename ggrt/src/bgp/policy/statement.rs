@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::policy::sets::{
+use crate::bgp::policy::set::{
     AsPathSet, CommunitySet, DefinedSets, ExtCommunitySet, LargeCommunitySet, NeighborSet,
-    PrefixSet, TunnelSet,
+    PrefixSet,
 };
+use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::rpki::vrp::rpki_validation_to_config;
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::{Path, RouteKey, RouteSource};
@@ -1186,7 +1187,7 @@ mod tests {
     };
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
     use crate::conf::bgp::{PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
-    use crate::conf::language_bgp::TunnelEndpointConfig;
+    use crate::conf::language_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
     use crate::net::Ipv4Net;
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -1774,17 +1775,13 @@ mod tests {
             name: "edge".to_string(),
             tunnels: vec![
                 TunnelConfig {
-                    endpoint: TunnelEndpointConfig::Addr(test_ip(10)),
                     colors: vec![10],
-                    protocols: vec![],
-                    ds: None,
+                    ..TunnelConfig::new(
+                        TunnelTypeConfig::IpInIp,
+                        TunnelEndpointConfig::Addr(test_ip(10)),
+                    )
                 },
-                TunnelConfig {
-                    endpoint: TunnelEndpointConfig::NextHop,
-                    colors: vec![],
-                    protocols: vec![],
-                    ds: None,
-                },
+                TunnelConfig::new(TunnelTypeConfig::IpInIp, TunnelEndpointConfig::NextHop),
             ],
         };
         Arc::new(TunnelSet::new(&config).unwrap())

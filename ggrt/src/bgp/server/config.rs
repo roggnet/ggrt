@@ -20,7 +20,7 @@ use super::Error;
 use super::{rpki_cache_to_transport, BgpServer, SERVICE_KIND};
 use crate::bgp::log::{error, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::policy::sets::TunnelSet;
+use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::policy::PolicyContext;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{PathAttrs, RouteKey};

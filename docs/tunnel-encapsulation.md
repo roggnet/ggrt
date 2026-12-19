@@ -8,8 +8,7 @@ packets for 10.1.0.0/16 to 10.0.0.10 in an IP-in-IP tunnel". BGP carries
 this in the Tunnel Encapsulation attribute (path attribute 23, RFC 9012)
 and in the Encapsulation extended community. ggrt checks, shows and passes
 on IP-in-IP, VXLAN, NVGRE, GRE, MPLS-in-GRE, L2TPv3 and MPLS-in-UDP
-tunnels, and policy can match and remove them. A `tunnel-set` defines
-IP-in-IP tunnels to add.
+tunnels, and policy can match, add and remove them.
 
 ## What ggrt Supports
 
@@ -121,8 +120,8 @@ it to every peer. Sessions that relied on that need both settings.
 
 ## Adding Tunnels With Policy
 
-IP-in-IP tunnels are defined in a `tunnel-set`, then attached by policy or
-to an originated route:
+Tunnels are defined in a `tunnel-set`, then attached by policy or to an
+originated route:
 
 ```
 tunnel-set edge-tunnels {
@@ -133,6 +132,11 @@ tunnel-set edge-tunnels {
   }
   tunnel ip-in-ip {
     endpoint next-hop
+  }
+  tunnel vxlan {
+    endpoint 10.0.0.20
+    vn-id 100
+    udp-port 4790
   }
 }
 
@@ -147,6 +151,9 @@ policy to-edge {
 
 originate 10.10.0.0/16 nexthop 192.0.2.1 tunnel-encap edge-tunnels
 ```
+
+Each `tunnel <type>` block takes a type from the table at the top. See
+[Policy](policy.md#defined-sets) for the parameters each type takes.
 
 `set tunnel-encap` replaces the route's tunnels. A tunnel with only an
 endpoint of `next-hop` is sent as the Encapsulation extended community, as

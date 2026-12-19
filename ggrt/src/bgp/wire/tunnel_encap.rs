@@ -85,18 +85,23 @@ impl TunnelType {
     }
 
     /// Tunnels with a UDP header (RFC 9012 Section 3.3.2).
-    fn uses_udp(self) -> bool {
+    pub fn uses_udp(self) -> bool {
         matches!(self, TunnelType::Vxlan | TunnelType::MplsInUdp)
     }
 
     /// Tunnels with a virtual network identifier (RFC 9012 Section 9.2).
-    fn uses_vn_id(self) -> bool {
+    pub fn uses_vn_id(self) -> bool {
         matches!(self, TunnelType::Vxlan | TunnelType::Nvgre)
+    }
+
+    /// Tunnels with a GRE key (RFC 9012 Sections 3.2.4 and 3.2.5).
+    pub fn uses_gre_key(self) -> bool {
+        matches!(self, TunnelType::Gre | TunnelType::MplsInGre)
     }
 
     /// Whether a Protocol Type counts (RFC 9012 Section 3.4.1): an X-in-Y
     /// tunnel carries only X.
-    fn carries(self, ethertype: u16) -> bool {
+    pub fn carries(self, ethertype: u16) -> bool {
         match self {
             TunnelType::IpInIp => matches!(ethertype, ETHERTYPE_IPV4 | ETHERTYPE_IPV6),
             TunnelType::MplsInGre | TunnelType::MplsInUdp => {

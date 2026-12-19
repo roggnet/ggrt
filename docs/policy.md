@@ -53,16 +53,25 @@ tunnel-set edge-tunnels {
 - `<prefix> exact` - match only the exact masklength.
 - `<prefix> ge N` / `le M` - match masklengths in the given range.
 
-A `tunnel-set` is not matched against: it lists the tunnels that `set tunnel-encap` and `originate` attach. Only `tunnel ip-in-ip` blocks are allowed. Each takes:
+A `tunnel-set` is not matched against: it lists the tunnels that `set tunnel-encap` and `originate` attach. Each `tunnel <type>` block names a tunnel type (`ip-in-ip`, `vxlan`, `nvgre`, `gre`, `mpls-in-gre`, `l2tpv3` or `mpls-in-udp`) and takes:
 
-| Line | Description |
-|---|---|
-| `endpoint <addr\|next-hop>` | Required. Tunnel egress endpoint. |
-| `color <N>` | Color, may repeat. |
-| `protocol <ipv4\|ipv6>` | Allowed payload, may repeat. Both when absent. |
-| `ds <N>` | DS byte of the outer IP header. |
+| Line | Tunnel types | Description |
+|---|---|---|
+| `endpoint <addr\|next-hop>` | all | Required. Tunnel egress endpoint. |
+| `color <N>` | all | Color, may repeat. |
+| `protocol <ipv4\|ipv6\|mpls>` | all | Allowed payload, may repeat. IP-in-IP takes only `ipv4` and `ipv6`, MPLS-in-GRE and MPLS-in-UDP only `mpls`. |
+| `ds <N>` | all | DS byte of the outer IP header. |
+| `vn-id <N>` | VXLAN, NVGRE | VNI or VSID, up to 24 bits. |
+| `mac <aa:bb:cc:dd:ee:ff>` | VXLAN, NVGRE | Inner destination MAC address. |
+| `label-handling <payload\|vn-id>` | VXLAN, NVGRE | Where the route's MPLS label goes. |
+| `session-id <N>` | L2TPv3 | Not 0. |
+| `cookie <0x...>` | L2TPv3 | Up to 8 bytes. Needs `session-id`. |
+| `key <N>` | GRE, MPLS-in-GRE | GRE key. |
+| `udp-port <N>` | VXLAN, MPLS-in-UDP | UDP destination port. |
+| `label <N>` | all | MPLS label to push, may repeat, topmost first. |
+| `label-index <N>`, `srgb <first>-<last>` | all | Prefix-SID label index and SRGB ranges. `srgb` may repeat. |
 
-An endpoint in a special-purpose block that can't be a destination (RFC 6890, such as loopback or documentation addresses) is a config error. A `tunnel-set` can't be named `remove` or `remove-type`.
+A line the tunnel type doesn't use is a config error. An endpoint in a special-purpose block that can't be a destination (RFC 6890, such as loopback or documentation addresses) is a config error. A `tunnel-set` can't be named `remove` or `remove-type`.
 
 See [Tunnel Encapsulation](tunnel-encapsulation.md).
 

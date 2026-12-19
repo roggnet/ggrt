@@ -1181,6 +1181,11 @@ async fn test_policy_tunnel_encap() {
         mac: None,
     });
     let vxlan_colored = vxlan.clone().with_color(20);
+    let gre = Tunnel::new(
+        TunnelType::Gre,
+        TunnelEndpoint::Addr("10.0.0.30".parse().unwrap()),
+    )
+    .with_encapsulation(&Encapsulation::GreKey(42));
     let accept_all = "statement { accept }";
 
     // (name, import statements, export statements, tunnels sent, ext
@@ -1195,6 +1200,16 @@ async fn test_policy_tunnel_encap() {
             vec![route_target],
             vec![colored.clone()],
             vec![route_target, encap_ip_in_ip],
+            None,
+        ),
+        (
+            "set vxlan and gre",
+            "statement { set tunnel-encap overlay-tunnels\n accept }",
+            accept_all,
+            vec![ip_in_ip.clone()],
+            vec![encap_ip_in_ip],
+            vec![vxlan.clone().with_udp_port(4790), gre.clone()],
+            vec![encap_vxlan],
             None,
         ),
         (
@@ -1341,6 +1356,20 @@ async fn test_policy_tunnel_encap() {
       color 10
     }}
     tunnel ip-in-ip {{
+      endpoint next-hop
+    }}
+  }}
+  tunnel-set overlay-tunnels {{
+    tunnel vxlan {{
+      endpoint 10.0.0.20
+      vn-id 100
+      udp-port 4790
+    }}
+    tunnel gre {{
+      endpoint 10.0.0.30
+      key 42
+    }}
+    tunnel vxlan {{
       endpoint next-hop
     }}
   }}
