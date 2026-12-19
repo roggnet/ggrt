@@ -271,11 +271,11 @@ impl Model {
         keep_min(&mut paths, |path| {
             matches!(path.source(), RouteSource::Ibgp { .. })
         });
-        keep_min(&mut paths, |path| path.cluster_list().len());
         keep_min(&mut paths, |path| match path.source() {
             RouteSource::Ibgp { bgp_id, .. } => path.originator_id().unwrap_or(bgp_id),
             _ => Ipv4Addr::UNSPECIFIED,
         });
+        keep_min(&mut paths, |path| path.cluster_list().len());
         keep_min(&mut paths, bgp_id);
         paths.into_iter().map(|(peer, id, _)| (peer, id)).collect()
     }
