@@ -17,6 +17,7 @@
 
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_MARKER};
 use ggrt::bgp::wire::msg_update_types::Nlri;
+use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -57,21 +58,28 @@ fn matches_known(entries: &[String], id: &str) -> bool {
         .any(|entry| entry == "all" || id == entry || id.starts_with(&format!("{entry}:")))
 }
 
+/// The families we can negotiate. Others never reach the UPDATE decoder.
+const SUPPORTED_FAMILIES: [(Afi, Safi); 4] = [
+    (Afi::Ipv4, Safi::Unicast),
+    (Afi::Ipv6, Safi::Unicast),
+    (Afi::LinkState, Safi::LinkState),
+    (Afi::LinkState, Safi::LinkStateVpn),
+];
+
 /// Session format from the first input byte: 1 = 4-byte ASN, 2 = ADD-PATH
-/// on every family, 4 = eBGP, 8 = enhanced route refresh, 16 = extended
-/// next hop on every family.
+/// on every supported family, 4 = eBGP, 8 = enhanced route refresh, 16 =
+/// extended next hop on every supported family.
 pub fn format(flags: u8) -> MessageFormat {
-    let mask = |on: bool| {
-        if on {
-            AfiSafiMask::ALL
-        } else {
-            AfiSafiMask::NONE
-        }
-    };
+    let supported = SUPPORTED_FAMILIES
+        .iter()
+        .fold(AfiSafiMask::NONE, |mask, (afi, safi)| {
+            mask.with(&AfiSafi::new(*afi, *safi))
+        });
+    let mask = |on: bool| if on { supported } else { AfiSafiMask::NONE };
     MessageFormat {
         use_4byte_asn: flags & 1 != 0,
         add_path: mask(flags & 2 != 0),
-        afi_safis: AfiSafiMask::ALL,
+        afi_safis: supported,
         is_ebgp: flags & 4 != 0,
         enhanced_rr: flags & 8 != 0,
         extended_next_hop: mask(flags & 16 != 0),
