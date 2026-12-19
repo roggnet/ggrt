@@ -14,7 +14,8 @@
 
 //! One shared copy of each distinct set of path attributes.
 
-use crate::bgp::table::{Path, PathAttrs};
+use crate::bgp::table::PathAttrs;
+use foldhash::fast::RandomState;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -27,7 +28,7 @@ static CACHE: LazyLock<Mutex<AttrCache>> = LazyLock::new(|| Mutex::new(AttrCache
 /// the next purge.
 #[derive(Default)]
 struct AttrCache {
-    attrs: HashSet<Arc<PathAttrs>>,
+    attrs: HashSet<Arc<PathAttrs>, RandomState>,
     /// Entries left by the last purge.
     purged_len: usize,
     /// Lookups since the last purge.
@@ -50,7 +51,9 @@ impl AttrCache {
 
     fn purge(&mut self) {
         self.attrs.retain(|attrs| Arc::strong_count(attrs) > 1);
-        self.attrs.shrink_to_fit();
+        if self.attrs.len() < self.attrs.capacity() / 4 {
+            self.attrs.shrink_to_fit();
+        }
         self.purged_len = self.attrs.len();
         self.lookups = 0;
     }
@@ -64,14 +67,6 @@ pub fn intern(attrs: Arc<PathAttrs>) -> Arc<PathAttrs> {
         .intern(attrs)
 }
 
-/// Point `path` at the shared copy of its attributes.
-pub fn intern_path(path: &mut Arc<Path>) {
-    let attrs = intern(Arc::clone(&path.attrs));
-    if !Arc::ptr_eq(&attrs, &path.attrs) {
-        Arc::make_mut(path).attrs = attrs;
-    }
-}
-
 /// Drop attribute sets no path uses anymore.
 pub fn purge() {
     CACHE
@@ -83,6 +78,7 @@ pub fn purge() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_update::NextHopAddr;
     use std::net::Ipv4Addr;
 
