@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "ggrt"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "chrono",
  "clap",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "ggsh"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ggrt",
  "libc",
@@ -1562,7 +1562,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "loadtests"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ggrt",
  "libc",
