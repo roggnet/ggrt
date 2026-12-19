@@ -33,7 +33,7 @@ pub use crate::conf::bgp::{
     PeerConfig, RpkiCacheConfig, StatementConfig,
 };
 pub use peer::{BgpState, PeerStatistics};
-pub use policy::sets::DefinedSetType;
+pub use policy::set::DefinedSetType;
 pub use policy::PolicyResult;
 pub use rpki::manager::RpkiCacheState;
 pub use rpki::vrp::{RpkiValidation, Vrp};

@@ -160,7 +160,7 @@ async fn show_bgp_routes() {
 }
 
 /// The Encapsulation extended community shows its tunnel type by name for
-/// IP-in-IP (RFC 9012 Section 4.1), and each tunnel of the Tunnel
+/// the types we decode (RFC 9012 Section 4.1), and each tunnel of the Tunnel
 /// Encapsulation attribute gets a line.
 #[tokio::test]
 async fn show_bgp_routes_encapsulation() {
@@ -194,18 +194,19 @@ async fn show_bgp_routes_encapsulation() {
             },
         )),
     };
-    let routes: Vec<AddRouteRequest> = [("10.1.0.0/16", 7), ("10.2.0.0/16", 8)]
-        .into_iter()
-        .map(|(prefix, tunnel_type)| AddRouteRequest {
-            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
-                prefix: prefix.to_string(),
-                next_hop: "192.0.2.1".to_string(),
-                origin: Origin::Igp as i32,
-                extended_communities: vec![encap(tunnel_type)],
-                ..Default::default()
-            }))),
-        })
-        .collect();
+    let routes: Vec<AddRouteRequest> =
+        [("10.1.0.0/16", 7), ("10.2.0.0/16", 8), ("10.4.0.0/16", 19)]
+            .into_iter()
+            .map(|(prefix, tunnel_type)| AddRouteRequest {
+                route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                    prefix: prefix.to_string(),
+                    next_hop: "192.0.2.1".to_string(),
+                    origin: Origin::Igp as i32,
+                    extended_communities: vec![encap(tunnel_type)],
+                    ..Default::default()
+                }))),
+            })
+            .collect();
     ggrt.client.add_route_stream(routes).await.unwrap();
     assert_all_modes(
         &ggrt,
@@ -214,10 +215,12 @@ async fn show_bgp_routes_encapsulation() {
             "10.1.0.0/16",
             "communities: encap:ip-in-ip(7)",
             "10.2.0.0/16",
-            "communities: encap:8",
+            "communities: encap:vxlan(8)",
             "10.3.0.0/16",
-            "tunnel: ip-in-ip  endpoint 10.0.0.10  color 10  protocol ipv6  ds 46",
-            "tunnel: ip-in-ip  endpoint next-hop  color 20",
+            "tunnel: ip-in-ip(7)  endpoint 10.0.0.10  color 10  protocol ipv6  ds 46",
+            "tunnel: ip-in-ip(7)  endpoint next-hop  color 20",
+            "10.4.0.0/16",
+            "communities: encap:19",
         ],
     );
 }

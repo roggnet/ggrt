@@ -68,14 +68,16 @@ ggsh> show bgp routes 10.10.0.0/16
   10.10.0.0/16
     via 192.0.2.1  lp 100  path 65001
         communities: color:10 encap:ip-in-ip(7)
-        tunnel: ip-in-ip  endpoint 10.0.0.10  color 10  ds 46
-        tunnel: ip-in-ip  endpoint next-hop  protocol mpls
-        tunnel: type 8  sub-tlv 50
+        tunnel: ip-in-ip(7)  endpoint 10.0.0.10  color 10  ds 46
+        tunnel: ip-in-ip(7)  endpoint next-hop  protocol mpls
+        tunnel: vxlan(8)  endpoint 10.0.0.20  vn-id 100  mac aa:bb:cc:00:00:01  udp-port 4790
+        tunnel: mpls-in-gre(11)  endpoint 10.0.0.30  key 42  labels 16/17  prefix-sid index 5 srgb 16000-23999
+        tunnel: type 19  sub-tlv 50
 
 Total routes: 1
 ```
 
-`encap:ip-in-ip(7)` (other types `encap:<type>`) is the Encapsulation extended community: a tunnel of that type to the next hop. Tunnel parameters show as received, in order. Ones ggrt doesn't read show as `sub-tlv <code>`, and so do all parameters of tunnel types other than IP-in-IP. See [Tunnel Encapsulation](tunnel-encapsulation.md) for which parameters count.
+`encap:ip-in-ip(7)` is the Encapsulation extended community: a tunnel of that type to the next hop. Tunnels show their type by name and number, or `type <N>` (`encap:<N>`) for types ggrt doesn't decode. Tunnel parameters show as received, in order. Ones ggrt doesn't read, malformed ones and ones the tunnel type doesn't use show as `sub-tlv <code>`, and so do all parameters of tunnel types ggrt doesn't decode. See [Tunnel Encapsulation](tunnel-encapsulation.md) for which parameters count.
 
 `show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) from the peer's settings.
 

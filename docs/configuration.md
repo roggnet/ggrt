@@ -199,7 +199,7 @@ After `nexthop`, a line can set any of these path attributes:
 | `large-community` | Comma-separated, `65000:1:2` |
 | `originator-id` | IPv4 address |
 | `cluster-list` | Comma-separated IPv4 addresses |
-| `tunnel-encap` | Name of a `tunnel-set`, whose IP-in-IP tunnels are attached (see [Tunnel Encapsulation](tunnel-encapsulation.md)) |
+| `tunnel-encap` | Name of a `tunnel-set`, whose tunnels are attached (see [Tunnel Encapsulation](tunnel-encapsulation.md)) |
 
 AddRoute and RemoveRoute change these lines: an added route is saved as an `originate` line (replacing the line for the same prefix), and a removed one loses its line, so routes added through the API survive a restart. BGP-LS routes are saved the same way as `originate-ls` blocks, see [BGP-LS](#bgp-ls).
 

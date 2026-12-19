@@ -69,7 +69,7 @@ let attrs = PathAttrs {
 bgp.add_route(prefix, attrs).await?;
 ```
 
-Routes from `routes` carry the attribute as received. Each tunnel's `ip_in_ip()` gives the decoded IP-in-IP parameters, or `None` for other types, which are kept as raw bytes. `PeerConfig::tunnel_encap_accept` and `tunnel_encap_send` turn off the per-peer filters (default `false`).
+Routes from `routes` carry the attribute as received. Each tunnel's `info()` gives the decoded parameters, or `None` for tunnel types ggrt doesn't decode, which are kept as raw bytes. `PeerConfig::tunnel_encap_accept` and `tunnel_encap_send` turn off the per-peer filters (default `false`).
 
 ## Metrics
 

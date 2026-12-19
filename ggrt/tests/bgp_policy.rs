@@ -33,7 +33,9 @@ use ggrt::bgp::wire::ext_community::{
     from_encapsulation, from_rpki_state_community, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
 };
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, UpdateMessage};
-use ggrt::bgp::wire::tunnel_encap::{Tunnel, TunnelEncap, TunnelEndpoint, IP_IN_IP};
+use ggrt::bgp::wire::tunnel_encap::{
+    Encapsulation, Tunnel, TunnelEncap, TunnelEndpoint, TunnelType, IP_IN_IP, VXLAN,
+};
 use ggrt::conf::bgp::{
     ActionsConfig as ConfActions, Afi, BgpConfig, ExtCommunityActionConfig, RpkiCacheConfig, Safi,
     StatementConfig as ConfStatement,
@@ -1167,14 +1169,23 @@ async fn test_add_policy_same_name() {
 async fn test_policy_tunnel_encap() {
     let route_target = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
     let encap_ip_in_ip = from_encapsulation(IP_IN_IP);
-    let encap_vxlan = from_encapsulation(8);
+    let encap_vxlan = from_encapsulation(VXLAN);
     let ip_in_ip = Tunnel::new_ip_in_ip(TunnelEndpoint::Addr("10.0.0.10".parse().unwrap()));
     let colored = ip_in_ip.clone().with_color(10);
-    // Tunnel type 8, kept as raw sub-TLVs
-    let vxlan = TunnelEncap::from_bytes(&[0, 8, 0, 3, 50, 1, 0xff])
-        .unwrap()
-        .tunnels
-        .remove(0);
+    let vxlan = Tunnel::new(
+        TunnelType::Vxlan,
+        TunnelEndpoint::Addr("10.0.0.20".parse().unwrap()),
+    )
+    .with_encapsulation(&Encapsulation::VirtualNetwork {
+        vn_id: Some(100),
+        mac: None,
+    });
+    let vxlan_colored = vxlan.clone().with_color(20);
+    let gre = Tunnel::new(
+        TunnelType::Gre,
+        TunnelEndpoint::Addr("10.0.0.30".parse().unwrap()),
+    )
+    .with_encapsulation(&Encapsulation::GreKey(42));
     let accept_all = "statement { accept }";
 
     // (name, import statements, export statements, tunnels sent, ext
@@ -1189,6 +1200,16 @@ async fn test_policy_tunnel_encap() {
             vec![route_target],
             vec![colored.clone()],
             vec![route_target, encap_ip_in_ip],
+            None,
+        ),
+        (
+            "set vxlan and gre",
+            "statement { set tunnel-encap overlay-tunnels\n accept }",
+            accept_all,
+            vec![ip_in_ip.clone()],
+            vec![encap_ip_in_ip],
+            vec![vxlan.clone().with_udp_port(4790), gre.clone()],
+            vec![encap_vxlan],
             None,
         ),
         (
@@ -1281,6 +1302,36 @@ async fn test_policy_tunnel_encap() {
             vec![],
             None,
         ),
+        (
+            "match tunnel-type vxlan",
+            accept_all,
+            "statement { match tunnel-type vxlan\n set community add 65001:4\n accept }\n default accept",
+            vec![ip_in_ip.clone(), vxlan.clone()],
+            vec![],
+            vec![ip_in_ip.clone(), vxlan.clone()],
+            vec![],
+            Some(vec![0xfde9_0004]),
+        ),
+        (
+            "match tunnel-color: vxlan",
+            accept_all,
+            "statement { match tunnel-color 20\n set community add 65001:3\n accept }\n default accept",
+            vec![vxlan_colored.clone()],
+            vec![],
+            vec![vxlan_colored.clone()],
+            vec![],
+            Some(vec![0xfde9_0003]),
+        ),
+        (
+            "remove-type vxlan",
+            accept_all,
+            "statement { set tunnel-encap remove-type vxlan\n accept }",
+            vec![ip_in_ip.clone(), vxlan.clone()],
+            vec![encap_vxlan, encap_ip_in_ip],
+            vec![ip_in_ip.clone()],
+            vec![encap_ip_in_ip],
+            None,
+        ),
     ];
 
     for (
@@ -1305,6 +1356,20 @@ async fn test_policy_tunnel_encap() {
       color 10
     }}
     tunnel ip-in-ip {{
+      endpoint next-hop
+    }}
+  }}
+  tunnel-set overlay-tunnels {{
+    tunnel vxlan {{
+      endpoint 10.0.0.20
+      vn-id 100
+      udp-port 4790
+    }}
+    tunnel gre {{
+      endpoint 10.0.0.30
+      key 42
+    }}
+    tunnel vxlan {{
       endpoint next-hop
     }}
   }}

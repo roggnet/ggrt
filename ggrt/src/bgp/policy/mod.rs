@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod sets;
+pub mod set;
+pub mod set_tunnel;
 pub mod statement;
 
-pub use sets::{DefinedSetType, DefinedSets};
+pub use set::{DefinedSetType, DefinedSets};
 use statement::Action;
 pub use statement::{CommunityOp, RouteType, Statement};
 

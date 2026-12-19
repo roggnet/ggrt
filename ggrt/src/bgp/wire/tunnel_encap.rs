@@ -12,28 +12,102 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tunnel Encapsulation attribute (RFC 9012), IP-in-IP tunnels.
+//! Tunnel Encapsulation attribute (RFC 9012).
 
-use super::byte_reader::{ByteReader, Truncated};
+use super::byte_reader::{exact, ByteReader, Truncated};
 use crate::net::is_martian;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-/// IP-in-IP tunnel type (RFC 9012 Section 14.3).
+/// Tunnel type codes (RFC 9012 Section 14.4).
+pub const L2TPV3: u16 = 1;
+pub const GRE: u16 = 2;
 pub const IP_IN_IP: u16 = 7;
+pub const VXLAN: u16 = 8;
+pub const NVGRE: u16 = 9;
+pub const MPLS_IN_GRE: u16 = 11;
+pub const MPLS_IN_UDP: u16 = 13;
 
-/// Tunnel types config can name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Tunnel types we decode and config can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TunnelType {
+    L2tpv3,
+    Gre,
     IpInIp,
+    Vxlan,
+    Nvgre,
+    MplsInGre,
+    MplsInUdp,
 }
 
 impl TunnelType {
-    /// Tunnel type code (RFC 9012 Section 14.3).
+    pub const ALL: [TunnelType; 7] = [
+        TunnelType::L2tpv3,
+        TunnelType::Gre,
+        TunnelType::IpInIp,
+        TunnelType::Vxlan,
+        TunnelType::Nvgre,
+        TunnelType::MplsInGre,
+        TunnelType::MplsInUdp,
+    ];
+
+    /// Tunnel type code (RFC 9012 Section 14.4).
     pub fn code(self) -> u16 {
         match self {
+            TunnelType::L2tpv3 => L2TPV3,
+            TunnelType::Gre => GRE,
             TunnelType::IpInIp => IP_IN_IP,
+            TunnelType::Vxlan => VXLAN,
+            TunnelType::Nvgre => NVGRE,
+            TunnelType::MplsInGre => MPLS_IN_GRE,
+            TunnelType::MplsInUdp => MPLS_IN_UDP,
+        }
+    }
+
+    pub fn from_code(code: u16) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|tunnel_type| tunnel_type.code() == code)
+    }
+
+    /// Config name.
+    pub fn name(self) -> &'static str {
+        match self {
+            TunnelType::L2tpv3 => "l2tpv3",
+            TunnelType::Gre => "gre",
+            TunnelType::IpInIp => "ip-in-ip",
+            TunnelType::Vxlan => "vxlan",
+            TunnelType::Nvgre => "nvgre",
+            TunnelType::MplsInGre => "mpls-in-gre",
+            TunnelType::MplsInUdp => "mpls-in-udp",
+        }
+    }
+
+    /// Tunnels with a UDP header (RFC 9012 Section 3.3.2).
+    pub fn uses_udp(self) -> bool {
+        matches!(self, TunnelType::Vxlan | TunnelType::MplsInUdp)
+    }
+
+    /// Tunnels with a virtual network identifier (RFC 9012 Section 9.2).
+    pub fn uses_vn_id(self) -> bool {
+        matches!(self, TunnelType::Vxlan | TunnelType::Nvgre)
+    }
+
+    /// Tunnels with a GRE key (RFC 9012 Sections 3.2.4 and 3.2.5).
+    pub fn uses_gre_key(self) -> bool {
+        matches!(self, TunnelType::Gre | TunnelType::MplsInGre)
+    }
+
+    /// Whether a Protocol Type counts (RFC 9012 Section 3.4.1): an X-in-Y
+    /// tunnel carries only X.
+    pub fn carries(self, ethertype: u16) -> bool {
+        match self {
+            TunnelType::IpInIp => matches!(ethertype, ETHERTYPE_IPV4 | ETHERTYPE_IPV6),
+            TunnelType::MplsInGre | TunnelType::MplsInUdp => {
+                matches!(ethertype, ETHERTYPE_MPLS | ETHERTYPE_MPLS_MULTICAST)
+            }
+            _ => true,
         }
     }
 }
@@ -42,23 +116,30 @@ impl FromStr for TunnelType {
     type Err = String;
 
     fn from_str(name: &str) -> Result<Self, String> {
-        match name {
-            "ip-in-ip" => Ok(TunnelType::IpInIp),
-            _ => Err(format!("invalid tunnel type '{}': expected ip-in-ip", name)),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|tunnel_type| tunnel_type.name() == name)
+            .ok_or_else(|| {
+                let names: Vec<&str> = Self::ALL.iter().map(|known| known.name()).collect();
+                format!(
+                    "invalid tunnel type '{}': expected one of {}",
+                    name,
+                    names.join(", ")
+                )
+            })
     }
 }
 
 impl fmt::Display for TunnelType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TunnelType::IpInIp => write!(f, "ip-in-ip"),
-        }
+        write!(f, "{}", self.name())
     }
 }
 
-/// Sub-TLV type codes we decode.
+/// Sub-TLV type codes we decode (RFC 9012 Section 14.6).
 pub mod sub_tlv_code {
+    /// RFC 9012 Section 3.2
+    pub const ENCAPSULATION: u8 = 1;
     /// RFC 9012 Section 3.4.1
     pub const PROTOCOL_TYPE: u8 = 2;
     /// RFC 9012 Section 3.4.2
@@ -67,16 +148,37 @@ pub mod sub_tlv_code {
     pub const EGRESS_ENDPOINT: u8 = 6;
     /// RFC 9012 Section 3.3.1
     pub const DS: u8 = 7;
+    /// RFC 9012 Section 3.3.2
+    pub const UDP_DEST_PORT: u8 = 8;
+    /// RFC 9012 Section 3.5
+    pub const EMBEDDED_LABEL_HANDLING: u8 = 9;
+    /// RFC 9012 Section 3.6
+    pub const MPLS_LABEL_STACK: u8 = 10;
+    /// RFC 9012 Section 3.7
+    pub const PREFIX_SID: u8 = 11;
 }
 
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
 pub const ETHERTYPE_IPV6: u16 = 0x86dd;
+pub const ETHERTYPE_MPLS: u16 = 0x8847;
+pub const ETHERTYPE_MPLS_MULTICAST: u16 = 0x8848;
 const AFI_IPV4: u16 = 1;
 const AFI_IPV6: u16 = 2;
 /// Color extended community type and subtype (RFC 9012 Section 4.3).
 const COLOR_EXT_COMMUNITY: [u8; 2] = [0x03, 0x0b];
 /// Reserved field and Address Family of an egress endpoint.
 const ENDPOINT_HEADER_LEN: usize = 6;
+/// V and M flags of a VXLAN or NVGRE Encapsulation sub-TLV (RFC 9012
+/// Sections 14.7 and 14.8).
+const FLAG_VN_ID: u8 = 0x80;
+const FLAG_MAC: u8 = 0x40;
+/// Longest L2TPv3 cookie (RFC 9012 Section 3.2.3).
+const MAX_COOKIE_LEN: usize = 8;
+/// Prefix-SID TLV types (RFC 8669 Section 3).
+const PREFIX_SID_LABEL_INDEX: u8 = 1;
+const PREFIX_SID_ORIGINATOR_SRGB: u8 = 3;
+/// Default TTL of a label stack entry (RFC 9012 Section 3.6).
+const LABEL_TTL: u8 = 255;
 
 /// Path attribute 23.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -102,9 +204,14 @@ pub struct SubTlv {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SubTlvValue {
     EgressEndpoint(TunnelEndpoint),
+    Encapsulation(Encapsulation),
     ProtocolType(u16),
     Color(u32),
     Ds(u8),
+    UdpDestPort(u16),
+    EmbeddedLabelHandling(LabelHandling),
+    MplsLabelStack(Vec<LabelStackEntry>),
+    PrefixSid(PrefixSid),
     /// Malformed: kept and passed on, but not used (RFC 9012 Section 13).
     Malformed,
     /// Not decoded: other codes, other tunnel types.
@@ -122,13 +229,60 @@ pub enum TunnelEndpoint {
     },
 }
 
-/// What counts in an IP-in-IP tunnel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IpInIp {
+/// Encapsulation sub-TLV (RFC 9012 Section 3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Encapsulation {
+    /// VXLAN or NVGRE (Sections 3.2.1 and 3.2.2). None where the V or M
+    /// flag is clear.
+    VirtualNetwork {
+        vn_id: Option<u32>,
+        mac: Option<[u8; 6]>,
+    },
+    /// L2TPv3 (Section 3.2.3).
+    L2tpv3 { session_id: u32, cookie: Vec<u8> },
+    /// GRE or MPLS-in-GRE (Sections 3.2.4 and 3.2.5).
+    GreKey(u32),
+}
+
+/// Embedded Label Handling sub-TLV (RFC 9012 Section 3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LabelHandling {
+    /// 1: the embedded label tops the payload's label stack.
+    Payload,
+    /// 2: the embedded label goes in the virtual network identifier.
+    VirtualNetwork,
+}
+
+/// One entry of an MPLS Label Stack sub-TLV (RFC 9012 Section 3.6). The S
+/// bit is ignored on receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LabelStackEntry {
+    pub label: u32,
+    pub tc: u8,
+    pub ttl: u8,
+}
+
+/// Prefix-SID sub-TLV (RFC 9012 Section 3.7): the TLVs of RFC 8669 we read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct PrefixSid {
+    pub label_index: Option<u32>,
+    /// Originator SRGB: (first label, number of labels) per range.
+    pub srgb: Vec<(u32, u32)>,
+}
+
+/// What counts in a tunnel of a type we decode (RFC 9012 Section 13): the
+/// first of each sub-TLV that may occur once, sub-TLVs the type uses.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TunnelInfo {
     pub endpoint: Option<TunnelEndpoint>,
+    pub encapsulation: Option<Encapsulation>,
     pub colors: Vec<u32>,
     pub protocols: Vec<u16>,
     pub ds: Option<u8>,
+    pub udp_port: Option<u16>,
+    pub label_handling: Option<LabelHandling>,
+    pub label_stack: Option<Vec<LabelStackEntry>>,
+    pub prefix_sid: Option<PrefixSid>,
 }
 
 impl TunnelEncap {
@@ -163,8 +317,8 @@ impl TunnelEncap {
         self.tunnels.iter().any(valid_tunnel)
     }
 
-    /// Remove IP-in-IP tunnels whose egress endpoint is malformed or not
-    /// exactly one (RFC 9012 Sections 3.1 and 13). Returns how many.
+    /// Remove tunnels of types we decode whose egress endpoint is malformed
+    /// or not exactly one (RFC 9012 Sections 3.1 and 13). Returns how many.
     pub fn remove_invalid_tunnels(&mut self) -> usize {
         let before = self.tunnels.len();
         self.tunnels.retain(valid_tunnel);
@@ -173,14 +327,24 @@ impl TunnelEncap {
 }
 
 impl Tunnel {
-    /// An IP-in-IP tunnel to `endpoint`.
-    pub fn new_ip_in_ip(endpoint: TunnelEndpoint) -> Self {
+    /// A tunnel of `tunnel_type` to `endpoint`.
+    pub fn new(tunnel_type: TunnelType, endpoint: TunnelEndpoint) -> Self {
         let mut tunnel = Tunnel {
-            tunnel_type: IP_IN_IP,
+            tunnel_type: tunnel_type.code(),
             sub_tlvs: Vec::new(),
         };
         tunnel.push(sub_tlv_code::EGRESS_ENDPOINT, endpoint.to_bytes());
         tunnel
+    }
+
+    /// An IP-in-IP tunnel to `endpoint`.
+    pub fn new_ip_in_ip(endpoint: TunnelEndpoint) -> Self {
+        Self::new(TunnelType::IpInIp, endpoint)
+    }
+
+    pub fn with_encapsulation(mut self, encapsulation: &Encapsulation) -> Self {
+        self.push(sub_tlv_code::ENCAPSULATION, encapsulation.to_bytes());
+        self
     }
 
     pub fn with_color(mut self, color: u32) -> Self {
@@ -204,10 +368,43 @@ impl Tunnel {
         self
     }
 
+    pub fn with_udp_port(mut self, port: u16) -> Self {
+        self.push(sub_tlv_code::UDP_DEST_PORT, port.to_be_bytes().to_vec());
+        self
+    }
+
+    pub fn with_label_handling(mut self, handling: LabelHandling) -> Self {
+        self.push(sub_tlv_code::EMBEDDED_LABEL_HANDLING, vec![handling.code()]);
+        self
+    }
+
+    /// An MPLS Label Stack sub-TLV, topmost first, TC 0 and TTL 255 (RFC
+    /// 9012 Section 3.6).
+    pub fn with_label_stack(mut self, labels: &[u32]) -> Self {
+        let raw = labels
+            .iter()
+            .flat_map(|label| {
+                let entry = LabelStackEntry {
+                    label: *label,
+                    tc: 0,
+                    ttl: LABEL_TTL,
+                };
+                entry.to_bytes()
+            })
+            .collect();
+        self.push(sub_tlv_code::MPLS_LABEL_STACK, raw);
+        self
+    }
+
+    pub fn with_prefix_sid(mut self, prefix_sid: &PrefixSid) -> Self {
+        self.push(sub_tlv_code::PREFIX_SID, prefix_sid.to_bytes());
+        self
+    }
+
     fn push(&mut self, code: u8, raw: Vec<u8>) {
-        let value = match self.tunnel_type {
-            IP_IN_IP => decode_ip_in_ip(code, &raw),
-            _ => SubTlvValue::Raw,
+        let value = match TunnelType::from_code(self.tunnel_type) {
+            Some(tunnel_type) => decode_sub_tlv(tunnel_type, code, &raw),
+            None => SubTlvValue::Raw,
         };
         self.sub_tlvs.push(SubTlv { code, raw, value });
     }
@@ -216,33 +413,43 @@ impl Tunnel {
         &self.sub_tlvs
     }
 
-    /// What counts in an IP-in-IP tunnel (RFC 9012 Section 13); None for
-    /// other types.
-    pub fn ip_in_ip(&self) -> Option<IpInIp> {
-        if self.tunnel_type != IP_IN_IP {
-            return None;
-        }
-        let mut view = IpInIp {
-            endpoint: None,
-            colors: Vec::new(),
-            protocols: Vec::new(),
-            ds: None,
-        };
+    /// What counts in the tunnel (RFC 9012 Section 13); None for types we
+    /// don't decode.
+    pub fn info(&self) -> Option<TunnelInfo> {
+        let tunnel_type = TunnelType::from_code(self.tunnel_type)?;
+        let mut info = TunnelInfo::default();
         for sub_tlv in &self.sub_tlvs {
             match &sub_tlv.value {
-                SubTlvValue::EgressEndpoint(endpoint) if view.endpoint.is_none() => {
-                    view.endpoint = Some(endpoint.clone());
+                SubTlvValue::EgressEndpoint(endpoint) => {
+                    info.endpoint.get_or_insert_with(|| endpoint.clone());
                 }
-                SubTlvValue::Color(color) => view.colors.push(*color),
-                // RFC 9012 Section 3.4.1: IP-in-IP carries IP only
-                SubTlvValue::ProtocolType(ethertype @ (ETHERTYPE_IPV4 | ETHERTYPE_IPV6)) => {
-                    view.protocols.push(*ethertype)
+                SubTlvValue::Encapsulation(encapsulation) => {
+                    info.encapsulation
+                        .get_or_insert_with(|| encapsulation.clone());
                 }
-                SubTlvValue::Ds(ds) if view.ds.is_none() => view.ds = Some(*ds),
+                SubTlvValue::Color(color) => info.colors.push(*color),
+                SubTlvValue::ProtocolType(ethertype) if tunnel_type.carries(*ethertype) => {
+                    info.protocols.push(*ethertype)
+                }
+                SubTlvValue::Ds(ds) => {
+                    info.ds.get_or_insert(*ds);
+                }
+                SubTlvValue::UdpDestPort(port) => {
+                    info.udp_port.get_or_insert(*port);
+                }
+                SubTlvValue::EmbeddedLabelHandling(handling) => {
+                    info.label_handling.get_or_insert(*handling);
+                }
+                SubTlvValue::MplsLabelStack(stack) => {
+                    info.label_stack.get_or_insert_with(|| stack.clone());
+                }
+                SubTlvValue::PrefixSid(prefix_sid) => {
+                    info.prefix_sid.get_or_insert_with(|| prefix_sid.clone());
+                }
                 _ => {}
             }
         }
-        Some(view)
+        Some(info)
     }
 }
 
@@ -295,6 +502,75 @@ impl TunnelEndpoint {
     }
 }
 
+impl Encapsulation {
+    /// The Encapsulation sub-TLV value, flags and reserved bytes zero
+    /// unless set.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Encapsulation::VirtualNetwork { vn_id, mac } => {
+                let mut flags = 0;
+                if vn_id.is_some() {
+                    flags |= FLAG_VN_ID;
+                }
+                if mac.is_some() {
+                    flags |= FLAG_MAC;
+                }
+                let vn_id = vn_id.unwrap_or_default().to_be_bytes();
+                let mut raw = vec![flags, vn_id[1], vn_id[2], vn_id[3]];
+                raw.extend_from_slice(&mac.unwrap_or_default());
+                raw.extend_from_slice(&[0, 0]);
+                raw
+            }
+            Encapsulation::L2tpv3 { session_id, cookie } => {
+                let mut raw = session_id.to_be_bytes().to_vec();
+                raw.extend_from_slice(cookie);
+                raw
+            }
+            Encapsulation::GreKey(key) => key.to_be_bytes().to_vec(),
+        }
+    }
+}
+
+impl LabelHandling {
+    pub fn code(self) -> u8 {
+        match self {
+            LabelHandling::Payload => 1,
+            LabelHandling::VirtualNetwork => 2,
+        }
+    }
+}
+
+impl LabelStackEntry {
+    /// RFC 3032 Section 2.1, S bit clear.
+    fn to_bytes(self) -> [u8; 4] {
+        ((self.label & 0xf_ffff) << 12 | u32::from(self.tc & 0x7) << 9 | u32::from(self.ttl))
+            .to_be_bytes()
+    }
+}
+
+impl PrefixSid {
+    /// The value of a BGP Prefix-SID attribute (RFC 8669 Section 3), flags
+    /// and reserved bytes zero.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut raw = Vec::new();
+        if let Some(index) = self.label_index {
+            raw.extend_from_slice(&[PREFIX_SID_LABEL_INDEX, 0, 7, 0, 0, 0]);
+            raw.extend_from_slice(&index.to_be_bytes());
+        }
+        if !self.srgb.is_empty() {
+            let len = 2 + 6 * self.srgb.len();
+            raw.push(PREFIX_SID_ORIGINATOR_SRGB);
+            raw.extend_from_slice(&(len as u16).to_be_bytes());
+            raw.extend_from_slice(&[0, 0]);
+            for (first, count) in &self.srgb {
+                raw.extend_from_slice(&first.to_be_bytes()[1..]);
+                raw.extend_from_slice(&count.to_be_bytes()[1..]);
+            }
+        }
+        raw
+    }
+}
+
 fn read_tunnel(reader: &mut ByteReader) -> Result<Tunnel, Truncated> {
     let tunnel_type = reader.u16()?;
     let len = reader.u16()?;
@@ -314,28 +590,144 @@ fn read_tunnel(reader: &mut ByteReader) -> Result<Tunnel, Truncated> {
     Ok(tunnel)
 }
 
-fn decode_ip_in_ip(code: u8, raw: &[u8]) -> SubTlvValue {
-    match code {
-        sub_tlv_code::EGRESS_ENDPOINT => decode_endpoint(raw),
+/// A sub-TLV of a tunnel type we decode. One that doesn't apply to the
+/// type is Raw (RFC 9012 Sections 3.3 and 13).
+fn decode_sub_tlv(tunnel_type: TunnelType, code: u8, raw: &[u8]) -> SubTlvValue {
+    let value = match code {
+        sub_tlv_code::EGRESS_ENDPOINT => return decode_endpoint(raw),
+        sub_tlv_code::ENCAPSULATION => return decode_encapsulation(tunnel_type, raw),
         // RFC 9012 Section 3.4.1: 0xFFFF is reserved, malformed
-        sub_tlv_code::PROTOCOL_TYPE => match raw.try_into().map(u16::from_be_bytes) {
-            Ok(0xffff) | Err(_) => SubTlvValue::Malformed,
-            Ok(ethertype) => SubTlvValue::ProtocolType(ethertype),
+        sub_tlv_code::PROTOCOL_TYPE => match exact(raw).map(u16::from_be_bytes) {
+            Ok(0xffff) | Err(_) => None,
+            Ok(ethertype) => Some(SubTlvValue::ProtocolType(ethertype)),
         },
         // RFC 9012 Section 3.4.2
         sub_tlv_code::COLOR => match raw.strip_prefix(&COLOR_EXT_COMMUNITY[..]) {
-            Some([_, _, color @ ..]) => match color.try_into() {
-                Ok(octets) => SubTlvValue::Color(u32::from_be_bytes(octets)),
-                Err(_) => SubTlvValue::Malformed,
-            },
-            _ => SubTlvValue::Malformed,
+            Some([_, _, color @ ..]) => exact(color)
+                .ok()
+                .map(|octets| SubTlvValue::Color(u32::from_be_bytes(octets))),
+            _ => None,
         },
         sub_tlv_code::DS => match raw {
-            [ds] => SubTlvValue::Ds(*ds),
-            _ => SubTlvValue::Malformed,
+            [ds] => Some(SubTlvValue::Ds(*ds)),
+            _ => None,
         },
-        _ => SubTlvValue::Raw,
+        sub_tlv_code::UDP_DEST_PORT if !tunnel_type.uses_udp() => return SubTlvValue::Raw,
+        // RFC 9012 Section 3.3.2: port 0 is malformed
+        sub_tlv_code::UDP_DEST_PORT => match exact(raw).map(u16::from_be_bytes) {
+            Ok(0) | Err(_) => None,
+            Ok(port) => Some(SubTlvValue::UdpDestPort(port)),
+        },
+        // RFC 9012 Section 3.5: disregarded without a VN-ID
+        sub_tlv_code::EMBEDDED_LABEL_HANDLING if !tunnel_type.uses_vn_id() => {
+            return SubTlvValue::Raw
+        }
+        sub_tlv_code::EMBEDDED_LABEL_HANDLING => match raw {
+            [1] => Some(SubTlvValue::EmbeddedLabelHandling(LabelHandling::Payload)),
+            [2] => Some(SubTlvValue::EmbeddedLabelHandling(
+                LabelHandling::VirtualNetwork,
+            )),
+            _ => None,
+        },
+        sub_tlv_code::MPLS_LABEL_STACK => decode_label_stack(raw).map(SubTlvValue::MplsLabelStack),
+        sub_tlv_code::PREFIX_SID => decode_prefix_sid(raw).map(SubTlvValue::PrefixSid),
+        _ => return SubTlvValue::Raw,
+    };
+    value.unwrap_or(SubTlvValue::Malformed)
+}
+
+/// RFC 9012 Section 3.2. Raw for types without an Encapsulation sub-TLV.
+fn decode_encapsulation(tunnel_type: TunnelType, raw: &[u8]) -> SubTlvValue {
+    let encapsulation = match tunnel_type {
+        TunnelType::Vxlan | TunnelType::Nvgre => {
+            exact::<12>(raw)
+                .ok()
+                .map(|value| Encapsulation::VirtualNetwork {
+                    vn_id: (value[0] & FLAG_VN_ID != 0)
+                        .then(|| u32::from_be_bytes([0, value[1], value[2], value[3]])),
+                    mac: (value[0] & FLAG_MAC != 0)
+                        .then(|| [value[4], value[5], value[6], value[7], value[8], value[9]]),
+                })
+        }
+        // Section 3.2.3: a non-zero Session ID, a cookie of up to 8 octets
+        TunnelType::L2tpv3 => match raw.split_first_chunk::<4>() {
+            Some((session_id, cookie)) if cookie.len() <= MAX_COOKIE_LEN => {
+                match u32::from_be_bytes(*session_id) {
+                    0 => None,
+                    session_id => Some(Encapsulation::L2tpv3 {
+                        session_id,
+                        cookie: cookie.to_vec(),
+                    }),
+                }
+            }
+            _ => None,
+        },
+        TunnelType::Gre | TunnelType::MplsInGre => exact(raw)
+            .ok()
+            .map(|key| Encapsulation::GreKey(u32::from_be_bytes(key))),
+        TunnelType::IpInIp | TunnelType::MplsInUdp => return SubTlvValue::Raw,
+    };
+    encapsulation.map_or(SubTlvValue::Malformed, SubTlvValue::Encapsulation)
+}
+
+/// RFC 9012 Section 3.6: a multiple of 4 octets.
+fn decode_label_stack(raw: &[u8]) -> Option<Vec<LabelStackEntry>> {
+    let (entries, []) = raw.as_chunks::<4>() else {
+        return None;
+    };
+    let stack = entries
+        .iter()
+        .map(|entry| {
+            let entry = u32::from_be_bytes(*entry);
+            LabelStackEntry {
+                label: entry >> 12,
+                tc: ((entry >> 9) & 0x7) as u8,
+                ttl: (entry & 0xff) as u8,
+            }
+        })
+        .collect();
+    Some(stack)
+}
+
+/// RFC 9012 Section 3.7: the value of a BGP Prefix-SID attribute, RFC 8669
+/// Section 3. Other TLVs are ignored.
+fn decode_prefix_sid(raw: &[u8]) -> Option<PrefixSid> {
+    let mut reader = ByteReader::new(raw);
+    let mut prefix_sid = PrefixSid::default();
+    while !reader.is_empty() {
+        let tlv_type = reader.u8().ok()?;
+        let len = reader.u16().ok()?;
+        let value = reader.bytes(len.into()).ok()?;
+        match tlv_type {
+            // RFC 8669 Section 3.1: Reserved, Flags, Label Index
+            PREFIX_SID_LABEL_INDEX => {
+                let value = exact::<7>(value).ok()?;
+                prefix_sid
+                    .label_index
+                    .get_or_insert(u32::from_be_bytes([value[3], value[4], value[5], value[6]]));
+            }
+            // RFC 8669 Section 3.2: Flags, then 6-octet ranges
+            PREFIX_SID_ORIGINATOR_SRGB => {
+                let (ranges, []) = value.get(2..)?.as_chunks::<6>() else {
+                    return None;
+                };
+                if ranges.is_empty() {
+                    return None;
+                }
+                prefix_sid.srgb = ranges
+                    .iter()
+                    .map(|range| {
+                        (
+                            u32::from_be_bytes([0, range[0], range[1], range[2]]),
+                            u32::from_be_bytes([0, range[3], range[4], range[5]]),
+                        )
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
     }
+    Some(prefix_sid)
 }
 
 /// RFC 9012 Section 3.1.
@@ -360,10 +752,11 @@ fn decode_endpoint(raw: &[u8]) -> SubTlvValue {
     SubTlvValue::EgressEndpoint(endpoint)
 }
 
-/// RFC 9012 Sections 3.1 and 13: an IP-in-IP tunnel needs exactly one
-/// egress endpoint, well formed and not a martian. Other types are valid.
+/// RFC 9012 Sections 3.1 and 13: a tunnel of a type we decode needs exactly
+/// one egress endpoint, well formed and not a martian. Other types are
+/// valid.
 fn valid_tunnel(tunnel: &Tunnel) -> bool {
-    if tunnel.tunnel_type != IP_IN_IP {
+    if TunnelType::from_code(tunnel.tunnel_type).is_none() {
         return true;
     }
     let mut endpoints = tunnel
@@ -384,6 +777,9 @@ fn valid_tunnel(tunnel: &Tunnel) -> bool {
 mod tests {
     use super::*;
     use std::slice;
+
+    /// A tunnel type we don't decode.
+    const GENEVE: u16 = 19;
 
     fn tlv(tunnel_type: u16, sub_tlvs: &[Vec<u8>]) -> Vec<u8> {
         let value = sub_tlvs.concat();
@@ -501,10 +897,147 @@ mod tests {
             (
                 "unknown tunnel type",
                 tlv(
-                    8,
+                    GENEVE,
                     &[endpoint_v4([10, 0, 0, 1]), sub(sub_tlv_code::DS, &[1])],
                 ),
                 vec![vec![SubTlvValue::Raw, SubTlvValue::Raw]],
+            ),
+            (
+                // RFC 9012 Section 3.2.1: reserved flags and bytes kept
+                "vxlan: vn-id, mac, udp port",
+                tlv(
+                    VXLAN,
+                    &[
+                        endpoint_v4([10, 0, 0, 1]),
+                        sub(
+                            sub_tlv_code::ENCAPSULATION,
+                            &[0xc1, 0, 0, 100, 0xaa, 0xbb, 0xcc, 0, 0, 1, 0xff, 0xff],
+                        ),
+                        sub(sub_tlv_code::UDP_DEST_PORT, &[0x12, 0xb6]),
+                        sub(sub_tlv_code::EMBEDDED_LABEL_HANDLING, &[2]),
+                    ],
+                ),
+                vec![vec![
+                    v4([10, 0, 0, 1]),
+                    SubTlvValue::Encapsulation(Encapsulation::VirtualNetwork {
+                        vn_id: Some(100),
+                        mac: Some([0xaa, 0xbb, 0xcc, 0, 0, 1]),
+                    }),
+                    SubTlvValue::UdpDestPort(4790),
+                    SubTlvValue::EmbeddedLabelHandling(LabelHandling::VirtualNetwork),
+                ]],
+            ),
+            (
+                // RFC 9012 Section 3.2.2: fields without their flag disregarded
+                "nvgre: no flags",
+                tlv(
+                    NVGRE,
+                    &[sub(
+                        sub_tlv_code::ENCAPSULATION,
+                        &[0, 0, 0, 7, 1, 2, 3, 4, 5, 6, 0, 0],
+                    )],
+                ),
+                vec![vec![SubTlvValue::Encapsulation(
+                    Encapsulation::VirtualNetwork {
+                        vn_id: None,
+                        mac: None,
+                    },
+                )]],
+            ),
+            (
+                "l2tpv3: session and cookie",
+                tlv(
+                    L2TPV3,
+                    &[sub(sub_tlv_code::ENCAPSULATION, &[0, 0, 0, 9, 0xde, 0xad])],
+                ),
+                vec![vec![SubTlvValue::Encapsulation(Encapsulation::L2tpv3 {
+                    session_id: 9,
+                    cookie: vec![0xde, 0xad],
+                })]],
+            ),
+            (
+                "gre and mpls-in-gre: key",
+                [
+                    tlv(GRE, &[sub(sub_tlv_code::ENCAPSULATION, &[0, 0, 0, 42])]),
+                    tlv(
+                        MPLS_IN_GRE,
+                        &[sub(sub_tlv_code::ENCAPSULATION, &[0, 0, 1, 0])],
+                    ),
+                ]
+                .concat(),
+                vec![
+                    vec![SubTlvValue::Encapsulation(Encapsulation::GreKey(42))],
+                    vec![SubTlvValue::Encapsulation(Encapsulation::GreKey(256))],
+                ],
+            ),
+            (
+                // RFC 9012 Sections 3.6 and 3.7, unknown Prefix-SID TLV kept
+                "mpls-in-udp: labels and prefix-sid",
+                tlv(
+                    MPLS_IN_UDP,
+                    &[
+                        sub(
+                            sub_tlv_code::MPLS_LABEL_STACK,
+                            &[0, 1, 0, 0xff, 0, 1, 0x13, 0x40],
+                        ),
+                        sub(
+                            sub_tlv_code::PREFIX_SID,
+                            &[
+                                1, 0, 7, 0, 0, 0, 0, 0, 0, 5, //
+                                3, 0, 8, 0, 0, 0, 0x3e, 0x80, 0, 0x1f, 0x40, //
+                                99, 0, 1, 7,
+                            ],
+                        ),
+                    ],
+                ),
+                vec![vec![
+                    SubTlvValue::MplsLabelStack(vec![
+                        LabelStackEntry {
+                            label: 16,
+                            tc: 0,
+                            ttl: 255,
+                        },
+                        LabelStackEntry {
+                            label: 17,
+                            tc: 1,
+                            ttl: 64,
+                        },
+                    ]),
+                    SubTlvValue::PrefixSid(PrefixSid {
+                        label_index: Some(5),
+                        srgb: vec![(16000, 8000)],
+                    }),
+                ]],
+            ),
+            (
+                // RFC 9012 Sections 3.2 and 3.3: not used by the type
+                "sub-TLVs the type doesn't use",
+                [
+                    tlv(
+                        IP_IN_IP,
+                        &[
+                            sub(sub_tlv_code::ENCAPSULATION, &[0, 0, 0, 1]),
+                            sub(sub_tlv_code::UDP_DEST_PORT, &[0x12, 0xb5]),
+                        ],
+                    ),
+                    tlv(
+                        MPLS_IN_UDP,
+                        &[sub(sub_tlv_code::ENCAPSULATION, &[0, 0, 0, 1])],
+                    ),
+                    tlv(
+                        GRE,
+                        &[
+                            sub(sub_tlv_code::UDP_DEST_PORT, &[0x12, 0xb5]),
+                            sub(sub_tlv_code::EMBEDDED_LABEL_HANDLING, &[1]),
+                        ],
+                    ),
+                ]
+                .concat(),
+                vec![
+                    vec![SubTlvValue::Raw, SubTlvValue::Raw],
+                    vec![SubTlvValue::Raw],
+                    vec![SubTlvValue::Raw, SubTlvValue::Raw],
+                ],
             ),
             (
                 "two tunnels",
@@ -625,7 +1158,28 @@ mod tests {
                 0,
                 1,
             ),
-            ("Section 13: unknown tunnel type kept", tlv(8, &[]), 1, 0),
+            (
+                "Section 13: unknown tunnel type kept",
+                tlv(GENEVE, &[]),
+                1,
+                0,
+            ),
+            ("Section 13: vxlan without endpoint", tlv(VXLAN, &[]), 0, 1),
+            (
+                "Section 3.1: martian gre endpoint",
+                tlv(GRE, &[endpoint_v4([0, 0, 0, 1])]),
+                0,
+                1,
+            ),
+            (
+                "Section 13: every type we decode needs one endpoint",
+                TunnelType::ALL
+                    .iter()
+                    .flat_map(|tunnel_type| tlv(tunnel_type.code(), slice::from_ref(&good)))
+                    .collect(),
+                TunnelType::ALL.len(),
+                0,
+            ),
             (
                 "Section 13: bad tunnel removed, good one kept",
                 [tlv(IP_IN_IP, &[]), tlv(IP_IN_IP, slice::from_ref(&good))].concat(),
@@ -706,10 +1260,10 @@ mod tests {
             );
             let encap = TunnelEncap::from_bytes(&bytes).unwrap();
             assert_eq!(encap.tunnels[0].sub_tlvs()[2].value(), &value, "{name}");
-            let view = encap.tunnels[0].ip_in_ip().unwrap();
-            assert_eq!(view.ds, Some(46), "{name}");
+            let info = encap.tunnels[0].info().unwrap();
+            assert_eq!(info.ds, Some(46), "{name}");
             assert!(
-                view.colors.is_empty() && view.protocols.is_empty(),
+                info.colors.is_empty() && info.protocols.is_empty(),
                 "{name}"
             );
             assert_eq!(encap.to_bytes(), bytes, "{name}");
@@ -732,19 +1286,271 @@ mod tests {
         let decoded = TunnelEncap::from_bytes(&encap.to_bytes()).unwrap();
         assert_eq!(decoded, encap);
         assert_eq!(
-            encap.tunnels[0].ip_in_ip(),
-            Some(IpInIp {
+            encap.tunnels[0].info(),
+            Some(TunnelInfo {
                 endpoint: Some(TunnelEndpoint::Addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))),
                 colors: vec![10, 20],
                 protocols: vec![ETHERTYPE_IPV4],
                 ds: Some(46),
+                ..Default::default()
             })
         );
         assert_eq!(
-            encap.tunnels[1].ip_in_ip().unwrap().endpoint,
+            encap.tunnels[1].info().unwrap().endpoint,
             Some(TunnelEndpoint::Addr(IpAddr::V6(v6)))
         );
-        let other = TunnelEncap::from_bytes(&tlv(8, &[])).unwrap();
-        assert_eq!(other.tunnels[0].ip_in_ip(), None);
+        let other = TunnelEncap::from_bytes(&tlv(GENEVE, &[])).unwrap();
+        assert_eq!(other.tunnels[0].info(), None);
+
+        let endpoint = TunnelEndpoint::Addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        let vn = Encapsulation::VirtualNetwork {
+            vn_id: Some(100),
+            mac: Some([0xaa, 0xbb, 0xcc, 0, 0, 1]),
+        };
+        let prefix_sid = PrefixSid {
+            label_index: Some(5),
+            srgb: vec![(16000, 8000), (100000, 10)],
+        };
+        let vxlan = Tunnel::new(TunnelType::Vxlan, endpoint.clone())
+            .with_encapsulation(&vn)
+            .with_udp_port(4790)
+            .with_label_handling(LabelHandling::Payload)
+            .with_label_stack(&[16, 0xf_ffff])
+            .with_prefix_sid(&prefix_sid);
+        let l2tpv3 = Tunnel::new(TunnelType::L2tpv3, endpoint.clone()).with_encapsulation(
+            &Encapsulation::L2tpv3 {
+                session_id: 9,
+                cookie: vec![1; 8],
+            },
+        );
+        let encap = TunnelEncap {
+            tunnels: vec![vxlan, l2tpv3],
+        };
+        let decoded = TunnelEncap::from_bytes(&encap.to_bytes()).unwrap();
+        assert_eq!(decoded, encap);
+        assert!(decoded.is_valid());
+        assert_eq!(
+            decoded.tunnels[0].info(),
+            Some(TunnelInfo {
+                endpoint: Some(endpoint),
+                encapsulation: Some(vn),
+                udp_port: Some(4790),
+                label_handling: Some(LabelHandling::Payload),
+                label_stack: Some(vec![
+                    LabelStackEntry {
+                        label: 16,
+                        tc: 0,
+                        ttl: 255,
+                    },
+                    LabelStackEntry {
+                        label: 0xf_ffff,
+                        tc: 0,
+                        ttl: 255,
+                    },
+                ]),
+                prefix_sid: Some(prefix_sid),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn test_malformed_sub_tlvs() {
+        // RFC 9012 Section 13: kept and passed on, but not used
+        let cases = vec![
+            (
+                "Section 3.2.1: vxlan encapsulation of 11 octets",
+                VXLAN,
+                sub(sub_tlv_code::ENCAPSULATION, &[0x80; 11]),
+            ),
+            (
+                "Section 3.2.2: nvgre encapsulation of 13 octets",
+                NVGRE,
+                sub(sub_tlv_code::ENCAPSULATION, &[0x80; 13]),
+            ),
+            (
+                "Section 3.2.3: l2tpv3 session id 0",
+                L2TPV3,
+                sub(sub_tlv_code::ENCAPSULATION, &[0, 0, 0, 0]),
+            ),
+            (
+                "Section 3.2.3: l2tpv3 cookie of 9 octets",
+                L2TPV3,
+                sub(sub_tlv_code::ENCAPSULATION, &[1; 13]),
+            ),
+            (
+                "Section 3.2.3: l2tpv3 encapsulation of 3 octets",
+                L2TPV3,
+                sub(sub_tlv_code::ENCAPSULATION, &[1; 3]),
+            ),
+            (
+                "Section 3.2.4: gre key of 5 octets",
+                GRE,
+                sub(sub_tlv_code::ENCAPSULATION, &[1; 5]),
+            ),
+            (
+                "Section 3.2.5: mpls-in-gre key of 3 octets",
+                MPLS_IN_GRE,
+                sub(sub_tlv_code::ENCAPSULATION, &[1; 3]),
+            ),
+            (
+                "Section 3.3.2: udp port 0",
+                VXLAN,
+                sub(sub_tlv_code::UDP_DEST_PORT, &[0, 0]),
+            ),
+            (
+                "Section 3.3.2: udp port of 3 octets",
+                MPLS_IN_UDP,
+                sub(sub_tlv_code::UDP_DEST_PORT, &[0, 0, 1]),
+            ),
+            (
+                "Section 3.5: label handling 3",
+                VXLAN,
+                sub(sub_tlv_code::EMBEDDED_LABEL_HANDLING, &[3]),
+            ),
+            (
+                "Section 3.5: label handling of 2 octets",
+                VXLAN,
+                sub(sub_tlv_code::EMBEDDED_LABEL_HANDLING, &[1, 1]),
+            ),
+            (
+                "Section 3.6: label stack of 5 octets",
+                GRE,
+                sub(sub_tlv_code::MPLS_LABEL_STACK, &[0, 1, 0, 0xff, 0]),
+            ),
+            (
+                "Section 3.7: label index of 6 octets",
+                GRE,
+                sub(sub_tlv_code::PREFIX_SID, &[1, 0, 6, 0, 0, 0, 0, 0, 5]),
+            ),
+            (
+                "Section 3.7: srgb without a range",
+                GRE,
+                sub(sub_tlv_code::PREFIX_SID, &[3, 0, 2, 0, 0]),
+            ),
+            (
+                "Section 3.7: srgb of 9 octets",
+                GRE,
+                sub(
+                    sub_tlv_code::PREFIX_SID,
+                    &[3, 0, 9, 0, 0, 0, 0, 1, 0, 0, 1, 0],
+                ),
+            ),
+            (
+                "Section 3.7: prefix-sid TLV overruns",
+                GRE,
+                sub(sub_tlv_code::PREFIX_SID, &[1, 0, 7, 0, 0, 0]),
+            ),
+        ];
+        for (name, tunnel_type, extra) in cases {
+            let bytes = tlv(tunnel_type, &[endpoint_v4([10, 0, 0, 1]), extra]);
+            let mut encap = TunnelEncap::from_bytes(&bytes).unwrap();
+            let tunnel = &encap.tunnels[0];
+            assert_eq!(
+                tunnel.sub_tlvs()[1].value(),
+                &SubTlvValue::Malformed,
+                "{name}"
+            );
+            let info = tunnel.info().unwrap();
+            assert_eq!(
+                info,
+                TunnelInfo {
+                    endpoint: info.endpoint.clone(),
+                    ..Default::default()
+                },
+                "{name}"
+            );
+            assert_eq!(encap.remove_invalid_tunnels(), 0, "{name}");
+            assert_eq!(encap.to_bytes(), bytes, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_info_counts_first_and_used() {
+        // RFC 9012 Section 13: first of each, Protocol Type and Color all
+        let endpoint = endpoint_v4([10, 0, 0, 1]);
+        let repeated = [
+            endpoint.clone(),
+            sub(
+                sub_tlv_code::ENCAPSULATION,
+                &[0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            sub(
+                sub_tlv_code::ENCAPSULATION,
+                &[0x80, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            sub(sub_tlv_code::UDP_DEST_PORT, &[0, 0]),
+            sub(sub_tlv_code::UDP_DEST_PORT, &[0x12, 0xb6]),
+            sub(sub_tlv_code::UDP_DEST_PORT, &[0x12, 0xb7]),
+            sub(sub_tlv_code::EMBEDDED_LABEL_HANDLING, &[1]),
+            sub(sub_tlv_code::EMBEDDED_LABEL_HANDLING, &[2]),
+            sub(sub_tlv_code::MPLS_LABEL_STACK, &[0, 1, 0, 0xff]),
+            sub(sub_tlv_code::MPLS_LABEL_STACK, &[0, 2, 0, 0xff]),
+            sub(sub_tlv_code::PROTOCOL_TYPE, &[0x08, 0x00]),
+            sub(sub_tlv_code::PROTOCOL_TYPE, &[0x88, 0x47]),
+            sub(sub_tlv_code::COLOR, &[0x03, 0x0b, 0, 0, 0, 0, 0, 1]),
+            sub(sub_tlv_code::COLOR, &[0x03, 0x0b, 0, 0, 0, 0, 0, 2]),
+        ];
+        let encap = TunnelEncap::from_bytes(&tlv(VXLAN, &repeated)).unwrap();
+        let info = encap.tunnels[0].info().unwrap();
+        assert_eq!(
+            info.encapsulation,
+            Some(Encapsulation::VirtualNetwork {
+                vn_id: Some(1),
+                mac: None
+            })
+        );
+        assert_eq!(info.udp_port, Some(4790));
+        assert_eq!(info.label_handling, Some(LabelHandling::Payload));
+        assert_eq!(info.label_stack.map(|stack| stack[0].label), Some(16));
+        assert_eq!(info.protocols, vec![ETHERTYPE_IPV4, ETHERTYPE_MPLS]);
+        assert_eq!(info.colors, vec![1, 2]);
+
+        // Section 3.4.1: an X-in-Y tunnel carries only X. Section 3.5:
+        // label handling counts only with a VN-ID.
+        let others = [
+            endpoint,
+            sub(sub_tlv_code::PROTOCOL_TYPE, &[0x08, 0x00]),
+            sub(sub_tlv_code::PROTOCOL_TYPE, &[0x88, 0x47]),
+            sub(sub_tlv_code::EMBEDDED_LABEL_HANDLING, &[1]),
+        ];
+        let cases = [
+            (GRE, vec![ETHERTYPE_IPV4, ETHERTYPE_MPLS], None),
+            (
+                NVGRE,
+                vec![ETHERTYPE_IPV4, ETHERTYPE_MPLS],
+                Some(LabelHandling::Payload),
+            ),
+            (MPLS_IN_GRE, vec![ETHERTYPE_MPLS], None),
+            (MPLS_IN_UDP, vec![ETHERTYPE_MPLS], None),
+            (IP_IN_IP, vec![ETHERTYPE_IPV4], None),
+        ];
+        for (tunnel_type, protocols, handling) in cases {
+            let encap = TunnelEncap::from_bytes(&tlv(tunnel_type, &others)).unwrap();
+            let info = encap.tunnels[0].info().unwrap();
+            assert_eq!(info.protocols, protocols, "type {tunnel_type}");
+            assert_eq!(info.label_handling, handling, "type {tunnel_type}");
+        }
+    }
+
+    #[test]
+    fn test_tunnel_type_names() {
+        let names = [
+            (L2TPV3, "l2tpv3"),
+            (GRE, "gre"),
+            (IP_IN_IP, "ip-in-ip"),
+            (VXLAN, "vxlan"),
+            (NVGRE, "nvgre"),
+            (MPLS_IN_GRE, "mpls-in-gre"),
+            (MPLS_IN_UDP, "mpls-in-udp"),
+        ];
+        for (code, name) in names {
+            let tunnel_type = TunnelType::from_code(code).unwrap();
+            assert_eq!(tunnel_type.code(), code);
+            assert_eq!(name.parse::<TunnelType>(), Ok(tunnel_type));
+            assert_eq!(tunnel_type.to_string(), name);
+        }
+        assert_eq!(TunnelType::from_code(GENEVE), None);
+        assert!("geneve".parse::<TunnelType>().is_err());
     }
 }
