@@ -17,7 +17,7 @@ use crate::bgp::log::{info, warn};
 use crate::bgp::peer::outgoing::{
     batch_announcements, propagate_routes_to_peer, PeerExportContext,
 };
-use crate::bgp::table::rib_loc::RouteDelta;
+use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{split_withdrawals, RouteKey, RoutePath, Withdrawal};
 use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
@@ -103,7 +103,7 @@ impl BgpServer {
             };
 
             let (loc_rib, adj_rib_out) = self.rib.export_tables(*peer_addr);
-            propagate_routes_to_peer(&ctx, &delta, loc_rib, adj_rib_out);
+            propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
         }
     }
 
@@ -184,17 +184,16 @@ impl BgpServer {
 
         let all_keys: Vec<RouteKey> = self
             .rib
-            .loc_rib()
-            .get_routes(Some(AfiSafi::new(afi, safi)))
-            .iter()
-            .map(|route| route.key.clone())
+            .loc()
+            .routes(Some(AfiSafi::new(afi, safi)))
+            .map(|dest| dest.key.clone())
             .collect();
         let delta = RouteDelta {
             best_changed: all_keys.clone(),
             changed: all_keys,
         };
         let (loc_rib, adj_rib_out) = self.rib.export_tables(peer_ip);
-        propagate_routes_to_peer(&ctx, &delta, loc_rib, adj_rib_out);
+        propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
 
         info!(%peer_ip, ?afi, "resent routes to peer");
     }

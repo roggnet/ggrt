@@ -19,14 +19,25 @@
 use super::BgpServer;
 use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerOp, PeerStatistics};
-use crate::bgp::table::rib_in::AdjRibIn;
-use crate::bgp::table::AdjRibOut;
-use crate::bgp::wire::multiprotocol::AfiSafi;
+use crate::bgp::table::{AdjRibOut, PerFamily};
+use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::telemetry::{Telemetry, Unit};
 use std::net::IpAddr;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout_at, Instant};
+
+/// Counts per family, BGP-LS under SAFI 71. Zero counts included.
+fn labeled(counts: PerFamily<usize>) -> Vec<(AfiSafi, usize)> {
+    vec![
+        (AfiSafi::new(Afi::Ipv4, Safi::Unicast), counts.ipv4_unicast),
+        (AfiSafi::new(Afi::Ipv6, Safi::Unicast), counts.ipv6_unicast),
+        (
+            AfiSafi::new(Afi::LinkState, Safi::LinkState),
+            counts.link_state,
+        ),
+    ]
+}
 
 /// Server-owned gauge state, collected synchronously in the server loop.
 #[derive(Debug)]
@@ -61,25 +72,22 @@ impl BgpServer {
             .iter()
             .map(|(peer_ip, peer)| {
                 let established = peer.established_conn();
-                let adj_rib_in = self.rib.adj_rib_in(*peer_ip);
-                let adj_rib_out = self.rib.adj_rib_out(*peer_ip);
+                let adj_rib_in = self.rib.adj_in(*peer_ip);
+                let adj_rib_out = self.rib.adj_out(*peer_ip);
                 PeerMetricsSnapshot {
                     peer_ip: *peer_ip,
                     state: peer.conn.state,
                     uptime_secs: established
                         .and_then(|conn| conn.state_changed_at)
                         .map(|at| at.elapsed().as_secs()),
-                    adj_rib_in_total: adj_rib_in.map_or(0, AdjRibIn::len),
+                    adj_rib_in_total: adj_rib_in.len(),
                     adj_rib_out_total: adj_rib_out.map_or(0, AdjRibOut::len),
-                    adj_rib_in_families: adj_rib_in
-                        .map_or_else(|| AdjRibIn::new().family_counts(), AdjRibIn::family_counts)
-                        .to_vec(),
-                    adj_rib_out_families: adj_rib_out
-                        .map_or_else(
-                            || AdjRibOut::new().family_counts(),
-                            AdjRibOut::family_counts,
-                        )
-                        .to_vec(),
+                    adj_rib_in_families: labeled(adj_rib_in.family_counts()),
+                    adj_rib_out_families: labeled(
+                        adj_rib_out
+                            .map(AdjRibOut::family_counts)
+                            .unwrap_or_default(),
+                    ),
                     peer_tx: peer.established_peer_tx().cloned(),
                 }
             })
@@ -88,7 +96,7 @@ impl BgpServer {
         MetricsSnapshot {
             peer_total: self.peers.len(),
             peers: peer_metrics,
-            loc_rib_families: self.rib.loc_rib().family_counts().to_vec(),
+            loc_rib_families: labeled(self.rib.loc().family_counts()),
             rss_bytes: process_rss_bytes(),
         }
     }
