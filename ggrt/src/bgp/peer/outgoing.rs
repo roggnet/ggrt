@@ -19,7 +19,8 @@ use crate::bgp::peer::PeerCapabilities;
 use crate::bgp::peer::PeerOp;
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::RpkiValidation;
-use crate::bgp::table::rib_loc::{LocRib, RouteDelta};
+use crate::bgp::table::rib_loc::LocRib;
+use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
     split_withdrawals, AdjRibOut, Path, PathAttrs, RouteKey, RoutePath, RouteSource, Withdrawal,
 };
@@ -2780,7 +2781,7 @@ mod tests {
             ))];
             rib.apply_update(peer_ip, &mut routes, &HashMap::new(), |_| {}, |_, _| true);
         }
-        let loc_rib = rib.loc_rib();
+        let loc_rib = rib.loc();
         assert_eq!(loc_rib.get_all_paths(&RouteKey::Prefix(prefix)).len(), 2);
 
         let policies = vec![Arc::new(
@@ -2804,12 +2805,12 @@ mod tests {
 
         // RS client iterates to path2 (passes policy)
         let route_key = RouteKey::Prefix(prefix);
-        let result = select_paths_for_export(&route_key, false, loc_rib, &rs_ctx);
+        let result = select_paths_for_export(&route_key, false, &loc_rib, &rs_ctx);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].path.attrs.next_hop, nh2);
 
         // Non-RS client only checks best path (path1) -> rejected
-        let result = select_paths_for_export(&route_key, false, loc_rib, &non_rs_ctx);
+        let result = select_paths_for_export(&route_key, false, &loc_rib, &non_rs_ctx);
         assert!(result.is_empty());
     }
 

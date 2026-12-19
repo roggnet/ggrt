@@ -12,498 +12,203 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::table::stale::filter_and_mark_llgr_stale;
-use crate::bgp::table::types::RouteKey;
-use crate::bgp::table::{AdjKind, RouteTable, TableKind};
-use crate::bgp::table::{Path, PeerPaths, Route};
+use crate::bgp::table::rib::PeerKeys;
+use crate::bgp::table::{PerFamily, Route, RouteKey, RouteTable};
 use crate::bgp::wire::multiprotocol::AfiSafi;
-use crate::net::{Ipv4Net, Ipv6Net};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::net::IpAddr;
 
-/// Adj-RIB-In: the routes a peer sent us, as it sent them, before import
+/// Adj-RIB-In: the paths a peer sent us, as it sent them, before import
 /// policy and best path selection.
-pub type AdjRibIn = RouteTable<AdjIn>;
-
-/// The Adj-RIB-In kind of route table.
-#[derive(Default)]
-pub struct AdjIn;
-
-impl TableKind for AdjIn {
-    type V4Map = HashMap<Ipv4Net, Route>;
-    type V6Map = HashMap<Ipv6Net, Route>;
+#[derive(Clone, Copy)]
+pub struct AdjRibIn<'a> {
+    table: &'a RouteTable,
+    peer_ip: IpAddr,
+    keys: Option<&'a PeerKeys>,
 }
 
-impl AdjKind for AdjIn {
-    fn path_id(path: &Path) -> Option<u32> {
-        path.remote_path_id
-    }
-}
-
-impl AdjRibIn {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn get_routes(&self, afi_safi: Option<AfiSafi>) -> Vec<Route> {
-        self.routes(afi_safi).cloned().collect()
-    }
-
-    /// True if adding `key` would take its family over `limit` prefixes.
-    /// Replacing a prefix already stored never does.
-    pub fn exceeds_limit(&self, key: &RouteKey, limit: usize) -> bool {
-        self.get(key).is_none() && self.family_count(&key.afi_safi()) >= limit
-    }
-
-    /// Mark every path of the family stale. Returns the count of paths marked.
-    pub(super) fn mark_stale(&mut self, afi_safi: AfiSafi) -> usize {
-        let mut count = 0;
-        for route in self.routes_mut(afi_safi) {
-            for path in &mut route.paths {
-                Arc::make_mut(path).stale = true;
-                count += 1;
-            }
+impl<'a> AdjRibIn<'a> {
+    pub(super) fn new(table: &'a RouteTable, peer_ip: IpAddr, keys: Option<&'a PeerKeys>) -> Self {
+        Self {
+            table,
+            peer_ip,
+            keys,
         }
-        count
     }
 
-    /// Families that hold stale paths.
-    pub fn stale_afi_safis(&self) -> HashSet<AfiSafi> {
-        self.routes(None)
-            .filter(|route| route.paths.iter().any(|path| path.stale))
-            .map(|route| route.key.afi_safi())
-            .collect()
-    }
-
-    /// Remove the stale paths of the given families. Returns the removed paths.
-    pub(super) fn sweep_stale(&mut self, afi_safis: &[AfiSafi]) -> Vec<PeerPaths> {
-        self.edit_stale(afi_safis, |_| false)
-    }
-
-    /// RFC 9494: move the stale paths of the given families to the LLGR
-    /// phase. Returns the stale paths, removed or kept.
-    pub(super) fn apply_llgr(&mut self, afi_safis: &[AfiSafi]) -> Vec<PeerPaths> {
-        self.edit_stale(afi_safis, |path| {
-            filter_and_mark_llgr_stale(Arc::make_mut(path))
+    /// The peer's paths at `key`. None if it sent none.
+    pub fn get(&self, key: &RouteKey) -> Option<Route> {
+        let dest = self.table.get(key)?;
+        let paths: Vec<_> = dest.received_from(self.peer_ip).cloned().collect();
+        (!paths.is_empty()).then(|| Route {
+            key: key.clone(),
+            paths,
         })
     }
 
-    /// Keep the stale paths for which `keep` returns true. Returns every
-    /// stale path it visited.
-    fn edit_stale(
-        &mut self,
-        afi_safis: &[AfiSafi],
-        keep: impl Fn(&mut Arc<Path>) -> bool,
-    ) -> Vec<PeerPaths> {
-        let mut visited = Vec::new();
-        for afi_safi in afi_safis {
-            self.retain_family(*afi_safi, |route| {
-                let mut remote_path_ids = Vec::new();
-                route.paths.retain_mut(|path| {
-                    if !path.stale {
-                        return true;
-                    }
-                    remote_path_ids.push(path.remote_path_id);
-                    keep(path)
-                });
-                if !remote_path_ids.is_empty() {
-                    visited.push((route.key.clone(), remote_path_ids));
-                }
-                !route.paths.is_empty()
-            });
-        }
-        visited
+    /// The peer's routes of one family, or all.
+    pub fn get_routes(&self, afi_safi: Option<AfiSafi>) -> Vec<Route> {
+        let Some(keys) = self.keys else {
+            return vec![];
+        };
+        keys.keys(afi_safi)
+            .filter_map(|key| self.get(key))
+            .collect()
+    }
+
+    /// Route count across all families.
+    pub fn len(&self) -> usize {
+        self.family_counts().total()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Route count for one family.
+    pub fn family_count(&self, family: &AfiSafi) -> usize {
+        self.family_counts().get(family).copied().unwrap_or(0)
+    }
+
+    /// Route count per family. Zero counts included.
+    pub fn family_counts(&self) -> PerFamily<usize> {
+        self.keys.map(PeerKeys::counts).unwrap_or_default()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::bgp::peer::PendingRoute;
+    use crate::bgp::table::{Rib, RouteKey, RoutePath};
     use crate::bgp::test_helpers::*;
-    use crate::bgp::wire::community;
-    use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType};
-    use crate::bgp::wire::multiprotocol::{Afi, Safi};
-    use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use crate::bgp::wire::bgpls_nlri::{
+        build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
+    };
+    use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+    use std::collections::{HashMap, HashSet};
+    use std::net::{IpAddr, Ipv4Addr};
 
-    fn test_peer_ip() -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+    fn peer(octet: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, octet))
     }
 
-    fn test_bgp_id() -> Ipv4Addr {
-        Ipv4Addr::new(192, 0, 2, 1)
+    fn key(octet: u8) -> RouteKey {
+        RouteKey::Prefix(create_test_prefix_n(octet))
     }
 
-    fn sorted(mut paths: Vec<PeerPaths>) -> Vec<PeerPaths> {
-        paths.sort_by_key(|(key, _)| format!("{key:?}"));
-        paths
-    }
-
-    fn prefix_key(prefix: IpNetwork) -> RouteKey {
-        RouteKey::Prefix(prefix)
-    }
-
-    #[test]
-    fn test_stale() {
-        // A path sent again after mark_stale is fresh. The rest are swept or
-        // moved to LLGR, and reported for the Loc-RIB.
-        let v4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
-        let key = |octet: u8| {
-            prefix_key(IpNetwork::V4(Ipv4Net {
-                addr: Ipv4Addr::new(10, 0, octet, 0),
-                prefix_length: 24,
-            }))
-        };
-        let path = |remote_path_id: Option<u32>, communities: Vec<u32>| {
-            create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
+    fn announce(from: u8, octet: u8, remote_path_id: Option<u32>, med: u32) -> PendingRoute {
+        PendingRoute::Announce(RoutePath {
+            key: key(octet),
+            path: create_test_path_with(peer(from), Ipv4Addr::new(192, 0, 2, from), |p| {
                 p.remote_path_id = remote_path_id;
-                p.attrs_mut().communities = communities;
-            })
-        };
-        let setup = || {
-            let mut rib_in = AdjRibIn::new();
-            rib_in.insert_path(key(1), path(Some(1), vec![]));
-            rib_in.insert_path(key(1), path(Some(2), vec![]));
-            rib_in.insert_path(key(2), path(None, vec![community::NO_LLGR]));
-            assert_eq!(rib_in.mark_stale(v4), 3);
-            rib_in.insert_path(key(1), path(Some(1), vec![]));
-            assert_eq!(rib_in.stale_afi_safis(), HashSet::from([v4]));
-            rib_in
-        };
-        let stale_paths = vec![(key(1), vec![Some(2)]), (key(2), vec![None])];
-        let remote_path_ids = |rib_in: &AdjRibIn, key| -> Vec<Option<u32>> {
-            rib_in.get(&key).map_or(vec![], |route| {
-                route.paths.iter().map(|p| p.remote_path_id).collect()
-            })
-        };
+                p.attrs_mut().med = Some(med);
+            }),
+        })
+    }
 
-        let mut rib_in = setup();
-        assert_eq!(sorted(rib_in.sweep_stale(&[v4])), stale_paths);
-        assert_eq!(remote_path_ids(&rib_in, key(1)), vec![Some(1)]);
-        assert!(rib_in.get(&key(2)).is_none());
-        assert!(rib_in.stale_afi_safis().is_empty());
-
-        let mut rib_in = setup();
-        assert_eq!(sorted(rib_in.apply_llgr(&[v4])), stale_paths);
-        assert_eq!(remote_path_ids(&rib_in, key(1)), vec![Some(1), Some(2)]);
-        let tagged: Vec<bool> = rib_in
-            .get(&key(1))
-            .unwrap()
-            .paths
-            .iter()
-            .map(|p| p.attrs.communities.contains(&community::LLGR_STALE))
-            .collect();
-        assert_eq!(tagged, vec![false, true]);
-        assert!(rib_in.get(&key(2)).is_none());
-        assert_eq!(rib_in.stale_afi_safis(), HashSet::from([v4]));
+    fn withdraw(octet: u8, remote_path_id: Option<u32>) -> PendingRoute {
+        PendingRoute::Withdraw((key(octet), remote_path_id))
     }
 
     #[test]
-    fn test_new_adj_rib_in() {
-        let rib_in = AdjRibIn::new();
-        assert_eq!(rib_in.get_routes(None).len(), 0);
-    }
-
-    #[test]
-    fn test_add_route() {
-        let mut rib_in = AdjRibIn::new();
-        let prefix = create_test_prefix();
-        let path = create_test_path(test_peer_ip(), test_bgp_id());
-
-        rib_in.insert_path(prefix_key(prefix), path.clone());
-
-        let routes = rib_in.get_routes(None);
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].key, RouteKey::Prefix(prefix));
-        assert_eq!(routes[0].paths[0].attrs, path.attrs);
-    }
-
-    #[test]
-    fn test_add_multiple_routes() {
-        let peer_ip = test_peer_ip();
-        let mut rib_in = AdjRibIn::new();
-
-        let prefix1 = create_test_prefix();
-        let prefix2 = IpNetwork::V4(Ipv4Net {
-            addr: Ipv4Addr::new(10, 1, 0, 0),
-            prefix_length: 24,
-        });
-
-        let path1 = create_test_path(peer_ip, test_bgp_id());
-        let path2 = create_test_path(peer_ip, test_bgp_id());
-
-        rib_in.insert_path(prefix_key(prefix1), path1.clone());
-        rib_in.insert_path(prefix_key(prefix2), path2.clone());
-
-        let mut routes = rib_in.get_routes(None);
-        routes.sort_by_key(|r| format!("{:?}", r.key));
-
-        let mut expected = [
-            Route {
-                key: RouteKey::Prefix(prefix1),
-                paths: vec![path1],
-            },
-            Route {
-                key: RouteKey::Prefix(prefix2),
-                paths: vec![path2],
-            },
+    fn test_adj_rib_in() {
+        // Routes from peer 1, then peer 2, each rejected by import policy.
+        // (name, from peer 1, from peer 2, peer 1's (prefix, path ID, MED))
+        type Paths = Vec<(u8, Option<u32>, u32)>;
+        let cases: Vec<(&str, Vec<PendingRoute>, Vec<PendingRoute>, Paths)> = vec![
+            (
+                "add",
+                vec![announce(1, 1, None, 10)],
+                vec![],
+                vec![(1, None, 10)],
+            ),
+            (
+                "replace",
+                vec![announce(1, 1, None, 10), announce(1, 1, None, 20)],
+                vec![],
+                vec![(1, None, 20)],
+            ),
+            (
+                "withdraw",
+                vec![
+                    announce(1, 1, None, 10),
+                    announce(1, 2, None, 10),
+                    withdraw(1, None),
+                ],
+                vec![],
+                vec![(2, None, 10)],
+            ),
+            ("withdraw missing", vec![withdraw(1, None)], vec![], vec![]),
+            (
+                "add-path",
+                vec![
+                    announce(1, 1, Some(1), 10),
+                    announce(1, 1, Some(2), 10),
+                    announce(1, 1, Some(1), 20),
+                ],
+                vec![],
+                vec![(1, Some(1), 20), (1, Some(2), 10)],
+            ),
+            (
+                "add-path withdraw",
+                vec![
+                    announce(1, 1, Some(1), 10),
+                    announce(1, 1, Some(2), 10),
+                    withdraw(1, Some(1)),
+                ],
+                vec![],
+                vec![(1, Some(2), 10)],
+            ),
+            (
+                "other peer",
+                vec![announce(1, 1, None, 10)],
+                vec![announce(2, 1, None, 20), announce(2, 2, None, 20)],
+                vec![(1, None, 10)],
+            ),
+            (
+                "other peer withdraws",
+                vec![announce(1, 1, None, 10)],
+                vec![announce(2, 1, None, 20), withdraw(1, None)],
+                vec![(1, None, 10)],
+            ),
         ];
-        expected.sort_by_key(|r| format!("{:?}", r.key));
-
-        assert_eq!(routes, expected);
-    }
-
-    #[test]
-    fn test_exceeds_limit() {
-        let ipv4 = |octet: u8| {
-            prefix_key(IpNetwork::V4(Ipv4Net {
-                addr: Ipv4Addr::new(10, octet, 0, 0),
-                prefix_length: 24,
-            }))
-        };
-        let ipv6 = prefix_key(IpNetwork::V6(Ipv6Net {
-            addr: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0),
-            prefix_length: 32,
-        }));
-        let mut rib_in = AdjRibIn::new();
-        for octet in 0..2 {
-            rib_in.insert_path(ipv4(octet), create_test_path(test_peer_ip(), test_bgp_id()));
-        }
-
-        // (name, key, limit, expected)
-        let test_cases = vec![
-            ("new prefix at limit", ipv4(2), 2, true),
-            ("new prefix under limit", ipv4(2), 3, false),
-            ("stored prefix at limit", ipv4(0), 2, false),
-            ("other family at limit", ipv6, 2, false),
-            ("new prefix with zero limit", ipv4(2), 0, true),
-        ];
-        for (name, key, limit, expected) in test_cases {
-            assert_eq!(rib_in.exceeds_limit(&key, limit), expected, "{}", name);
-        }
-    }
-
-    #[test]
-    fn test_add_route_overwrite() {
-        let peer_ip = test_peer_ip();
-        let mut rib_in = AdjRibIn::new();
-        let prefix = create_test_prefix();
-
-        let path1 = create_test_path(peer_ip, test_bgp_id());
-        let path2 = create_test_path_with(peer_ip, test_bgp_id(), |p| {
-            p.attrs_mut().as_path = vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![300, 400],
-            }];
-        });
-
-        rib_in.insert_path(prefix_key(prefix), path1);
-        rib_in.insert_path(prefix_key(prefix), Arc::clone(&path2));
-
-        let routes = rib_in.get_routes(None);
-        assert_eq!(routes.len(), 1);
-        assert_eq!(
-            routes[0].paths[0].as_path(),
-            &vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![300, 400],
-            }]
-        );
-    }
-
-    #[test]
-    fn test_remove_route() {
-        let peer_ip = test_peer_ip();
-        let mut rib_in = AdjRibIn::new();
-        let prefix1 = create_test_prefix();
-        let prefix2 = IpNetwork::V4(Ipv4Net {
-            addr: Ipv4Addr::new(10, 1, 0, 0),
-            prefix_length: 24,
-        });
-
-        let path1 = create_test_path(peer_ip, test_bgp_id());
-        let path2 = create_test_path(peer_ip, test_bgp_id());
-
-        rib_in.insert_path(prefix_key(prefix1), path1);
-        rib_in.insert_path(prefix_key(prefix2), path2.clone());
-
-        rib_in.remove_path(&prefix_key(prefix1), None);
-
-        let routes = rib_in.get_routes(None);
-        assert_eq!(routes.len(), 1);
-        assert_eq!(
-            routes[0],
-            Route {
-                key: RouteKey::Prefix(prefix2),
-                paths: vec![path2]
+        for (name, from_peer1, from_peer2, want) in cases {
+            let mut rib = Rib::default();
+            for (from, routes) in [(1, from_peer1), (2, from_peer2)] {
+                let mut routes = routes;
+                rib.apply_update(
+                    peer(from),
+                    &mut routes,
+                    &HashMap::new(),
+                    |_| {},
+                    |_, _| false,
+                );
             }
-        );
-    }
-
-    #[test]
-    fn test_remove_nonexistent_route() {
-        let mut rib_in = AdjRibIn::new();
-        let prefix = create_test_prefix();
-
-        rib_in.remove_path(&prefix_key(prefix), None);
-        assert_eq!(rib_in.get_routes(None).len(), 0);
-    }
-
-    #[test]
-    fn test_clear_family() {
-        use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
-
-        let peer_ip = test_peer_ip();
-        let mut rib_in = AdjRibIn::new();
-
-        let ipv4_prefix = create_test_prefix();
-        let ipv6_prefix = IpNetwork::V6(crate::net::Ipv6Net {
-            addr: std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
-            prefix_length: 64,
-        });
-
-        rib_in.insert_path(
-            prefix_key(ipv4_prefix),
-            create_test_path(peer_ip, test_bgp_id()),
-        );
-        rib_in.insert_path(
-            prefix_key(ipv6_prefix),
-            create_test_path(peer_ip, test_bgp_id()),
-        );
-
-        assert_eq!(rib_in.len(), 2);
-
-        let count = rib_in.clear_family(AfiSafi::new(Afi::Ipv4, Safi::Unicast));
-        assert_eq!(count, 1);
-        assert_eq!(rib_in.len(), 1);
-
-        let count = rib_in.clear_family(AfiSafi::new(Afi::Ipv6, Safi::Unicast));
-        assert_eq!(count, 1);
-        assert_eq!(rib_in.len(), 0);
-
-        let count = rib_in.clear_family(AfiSafi::new(Afi::Ipv4, Safi::Unicast));
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn test_addpath_multiple_paths_coexist() {
-        let mut rib_in = AdjRibIn::new();
-        let prefix = create_test_prefix();
-
-        let path1 = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.remote_path_id = Some(1);
-        });
-        let path2 = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.remote_path_id = Some(2);
-            p.attrs_mut().as_path = vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![100, 200, 300],
-            }];
-        });
-
-        rib_in.insert_path(prefix_key(prefix), path1);
-        rib_in.insert_path(prefix_key(prefix), path2);
-
-        let routes = rib_in.get_routes(None);
-        assert_eq!(routes.len(), 1, "same prefix should be one Route");
-        assert_eq!(routes[0].paths.len(), 2, "two paths should coexist");
-    }
-
-    #[test]
-    fn test_addpath_replace_by_remote_path_id() {
-        let mut rib_in = AdjRibIn::new();
-        let prefix = create_test_prefix();
-
-        let path1 = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.remote_path_id = Some(1);
-            p.attrs_mut().med = Some(10);
-        });
-        let path1_updated = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.remote_path_id = Some(1);
-            p.attrs_mut().med = Some(20);
-        });
-
-        rib_in.insert_path(prefix_key(prefix), path1);
-        rib_in.insert_path(prefix_key(prefix), path1_updated);
-
-        let routes = rib_in.get_routes(None);
-        assert_eq!(routes[0].paths.len(), 1, "same path_id should replace");
-        assert_eq!(routes[0].paths[0].med(), Some(20));
-    }
-
-    #[test]
-    fn test_addpath_withdraw_one_path() {
-        let mut rib_in = AdjRibIn::new();
-        let prefix = create_test_prefix();
-
-        let path1 = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.remote_path_id = Some(1);
-        });
-        let path2 = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.remote_path_id = Some(2);
-        });
-
-        rib_in.insert_path(prefix_key(prefix), path1);
-        rib_in.insert_path(prefix_key(prefix), path2);
-        assert_eq!(rib_in.get_routes(None)[0].paths.len(), 2);
-
-        rib_in.remove_path(&prefix_key(prefix), Some(1));
-        let routes = rib_in.get_routes(None);
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].paths.len(), 1);
-        assert_eq!(routes[0].paths[0].remote_path_id, Some(2));
-    }
-
-    #[test]
-    fn test_addpath_withdraw_all_removes_entry() {
-        let mut rib_in = AdjRibIn::new();
-        let prefix = create_test_prefix();
-
-        let path1 = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.remote_path_id = Some(1);
-        });
-
-        rib_in.insert_path(prefix_key(prefix), path1);
-        rib_in.remove_path(&prefix_key(prefix), Some(1));
-
-        assert_eq!(rib_in.len(), 0, "entry should be removed");
-    }
-
-    #[test]
-    fn test_non_addpath() {
-        let mut rib_in = AdjRibIn::new();
-        let prefix = create_test_prefix();
-
-        let path1 = create_test_path(test_peer_ip(), test_bgp_id());
-        let path2 = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.attrs_mut().med = Some(50);
-        });
-
-        rib_in.insert_path(prefix_key(prefix), path1);
-        rib_in.insert_path(prefix_key(prefix), path2);
-
-        let routes = rib_in.get_routes(None);
-        assert_eq!(routes[0].paths.len(), 1);
-        assert_eq!(routes[0].paths[0].med(), Some(50));
-
-        rib_in.remove_path(&prefix_key(prefix), None);
-        assert_eq!(rib_in.len(), 0);
+            let adj_rib_in = rib.adj_in(peer(1));
+            let mut got: Vec<_> = adj_rib_in
+                .get_routes(None)
+                .iter()
+                .flat_map(|route| {
+                    route.paths.iter().map(|path| {
+                        let key = format!("{:?}", route.key);
+                        (key, path.remote_path_id, path.med().unwrap())
+                    })
+                })
+                .collect();
+            got.sort();
+            let mut want: Vec<_> = want
+                .into_iter()
+                .map(|(octet, id, med)| (format!("{:?}", key(octet)), id, med))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "{name}");
+            let routes = want.iter().map(|(key, _, _)| key).collect::<HashSet<_>>();
+            assert_eq!(adj_rib_in.len(), routes.len(), "{name}: count");
+            assert!(rib.loc().is_empty(), "{name}: Loc-RIB");
+        }
     }
 
     #[test]
     fn test_family_count() {
-        use crate::bgp::wire::bgpls_nlri::{
-            build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
-        };
-
-        let mut rib_in = AdjRibIn::new();
-
-        // Add IPv4 route
-        let prefix = create_test_prefix();
-        let path = create_test_path(test_peer_ip(), test_bgp_id());
-        rib_in.insert_path(prefix_key(prefix), path);
-
-        // Add LS route
         let nlri = build_ls_nlri(
             LsNlriType::Node,
             LsProtocolId::IsIsL1,
@@ -516,9 +221,17 @@ mod tests {
             },
             None,
         );
-        let ls_path = create_test_path(test_peer_ip(), test_bgp_id());
-        rib_in.insert_path(RouteKey::LinkState(Box::new(nlri)), ls_path);
+        let mut routes = vec![
+            announce(1, 1, None, 10),
+            PendingRoute::Announce(RoutePath {
+                key: RouteKey::LinkState(Box::new(nlri)),
+                path: create_test_path(peer(1), Ipv4Addr::new(192, 0, 2, 1)),
+            }),
+        ];
+        let mut rib = Rib::default();
+        rib.apply_update(peer(1), &mut routes, &HashMap::new(), |_| {}, |_, _| true);
 
+        let adj_rib_in = rib.adj_in(peer(1));
         let cases = vec![
             (Afi::Ipv4, Safi::Unicast, 1),
             (Afi::Ipv6, Safi::Unicast, 0),
@@ -526,8 +239,14 @@ mod tests {
         ];
         for (afi, safi, expected) in cases {
             let family = AfiSafi::new(afi, safi);
-            assert_eq!(rib_in.family_count(&family), expected, "family={family}");
+            assert_eq!(
+                adj_rib_in.family_count(&family),
+                expected,
+                "family={family}"
+            );
         }
-        assert_eq!(rib_in.len(), 2);
+        assert_eq!(adj_rib_in.len(), 2);
+        assert!(adj_rib_in.get(&key(1)).is_some());
+        assert!(rib.adj_in(peer(2)).get(&key(1)).is_none());
     }
 }

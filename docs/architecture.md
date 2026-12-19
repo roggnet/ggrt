@@ -60,22 +60,35 @@ several.
 
 ### The tables
 
-BGP keeps routes in three kinds of table (RFC 4271 Section 3.2). Say peers
-A and B both send `10.0.0.0/24`, and we pass it on to peer C:
-
-```
- A's Adj-RIB-In    10.0.0.0/24   path from A
- B's Adj-RIB-In    10.0.0.0/24   path from B
- Loc-RIB           10.0.0.0/24   path from A (best), path from B
- C's Adj-RIB-Out   10.0.0.0/24   path from A
-```
+BGP has three kinds of table (RFC 4271 Section 3.2). Say peers A and B
+both send `10.0.0.0/24`, and we pass it on to peer C:
 
 - **Adj-RIB-In**, one per peer: what the peer sent us, as it sent it.
 - **Loc-RIB**, one: every path from every peer that passed import policy,
   plus our own routes. Each route keeps its best path first.
 - **Adj-RIB-Out**, one per peer: what we sent that peer.
 
-The server holds all of them together, as BGP's RIB.
+We keep one route table per address family. Each peer's Adj-RIB-In and
+the Loc-RIB are views of it. Each peer's Adj-RIB-Out is a separate table:
+
+```
+ RIB
+ |- table, one per family (IPv4 and IPv6 have a prefix trie)
+ |    10.0.0.0/24  received: path from A, path from B   <- Adj-RIBs-In
+ |                 accepted: path from A (best), path from B  <- Loc-RIB
+ |    10.0.1.0/24  received: path from A (rejected)
+ |                 accepted: (none)
+ |
+ |- prefixes each peer sent, per family
+ |    A -> 10.0.0.0/24, 10.0.1.0/24
+ |    B -> 10.0.0.0/24
+ |
+ `- Adj-RIB-Out, one per peer
+      C -> 10.0.0.0/24  path from A
+```
+
+Each peer also has an index of the prefixes it sent, so work on one peer's
+routes costs only as much as that peer's table.
 
 ### How a route flows
 
@@ -110,35 +123,13 @@ changed or rejected it. That lets us:
 
 ### Keeping the tables in step
 
-A peer's paths in the Loc-RIB always come from its Adj-RIB-In: every one
-of them has an entry there. The Adj-RIB-In can hold more, such as paths
-the import policy rejected.
+A peer's accepted paths always come from its received paths: every one of
+them has a received path at the same prefix. Received paths can be more,
+such as paths the import policy rejected.
 
-This holds because a peer's routes are only changed through the route
-tables as a whole, never through one table alone. Each change, whether an
-UPDATE, a session going down, a removed peer, a stale sweep or a policy
-re-run, updates the Adj-RIB-In first, then the same paths in the Loc-RIB.
-The fuzz tests check the rule after every step.
-
-Stale handling relies on it. A sweep finds a peer's stale paths in its
-Adj-RIB-In and removes the same paths from the Loc-RIB. A Loc-RIB path
-with no Adj-RIB-In entry would never be swept.
-
-### One table type
-
-Adj-RIB-In, Loc-RIB and Adj-RIB-Out are each a kind of route table. A
-route table maps a prefix to its route, with one map per address family
-(IPv4 unicast, IPv6 unicast, BGP-LS). Each kind adds only its own logic:
-
-| Kind | Adds |
-|---|---|
-| Adj-RIB-In | finds a path by the peer's path ID, stale marks, max-prefix limit |
-| Loc-RIB | ranks paths, gives each path our own path ID |
-| Adj-RIB-Out | finds a path by our path ID, what to withdraw |
-
-An RPKI change for `10.0.0.0/8` re-checks only the routes peers sent us
-under it, including routes import policy rejected. A new address family is
-one more map in the route table, and every kind gets it.
+An RPKI change for `10.0.0.0/8` re-checks only the prefixes under it,
+including routes import policy rejected. A new address family is one more
+map in the table.
 
 ### Best path
 
@@ -195,9 +186,9 @@ routes while it sends them again, then remove the ones it didn't resend.
 - **Route refresh** marks when the peer sends a BoRR and sweeps on EoRR or
   when the stale timer expires.
 
-The stale mark is kept only in the peer's Adj-RIB-In. A sweep looks only
-at that peer's routes, so its cost depends on the size of the peer's
-table, not the whole Loc-RIB. A peer can send route refresh markers as
+The stale mark is kept only on the received path. A sweep looks only at
+that peer's routes, through its index, so its cost depends on the size of
+the peer's table, not the whole table. A peer can send route refresh markers as
 often as it likes, so this matters.
 
 ## Peer sessions

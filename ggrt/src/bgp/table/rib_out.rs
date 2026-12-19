@@ -12,29 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::table::{AdjKind, RouteTable, TableKind};
-use crate::bgp::table::{Path, Route, RouteKey, RoutePath};
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
-use crate::net::{Ipv4Net, Ipv6Net};
+use crate::bgp::table::{Path, PerFamily, Route, RouteKey, RoutePath};
+use crate::bgp::wire::multiprotocol::AfiSafi;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Adj-RIB-Out: the routes we sent a peer, matched by local_path_id.
-pub type AdjRibOut = RouteTable<AdjOut>;
-
-/// The Adj-RIB-Out kind of route table.
+/// Adj-RIB-Out: the paths we sent one peer.
 #[derive(Default)]
-pub struct AdjOut;
-
-impl TableKind for AdjOut {
-    type V4Map = HashMap<Ipv4Net, Route>;
-    type V6Map = HashMap<Ipv6Net, Route>;
-}
-
-impl AdjKind for AdjOut {
-    fn path_id(path: &Path) -> Option<u32> {
-        path.local_path_id
-    }
+pub struct AdjRibOut {
+    paths: HashMap<RouteKey, Vec<Arc<Path>>>,
 }
 
 impl AdjRibOut {
@@ -42,46 +28,76 @@ impl AdjRibOut {
         Self::default()
     }
 
-    /// Get all path_ids for a given route key.
-    pub fn path_ids(&self, key: &RouteKey) -> Vec<u32> {
-        self.get(key)
-            .map(|route| route.paths.iter().filter_map(|p| p.local_path_id).collect())
-            .unwrap_or_default()
+    /// Record a sent path, in place of a sent path with the same local
+    /// path ID.
+    pub fn insert_path(&mut self, key: RouteKey, path: Arc<Path>) {
+        let paths = self.paths.entry(key).or_default();
+        match paths
+            .iter_mut()
+            .find(|existing| existing.local_path_id == path.local_path_id)
+        {
+            Some(existing) => *existing = path,
+            None => paths.push(path),
+        }
     }
 
-    /// Paths in adj-rib-out that are not in the active set.
+    pub fn remove_path(&mut self, key: &RouteKey, path_id: Option<u32>) {
+        let Some(paths) = self.paths.get_mut(key) else {
+            return;
+        };
+        paths.retain(|path| path.local_path_id != path_id);
+        if paths.is_empty() {
+            self.paths.remove(key);
+        }
+    }
+
+    /// Paths sent at `key` that are not in `active`.
     pub fn withdrawn_paths(&self, key: &RouteKey, active: &[RoutePath]) -> Vec<Arc<Path>> {
-        let Some(route) = self.get(key) else {
+        let Some(paths) = self.paths.get(key) else {
             return vec![];
         };
-
         let active_ids: HashSet<u32> = active
             .iter()
-            .filter_map(|rp| rp.path.local_path_id)
+            .filter_map(|route_path| route_path.path.local_path_id)
             .collect();
-
-        route
-            .paths
+        paths
             .iter()
             .filter(|path| {
                 path.local_path_id
-                    .is_some_and(|pid| !active_ids.contains(&pid))
+                    .is_some_and(|path_id| !active_ids.contains(&path_id))
             })
             .cloned()
             .collect()
     }
 
-    /// Get all route keys for a given AFI.
-    pub fn keys_for_afi(&self, afi: Afi) -> Vec<RouteKey> {
-        self.routes(None)
-            .filter(|route| route.key.afi_safi().afi == afi)
-            .map(|route| route.key.clone())
+    /// Routes of one family, or all.
+    pub fn get_routes(&self, afi_safi: Option<AfiSafi>) -> Vec<Route> {
+        let matching = PerFamily::matching(afi_safi);
+        self.paths
+            .iter()
+            .filter(|(key, _)| *matching.of_key(key))
+            .map(|(key, paths)| Route {
+                key: key.clone(),
+                paths: paths.clone(),
+            })
             .collect()
     }
 
-    /// Get all routes, suitable for gRPC responses.
-    pub fn get_routes(&self, afi_safi: Option<AfiSafi>) -> Vec<Route> {
-        self.routes(afi_safi).cloned().collect()
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Route count per family.
+    pub fn family_counts(&self) -> PerFamily<usize> {
+        let mut counts = PerFamily::default();
+        for key in self.paths.keys() {
+            *counts.of_key_mut(key) += 1;
+        }
+        counts
     }
 }
 
@@ -127,22 +143,13 @@ mod tests {
         rib.insert_path(key.clone(), make_path(2));
 
         rib.remove_path(&key, Some(1));
-        let ids = rib.path_ids(&key);
-        assert_eq!(ids, vec![2]);
-    }
-
-    #[test]
-    fn test_path_ids() {
-        let mut rib = AdjRibOut::new();
-        let key_a = route_key_v4("10.0.0.0/24");
-        let key_b = route_key_v4("10.0.1.0/24");
-        rib.insert_path(key_a.clone(), make_path(1));
-        rib.insert_path(key_a.clone(), make_path(2));
-        rib.insert_path(key_b, make_path(3));
-
-        let mut ids = rib.path_ids(&key_a);
-        ids.sort();
-        assert_eq!(ids, vec![1, 2]);
+        let routes = rib.get_routes(None);
+        let ids: Vec<_> = routes[0]
+            .paths
+            .iter()
+            .map(|path| path.local_path_id)
+            .collect();
+        assert_eq!(ids, vec![Some(2)]);
     }
 
     #[test]
