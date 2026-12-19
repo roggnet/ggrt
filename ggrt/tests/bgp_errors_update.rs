@@ -1760,8 +1760,14 @@ async fn test_malformed_attribute_actions() {
         (
             "tunnel_encap_unknown_type",
             attr_flags::TRANSITIVE,
-            vec![0, 8, 0, 0],
+            vec![0, 19, 0, 0],
             false,
+        ),
+        (
+            "tunnel_encap_vxlan_no_endpoint",
+            attr_flags::TRANSITIVE,
+            vec![0, 8, 0, 0],
+            true,
         ),
     ];
     for (name, transitive, value, treat_as_withdraw) in tunnel_cases {
