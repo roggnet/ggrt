@@ -19,6 +19,8 @@ pub mod sender;
 #[cfg(test)]
 mod load_test;
 #[cfg(test)]
+mod memory_test;
+#[cfg(test)]
 mod route_refresh_test;
 #[cfg(test)]
 mod rpki_test;

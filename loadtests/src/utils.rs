@@ -287,6 +287,10 @@ impl BgpdProcess {
         Err("Failed to connect to gRPC".into())
     }
 
+    pub(crate) fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
     pub(crate) fn kill(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
