@@ -224,7 +224,7 @@ impl UpdateMessage {
         if let Some(ref ls_attr) = path.attrs.ls_attr {
             path_attributes.push(PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                value: PathAttrValue::LsAttr(ls_attr.clone()),
+                value: PathAttrValue::LsAttr((**ls_attr).clone()),
             });
         }
 
@@ -338,7 +338,7 @@ impl UpdateMessage {
             PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
                 value: PathAttrValue::AsPath(AsPath {
-                    segments: path.as_path().clone(),
+                    segments: path.as_path().to_vec(),
                 }),
             },
         ];
@@ -374,7 +374,7 @@ impl UpdateMessage {
         if !path.communities().is_empty() {
             attrs.push(PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::Communities(path.communities().clone()),
+                value: PathAttrValue::Communities(path.communities().to_vec()),
             });
         }
 
@@ -388,21 +388,21 @@ impl UpdateMessage {
         if !path.cluster_list().is_empty() {
             attrs.push(PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                value: PathAttrValue::ClusterList(path.cluster_list().clone()),
+                value: PathAttrValue::ClusterList(path.cluster_list().to_vec()),
             });
         }
 
         if !path.extended_communities().is_empty() {
             attrs.push(PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::ExtendedCommunities(path.extended_communities().clone()),
+                value: PathAttrValue::ExtendedCommunities(path.extended_communities().to_vec()),
             });
         }
 
         if !path.large_communities().is_empty() {
             attrs.push(PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::LargeCommunities(path.large_communities().clone()),
+                value: PathAttrValue::LargeCommunities(path.large_communities().to_vec()),
             });
         }
 
@@ -420,7 +420,7 @@ impl UpdateMessage {
             }
         }
 
-        attrs.extend(path.unknown_attrs().clone());
+        attrs.extend(path.unknown_attrs().iter().cloned());
 
         attrs
     }
@@ -1211,6 +1211,7 @@ mod tests {
     use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
+    use thin_vec::{thin_vec, ThinVec};
 
     /// Test helper to create a base Path with sensible defaults
     fn test_path() -> Path {
@@ -1221,22 +1222,22 @@ mod tests {
             rpki_state: RpkiValidation::NotFound,
             attrs: Arc::new(PathAttrs {
                 origin: Origin::IGP,
-                as_path: vec![],
+                as_path: ThinVec::new(),
                 next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
                 source: RouteSource::Local,
                 local_pref: None,
                 med: None,
                 atomic_aggregate: false,
                 aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
+                communities: ThinVec::new(),
+                extended_communities: ThinVec::new(),
+                large_communities: ThinVec::new(),
+                unknown_attrs: ThinVec::new(),
                 originator_id: None,
-                cluster_list: vec![],
+                cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
-                partial_attrs: vec![],
+                partial_attrs: ThinVec::new(),
             }),
         }
     }
@@ -1698,7 +1699,7 @@ mod tests {
             let mut path = test_path();
             path.local_path_id = Some(7);
             path.attrs_mut().next_hop = next_hop;
-            path.attrs_mut().as_path = vec![AsPathSegment {
+            path.attrs_mut().as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
                 asn_list: vec![65001, 65002, 65003],
             }];
@@ -1715,7 +1716,7 @@ mod tests {
                 let bytes = update.serialize();
                 assert!(bytes.len() <= MAX_MESSAGE_SIZE as usize, "{}", bytes.len());
                 let decoded = UpdateMessage::from_bytes(update.to_bytes(), format, &[]).unwrap();
-                assert_eq!(decoded.communities(), Some(path.communities().clone()));
+                assert_eq!(decoded.communities(), Some(path.communities().to_vec()));
                 sent.extend(decoded.nlri_prefixes());
             }
             assert_eq!(sent, prefixes, "{v4_count}/{v6_count}");
@@ -1862,7 +1863,7 @@ mod tests {
         let attrs = path.attrs_mut();
         attrs.local_pref = Some(100);
         attrs.originator_id = Some(originator_id);
-        attrs.cluster_list = cluster_list.clone();
+        attrs.cluster_list = cluster_list.clone().into();
         let msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
 
         let bytes = msg.to_bytes();
@@ -2549,7 +2550,7 @@ mod tests {
     #[test]
     fn test_update_message_get_leftmost_as() {
         let mut path = test_path();
-        path.attrs_mut().as_path = vec![AsPathSegment {
+        path.attrs_mut().as_path = thin_vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
             asn_list: vec![65001, 65002],
         }];
@@ -2661,7 +2662,7 @@ mod tests {
 
         let mut path = test_path();
         let attrs = path.attrs_mut();
-        attrs.as_path = vec![AsPathSegment {
+        attrs.as_path = thin_vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
             asn_list: vec![65002],
         }];
@@ -2725,7 +2726,7 @@ mod tests {
         // Create an UPDATE with AS4_PATH and AS4_AGGREGATOR (protocol violation from NEW speaker)
         let mut path = test_path();
         let attrs = path.attrs_mut();
-        attrs.as_path = vec![AsPathSegment {
+        attrs.as_path = thin_vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
             asn_list: vec![65001],
         }];
@@ -2772,14 +2773,14 @@ mod tests {
         // Create UPDATE with various attributes but no AS4 attributes
         let mut path = test_path();
         let attrs = path.attrs_mut();
-        attrs.as_path = vec![AsPathSegment {
+        attrs.as_path = thin_vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
             asn_list: vec![65001, 65002],
         }];
         attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
         attrs.local_pref = Some(100);
         attrs.med = Some(50);
-        attrs.communities = vec![65001u32];
+        attrs.communities = thin_vec![65001u32];
         let mut msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
 
         let attr_count_before = msg.path_attributes.len();
@@ -3189,9 +3190,9 @@ mod tests {
 
             let mut path = test_path();
             if tc.has_ls_attr {
-                path.attrs_mut().ls_attr = Some(build_ls_attr(vec![LsAttrTlv::Node(
+                path.attrs_mut().ls_attr = Some(Box::new(build_ls_attr(vec![LsAttrTlv::Node(
                     NodeAttrTlv::Name("test-node".to_string()),
-                )]));
+                )])));
             }
 
             let ls_family = AfiSafi::new(Afi::LinkState, Safi::LinkState);

@@ -30,6 +30,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
+use thin_vec::ThinVec;
 
 /// LOCAL_PREF for routes that carry none.
 pub const DEFAULT_LOCAL_PREF: u32 = 100;
@@ -39,28 +40,28 @@ pub const DEFAULT_LOCAL_PREF: u32 = 100;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PathAttrs {
     pub origin: Origin,
-    pub as_path: Vec<AsPathSegment>,
+    pub as_path: ThinVec<AsPathSegment>,
     pub next_hop: NextHopAddr,
     pub source: RouteSource,
     pub local_pref: Option<u32>,
     pub med: Option<u32>,
     pub atomic_aggregate: bool,
     pub aggregator: Option<Aggregator>,
-    pub communities: Vec<u32>,
-    pub extended_communities: Vec<u64>,
-    pub large_communities: Vec<LargeCommunity>,
-    pub unknown_attrs: Vec<PathAttribute>,
+    pub communities: ThinVec<u32>,
+    pub extended_communities: ThinVec<u64>,
+    pub large_communities: ThinVec<LargeCommunity>,
+    pub unknown_attrs: ThinVec<PathAttribute>,
     /// RFC 4456: ORIGINATOR_ID attribute for route reflector loop prevention
     pub originator_id: Option<std::net::Ipv4Addr>,
     /// RFC 4456: CLUSTER_LIST attribute for route reflector loop prevention
-    pub cluster_list: Vec<std::net::Ipv4Addr>,
+    pub cluster_list: ThinVec<std::net::Ipv4Addr>,
     /// RFC 9552: BGP-LS Attribute (type 29) carrying link-state properties
-    pub ls_attr: Option<LsAttr>,
+    pub ls_attr: Option<Box<LsAttr>>,
     /// RFC 9012: Tunnel Encapsulation attribute (type 23)
     pub tunnel_encap: Option<Arc<TunnelEncap>>,
     /// RFC 4271 Section 5: type codes of recognized optional transitive
     /// attributes received with Partial set.
-    pub partial_attrs: Vec<u8>,
+    pub partial_attrs: ThinVec<u8>,
 }
 
 impl PathAttrs {
@@ -69,22 +70,22 @@ impl PathAttrs {
     pub fn local(next_hop: NextHopAddr) -> Self {
         PathAttrs {
             origin: Origin::IGP,
-            as_path: vec![],
+            as_path: ThinVec::new(),
             next_hop,
             source: RouteSource::Local,
             local_pref: None,
             med: None,
             atomic_aggregate: false,
             aggregator: None,
-            communities: vec![],
-            extended_communities: vec![],
-            large_communities: vec![],
-            unknown_attrs: vec![],
+            communities: ThinVec::new(),
+            extended_communities: ThinVec::new(),
+            large_communities: ThinVec::new(),
+            unknown_attrs: ThinVec::new(),
             originator_id: None,
-            cluster_list: vec![],
+            cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
-            partial_attrs: vec![],
+            partial_attrs: ThinVec::new(),
         }
     }
 }
@@ -119,7 +120,7 @@ impl Path {
         self.attrs.origin
     }
 
-    pub fn as_path(&self) -> &Vec<AsPathSegment> {
+    pub fn as_path(&self) -> &[AsPathSegment] {
         &self.attrs.as_path
     }
 
@@ -151,19 +152,19 @@ impl Path {
         self.attrs.aggregator.clone()
     }
 
-    pub fn communities(&self) -> &Vec<u32> {
+    pub fn communities(&self) -> &[u32] {
         &self.attrs.communities
     }
 
-    pub fn extended_communities(&self) -> &Vec<u64> {
+    pub fn extended_communities(&self) -> &[u64] {
         &self.attrs.extended_communities
     }
 
-    pub fn large_communities(&self) -> &Vec<LargeCommunity> {
+    pub fn large_communities(&self) -> &[LargeCommunity] {
         &self.attrs.large_communities
     }
 
-    pub fn unknown_attrs(&self) -> &Vec<PathAttribute> {
+    pub fn unknown_attrs(&self) -> &[PathAttribute] {
         &self.attrs.unknown_attrs
     }
 
@@ -171,7 +172,7 @@ impl Path {
         self.attrs.originator_id
     }
 
-    pub fn cluster_list(&self) -> &Vec<std::net::Ipv4Addr> {
+    pub fn cluster_list(&self) -> &[std::net::Ipv4Addr] {
         &self.attrs.cluster_list
     }
 
@@ -217,22 +218,22 @@ impl Path {
             rpki_state: RpkiValidation::NotFound,
             attrs: Arc::new(PathAttrs {
                 origin,
-                as_path,
+                as_path: as_path.into(),
                 next_hop,
                 source,
                 local_pref: update_msg.local_pref(),
                 med: update_msg.med(),
                 atomic_aggregate: update_msg.atomic_aggregate(),
                 aggregator,
-                communities: update_msg.communities().unwrap_or_default(),
-                extended_communities: update_msg.extended_communities().unwrap_or_default(),
-                large_communities: update_msg.large_communities().unwrap_or_default(),
-                unknown_attrs: update_msg.unknown_attrs(),
+                communities: update_msg.communities().unwrap_or_default().into(),
+                extended_communities: update_msg.extended_communities().unwrap_or_default().into(),
+                large_communities: update_msg.large_communities().unwrap_or_default().into(),
+                unknown_attrs: update_msg.unknown_attrs().into(),
                 originator_id: update_msg.originator_id(),
-                cluster_list: update_msg.cluster_list().unwrap_or_default(),
-                ls_attr: update_msg.ls_attr(),
+                cluster_list: update_msg.cluster_list().unwrap_or_default().into(),
+                ls_attr: update_msg.ls_attr().map(Box::new),
                 tunnel_encap: update_msg.tunnel_encap().map(Arc::new),
-                partial_attrs: update_msg.partial_attrs(),
+                partial_attrs: update_msg.partial_attrs().into(),
             }),
         })
     }
@@ -513,6 +514,7 @@ mod tests {
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::net::IpNetwork;
     use std::net::{IpAddr, Ipv4Addr};
+    use thin_vec::thin_vec;
 
     fn test_ip(last: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, last))
@@ -530,7 +532,7 @@ mod tests {
             rpki_state: RpkiValidation::NotFound,
             attrs: Arc::new(PathAttrs {
                 origin: Origin::IGP,
-                as_path: vec![AsPathSegment {
+                as_path: thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001],
                 }],
@@ -543,15 +545,15 @@ mod tests {
                 med: None,
                 atomic_aggregate: false,
                 aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
+                communities: ThinVec::new(),
+                extended_communities: ThinVec::new(),
+                large_communities: ThinVec::new(),
+                unknown_attrs: ThinVec::new(),
                 originator_id: None,
-                cluster_list: vec![],
+                cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
-                partial_attrs: vec![],
+                partial_attrs: ThinVec::new(),
             }),
         }
     }
@@ -654,10 +656,10 @@ mod tests {
             let mut path1 = make_base_path();
             let mut path2 = make_base_path();
             let attrs1 = path1.attrs_mut();
-            attrs1.communities = communities1;
+            attrs1.communities = communities1.into();
             attrs1.local_pref = Some(lp1);
             let attrs2 = path2.attrs_mut();
-            attrs2.communities = communities2;
+            attrs2.communities = communities2.into();
             attrs2.local_pref = Some(lp2);
             assert_eq!(path1.best_path_cmp(&path2), expected, "test case: {}", name);
         }
@@ -677,11 +679,11 @@ mod tests {
     fn test_as_path_length_ordering() {
         let mut path1 = make_base_path();
         let mut path2 = make_base_path();
-        path1.attrs_mut().as_path = vec![AsPathSegment {
+        path1.attrs_mut().as_path = thin_vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
             asn_list: vec![65001],
         }];
-        path2.attrs_mut().as_path = vec![AsPathSegment {
+        path2.attrs_mut().as_path = thin_vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
             asn_list: vec![65001, 65002],
         }];
@@ -694,12 +696,12 @@ mod tests {
         let mut path1 = make_base_path();
         let mut path2 = make_base_path();
         // path1: AS_SET with 3 ASNs (counts as length 1)
-        path1.attrs_mut().as_path = vec![AsPathSegment {
+        path1.attrs_mut().as_path = thin_vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSet,
             asn_list: vec![65001, 65002, 65003],
         }];
         // path2: AS_SEQUENCE with 2 ASNs (counts as length 2)
-        path2.attrs_mut().as_path = vec![AsPathSegment {
+        path2.attrs_mut().as_path = thin_vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
             asn_list: vec![65001, 65002],
         }];
@@ -862,7 +864,7 @@ mod tests {
             rpki_state: RpkiValidation::NotFound,
             attrs: Arc::new(PathAttrs {
                 origin: Origin::IGP,
-                as_path: vec![AsPathSegment {
+                as_path: thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001],
                 }],
@@ -872,15 +874,15 @@ mod tests {
                 med: Some(50),
                 atomic_aggregate: true,
                 aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
+                communities: ThinVec::new(),
+                extended_communities: ThinVec::new(),
+                large_communities: ThinVec::new(),
+                unknown_attrs: ThinVec::new(),
                 originator_id: None,
-                cluster_list: vec![],
+                cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
-                partial_attrs: vec![],
+                partial_attrs: ThinVec::new(),
             }),
         };
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
@@ -932,7 +934,7 @@ mod tests {
 
         for (name, as_path, expected) in tests {
             let mut path = make_base_path();
-            path.attrs_mut().as_path = as_path;
+            path.attrs_mut().as_path = as_path.into();
             assert_eq!(path.neighboring_as(), expected, "test case: {}", name);
         }
     }
@@ -1016,13 +1018,13 @@ mod tests {
             let mut path1 = make_base_path();
             let attrs1 = path1.attrs_mut();
             attrs1.source = src1;
-            attrs1.as_path = as_path1;
+            attrs1.as_path = as_path1.into();
             attrs1.med = med1;
 
             let mut path2 = make_base_path();
             let attrs2 = path2.attrs_mut();
             attrs2.source = src2;
-            attrs2.as_path = as_path2;
+            attrs2.as_path = as_path2.into();
             attrs2.med = med2;
 
             assert_eq!(path1.best_path_cmp(&path2), expected, "test case: {}", name);
@@ -1132,7 +1134,7 @@ mod tests {
 
         for (name, as_path, expected) in tests {
             let mut path = make_base_path();
-            path.attrs_mut().as_path = as_path;
+            path.attrs_mut().as_path = as_path.into();
             assert_eq!(path.origin_as(), expected, "test case: {}", name);
         }
     }

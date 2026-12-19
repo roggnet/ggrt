@@ -33,6 +33,7 @@ use crate::net::IpNetwork;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use thin_vec::ThinVec;
 
 // ============================================================================
 // Public types (re-exported)
@@ -466,7 +467,7 @@ impl Action {
                             .retain(|comm| !to_remove.contains(comm));
                     }
                     CommunityOp::Replace(new_communities) => {
-                        path.attrs_mut().communities = new_communities.clone();
+                        path.attrs_mut().communities = new_communities.clone().into();
                     }
                 }
                 true
@@ -486,7 +487,7 @@ impl Action {
                             .retain(|ec| !to_remove.contains(ec));
                     }
                     ExtCommunityOp::Replace(new_ext_communities) => {
-                        path.attrs_mut().extended_communities = new_ext_communities.clone();
+                        path.attrs_mut().extended_communities = new_ext_communities.clone().into();
                     }
                 }
                 true
@@ -506,7 +507,7 @@ impl Action {
                             .retain(|lc| !to_remove.contains(lc));
                     }
                     LargeCommunityOp::Replace(new_large_communities) => {
-                        path.attrs_mut().large_communities = new_large_communities.clone();
+                        path.attrs_mut().large_communities = new_large_communities.clone().into();
                     }
                 }
                 true
@@ -562,7 +563,7 @@ impl Action {
 
 /// Set or clear Partial on the Tunnel Encapsulation attribute (RFC 4271
 /// Section 5).
-fn set_partial(partial_attrs: &mut Vec<u8>, partial: bool) {
+fn set_partial(partial_attrs: &mut ThinVec<u8>, partial: bool) {
     let code = attr_type_code::TUNNEL_ENCAPSULATION;
     partial_attrs.retain(|other| *other != code);
     if partial {
@@ -1189,6 +1190,7 @@ mod tests {
     use crate::conf::language_bgp::TunnelEndpointConfig;
     use crate::net::Ipv4Net;
     use std::net::{IpAddr, Ipv4Addr};
+    use thin_vec::thin_vec;
 
     fn test_ip(last: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, last))
@@ -1863,7 +1865,7 @@ mod tests {
             if let Some(tunnel_list) = tunnel_list {
                 set_tunnels(&mut path, tunnel_list);
             }
-            path.attrs_mut().extended_communities = ext_communities;
+            path.attrs_mut().extended_communities = ext_communities.into();
             assert_eq!(condition.matches(&test_prefix_key(), &path), want, "{name}");
         }
     }
@@ -1877,7 +1879,7 @@ mod tests {
         // the barebones tunnel sent as a community, Partial set
         let mut path = ebgp_path();
         set_tunnels(&mut path, vec![vxlan()]);
-        path.attrs_mut().extended_communities = vec![route_target, from_encapsulation(8)];
+        path.attrs_mut().extended_communities = thin_vec![route_target, from_encapsulation(8)];
         assert!(action.apply(&mut path));
         assert_eq!(tunnels(&path), Some(vec![ip_in_ip(10).with_color(10)]));
         assert_eq!(
@@ -1901,8 +1903,8 @@ mod tests {
         let route_target = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
         let mut path = ebgp_path();
         set_tunnels(&mut path, vec![ip_in_ip(10), vxlan()]);
-        path.attrs_mut().extended_communities = vec![from_encapsulation(8), route_target];
-        path.attrs_mut().partial_attrs = vec![attr_type_code::TUNNEL_ENCAPSULATION];
+        path.attrs_mut().extended_communities = thin_vec![from_encapsulation(8), route_target];
+        path.attrs_mut().partial_attrs = thin_vec![attr_type_code::TUNNEL_ENCAPSULATION];
         assert!(Action::RemoveTunnelEncap.apply(&mut path));
         assert_eq!(tunnels(&path), None);
         assert_eq!(path.extended_communities(), &vec![route_target]);
@@ -1914,12 +1916,12 @@ mod tests {
         let route_target = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
         let mut path = ebgp_path();
         set_tunnels(&mut path, vec![vxlan(), ip_in_ip(10), vxlan()]);
-        path.attrs_mut().extended_communities = vec![
+        path.attrs_mut().extended_communities = thin_vec![
             from_encapsulation(8),
             route_target,
             from_encapsulation(IP_IN_IP),
         ];
-        path.attrs_mut().partial_attrs = vec![attr_type_code::TUNNEL_ENCAPSULATION];
+        path.attrs_mut().partial_attrs = thin_vec![attr_type_code::TUNNEL_ENCAPSULATION];
 
         let remove = Action::RemoveTunnelType(TunnelType::IpInIp);
         assert!(remove.apply(&mut path));

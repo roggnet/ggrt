@@ -47,7 +47,7 @@ mod tests {
         create_test_path_with(
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             Ipv4Addr::new(192, 0, 2, 1),
-            |p| p.attrs_mut().communities = communities,
+            |p| p.attrs_mut().communities = communities.into(),
         )
     }
 

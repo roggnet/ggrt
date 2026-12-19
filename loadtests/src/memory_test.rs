@@ -16,9 +16,7 @@
 //! paths, then eBGP receivers take the table and reconnect.
 
 use crate::sender::{establish_connection, SenderConnection};
-use crate::utils::{
-    create_load_test_policies, establish_upstream_peers, BgpClient, BgpdProcess,
-};
+use crate::utils::{create_load_test_policies, establish_upstream_peers, BgpClient, BgpdProcess};
 use crate::{create_update_message, generate_test_routes};
 use ggrt::bgp::grpc::proto::{
     AddPeerRequest, BgpState, GetServerInfoRequest, ListPeersRequest, SessionConfig,
@@ -208,9 +206,8 @@ async fn receive_table(target: SocketAddr, index: usize, routes: usize) -> Sende
     };
     let mut received = 0;
     while received < routes {
-        if let BgpMessage::Update(update) = read_bgp_message(&mut conn.stream, format)
-            .await
-            .unwrap()
+        if let BgpMessage::Update(update) =
+            read_bgp_message(&mut conn.stream, format).await.unwrap()
         {
             received += update.nlri_prefixes().len();
         }

@@ -69,10 +69,7 @@ pub fn intern(attrs: Arc<PathAttrs>) -> Arc<PathAttrs> {
 
 /// Drop attribute sets no path uses anymore.
 pub fn purge() {
-    CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .purge();
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).purge();
 }
 
 #[cfg(test)]

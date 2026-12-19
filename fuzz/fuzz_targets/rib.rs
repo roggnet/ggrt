@@ -158,24 +158,24 @@ fn path(peer: u8, path_id: Option<u32>, attrs: &Attrs) -> Path {
                 1 => Origin::EGP,
                 _ => Origin::INCOMPLETE,
             },
-            as_path,
+            as_path: as_path.into(),
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, attrs.next_hop % 4)),
             source: source(peer),
             local_pref: attrs.local_pref.map(|pref| u32::from(pref % 4) * 50),
             med: attrs.med.map(|med| u32::from(med % 4)),
             atomic_aggregate: false,
             aggregator: None,
-            communities,
-            extended_communities: vec![],
-            large_communities: vec![],
-            unknown_attrs: vec![],
+            communities: communities.into(),
+            extended_communities: vec![].into(),
+            large_communities: vec![].into(),
+            unknown_attrs: vec![].into(),
             originator_id: attrs.originator_id.map(|id| Ipv4Addr::new(2, 2, 2, id % 4)),
             cluster_list: (0..attrs.cluster_len % 3)
                 .map(|i| Ipv4Addr::new(3, 3, 3, i))
                 .collect(),
             ls_attr: None,
             tunnel_encap: None,
-            partial_attrs: vec![],
+            partial_attrs: vec![].into(),
         }),
     }
 }
@@ -426,15 +426,12 @@ fn check_sync(rib: &Rib, step: usize) {
             let Some(peer) = peer_of(&path) else {
                 continue;
             };
-            let in_adj_rib_in = rib
-                .adj_in(peer_ip(peer))
-                .get(&key)
-                .is_some_and(|route| {
-                    route
-                        .paths
-                        .iter()
-                        .any(|stored| stored.remote_path_id == path.remote_path_id)
-                });
+            let in_adj_rib_in = rib.adj_in(peer_ip(peer)).get(&key).is_some_and(|route| {
+                route
+                    .paths
+                    .iter()
+                    .any(|stored| stored.remote_path_id == path.remote_path_id)
+            });
             check!(
                 "rib-sync",
                 in_adj_rib_in,

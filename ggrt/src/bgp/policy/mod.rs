@@ -179,6 +179,7 @@ pub(crate) mod test_helpers {
     use crate::net::{IpNetwork, Ipv4Net};
     use std::net::Ipv4Addr;
     use std::sync::Arc;
+    use thin_vec::ThinVec;
 
     pub fn create_path(source: RouteSource) -> Path {
         Path {
@@ -188,22 +189,22 @@ pub(crate) mod test_helpers {
             rpki_state: RpkiValidation::NotFound,
             attrs: Arc::new(PathAttrs {
                 origin: Origin::IGP,
-                as_path: vec![],
+                as_path: ThinVec::new(),
                 next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
                 source,
                 local_pref: None,
                 med: None,
                 atomic_aggregate: false,
                 aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
+                communities: ThinVec::new(),
+                extended_communities: ThinVec::new(),
+                large_communities: ThinVec::new(),
+                unknown_attrs: ThinVec::new(),
                 originator_id: None,
-                cluster_list: vec![],
+                cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
-                partial_attrs: vec![],
+                partial_attrs: ThinVec::new(),
             }),
         }
     }

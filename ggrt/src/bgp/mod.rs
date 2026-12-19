@@ -61,6 +61,7 @@ pub(crate) mod test_helpers {
     use crate::net::{IpNetwork, Ipv4Net};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
+    use thin_vec::{thin_vec, ThinVec};
 
     /// Sequential path ID allocator for tests. Starts at 1, increments.
     /// Tracks freed IDs so tests can assert free() was called.
@@ -100,7 +101,7 @@ pub(crate) mod test_helpers {
             rpki_state: RpkiValidation::NotFound,
             attrs: Arc::new(PathAttrs {
                 origin: Origin::IGP,
-                as_path: vec![AsPathSegment {
+                as_path: thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![100, 200],
                 }],
@@ -110,15 +111,15 @@ pub(crate) mod test_helpers {
                 med: Some(0),
                 atomic_aggregate: false,
                 aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
+                communities: ThinVec::new(),
+                extended_communities: ThinVec::new(),
+                large_communities: ThinVec::new(),
+                unknown_attrs: ThinVec::new(),
                 originator_id: None,
-                cluster_list: vec![],
+                cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
-                partial_attrs: vec![],
+                partial_attrs: ThinVec::new(),
             }),
         })
     }
@@ -135,7 +136,7 @@ pub(crate) mod test_helpers {
             rpki_state: RpkiValidation::NotFound,
             attrs: Arc::new(PathAttrs {
                 origin: Origin::IGP,
-                as_path: vec![AsPathSegment {
+                as_path: thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![100, 200],
                 }],
@@ -145,15 +146,15 @@ pub(crate) mod test_helpers {
                 med: Some(0),
                 atomic_aggregate: false,
                 aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
+                communities: ThinVec::new(),
+                extended_communities: ThinVec::new(),
+                large_communities: ThinVec::new(),
+                unknown_attrs: ThinVec::new(),
                 originator_id: None,
-                cluster_list: vec![],
+                cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
-                partial_attrs: vec![],
+                partial_attrs: ThinVec::new(),
             }),
         };
         f(&mut path);
