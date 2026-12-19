@@ -20,7 +20,7 @@ use ggrt::bgp::grpc::proto::{
     LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv, TunnelEncapTlv,
 };
 use ggrt::bgp::grpc::BgpClient;
-use ggrt::bgp::wire::tunnel_encap;
+use ggrt::bgp::wire::tunnel_encap::TunnelType;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The address of the peer named `peer`, or `peer` itself if no peer has
@@ -574,10 +574,9 @@ fn format_extended_community(ext: &ExtendedCommunity) -> String {
             format!("color:{}", ec.color)
         }
         Some(extended_community::Community::Encapsulation(ec)) => {
-            if ec.tunnel_type == u32::from(tunnel_encap::IP_IN_IP) {
-                format!("encap:ip-in-ip({})", ec.tunnel_type)
-            } else {
-                format!("encap:{}", ec.tunnel_type)
+            match tunnel_type_name(ec.tunnel_type) {
+                Some(name) => format!("encap:{}({})", name, ec.tunnel_type),
+                None => format!("encap:{}", ec.tunnel_type),
             }
         }
         Some(extended_community::Community::RouterMac(ec)) => {
@@ -603,10 +602,9 @@ fn format_extended_community(ext: &ExtendedCommunity) -> String {
 
 /// A Tunnel Encapsulation TLV (RFC 9012 Section 2), sub-TLVs as received.
 fn format_tunnel(tunnel: &TunnelEncapTlv) -> String {
-    let name = if tunnel.tunnel_type == u32::from(tunnel_encap::IP_IN_IP) {
-        String::from("ip-in-ip")
-    } else {
-        format!("type {}", tunnel.tunnel_type)
+    let name = match tunnel_type_name(tunnel.tunnel_type) {
+        Some(name) => format!("{}({})", name, tunnel.tunnel_type),
+        None => format!("type {}", tunnel.tunnel_type),
     };
     let mut parts = vec![name];
     parts.extend(tunnel.sub_tlvs.iter().map(format_sub_tlv));
@@ -624,9 +622,74 @@ fn format_sub_tlv(sub_tlv: &TunnelEncapSubTlv) -> String {
         }
         Some(SubTlv::Color(color)) => format!("color {}", color.color_value),
         Some(SubTlv::DsField(ds_field)) => format!("ds {}", ds_field.ds_value),
+        Some(SubTlv::VirtualNetworkEncap(encap)) => {
+            let mut parts = Vec::new();
+            if let Some(vn_id) = encap.vn_id {
+                parts.push(format!("vn-id {}", vn_id));
+            }
+            if let Some(mac) = &encap.mac_address {
+                parts.push(format!("mac {}", format_mac(mac)));
+            }
+            if parts.is_empty() {
+                String::from("encapsulation")
+            } else {
+                parts.join("  ")
+            }
+        }
+        Some(SubTlv::L2tpv3Encap(encap)) => {
+            let mut text = format!("session-id {}", encap.session_id);
+            if !encap.cookie.is_empty() {
+                let cookie: String = encap
+                    .cookie
+                    .iter()
+                    .map(|byte| format!("{:02x}", byte))
+                    .collect();
+                text.push_str(&format!("  cookie 0x{}", cookie));
+            }
+            text
+        }
+        Some(SubTlv::GreKey(key)) => format!("key {}", key.gre_key),
+        Some(SubTlv::UdpDestinationPort(port)) => format!("udp-port {}", port.port),
+        Some(SubTlv::EmbeddedLabelHandling(handling)) => match handling.handling {
+            1 => String::from("label-handling payload"),
+            2 => String::from("label-handling vn-id"),
+            other => format!("label-handling {}", other),
+        },
+        Some(SubTlv::MplsLabelStack(stack)) => {
+            let labels: Vec<String> = stack
+                .entries
+                .iter()
+                .map(|entry| entry.label.to_string())
+                .collect();
+            format!("labels {}", labels.join("/"))
+        }
+        Some(SubTlv::PrefixSid(prefix_sid)) => {
+            let mut parts = vec![String::from("prefix-sid")];
+            if let Some(index) = prefix_sid.label_index {
+                parts.push(format!("index {}", index));
+            }
+            for range in &prefix_sid.srgb {
+                parts.push(format!(
+                    "srgb {}-{}",
+                    range.first_label,
+                    u64::from(range.first_label) + u64::from(range.count).saturating_sub(1)
+                ));
+            }
+            parts.join(" ")
+        }
         Some(SubTlv::Unknown(unknown)) => format!("sub-tlv {}", unknown.sub_tlv_type),
         None => String::from("sub-tlv ?"),
     }
+}
+
+/// Name of a tunnel type we decode (RFC 9012 Section 14.4).
+fn tunnel_type_name(code: u32) -> Option<TunnelType> {
+    u16::try_from(code).ok().and_then(TunnelType::from_code)
+}
+
+fn format_mac(mac: &[u8]) -> String {
+    let octets: Vec<String> = mac.iter().map(|byte| format!("{:02x}", byte)).collect();
+    octets.join(":")
 }
 
 fn format_ethertype(ethertype: u32) -> String {
@@ -656,9 +719,13 @@ fn format_large_community(lc: &LargeCommunity) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ggrt::bgp::grpc::proto::mpls_label_stack_sub_tlv::Entry;
+    use ggrt::bgp::grpc::proto::prefix_sid_sub_tlv::SrgbRange;
     use ggrt::bgp::grpc::proto::tunnel_encap_sub_tlv::Unknown;
     use ggrt::bgp::grpc::proto::{
-        ColorSubTlv, DsFieldSubTlv, ProtocolTypeSubTlv, TunnelEgressEndpointSubTlv,
+        ColorSubTlv, DsFieldSubTlv, EmbeddedLabelHandlingSubTlv, GreKeySubTlv, L2tpv3EncapSubTlv,
+        MplsLabelStackSubTlv, PrefixSidSubTlv, ProtocolTypeSubTlv, TunnelEgressEndpointSubTlv,
+        UdpDestinationPortSubTlv, VirtualNetworkEncapSubTlv,
     };
 
     #[test]
@@ -690,14 +757,77 @@ mod tests {
                     sub_tlv(SubTlv::ProtocolType(ProtocolTypeSubTlv { ethertype: 0x8847 })),
                     unknown(99),
                 ],
-                "ip-in-ip  endpoint 10.0.0.10  color 10  ds 46  ds 10  protocol ipv6  protocol mpls  sub-tlv 99",
+                "ip-in-ip(7)  endpoint 10.0.0.10  color 10  ds 46  ds 10  protocol ipv6  protocol mpls  sub-tlv 99",
             ),
             (
                 7,
                 vec![endpoint(0, "")],
-                "ip-in-ip  endpoint next-hop",
+                "ip-in-ip(7)  endpoint next-hop",
             ),
-            (8, vec![unknown(50)], "type 8  sub-tlv 50"),
+            (
+                8,
+                vec![
+                    endpoint(1, "10.0.0.10"),
+                    sub_tlv(SubTlv::VirtualNetworkEncap(VirtualNetworkEncapSubTlv {
+                        vn_id: Some(100),
+                        mac_address: Some(vec![0xaa, 0xbb, 0xcc, 0, 0, 1]),
+                    })),
+                    sub_tlv(SubTlv::UdpDestinationPort(UdpDestinationPortSubTlv {
+                        port: 4790,
+                    })),
+                    sub_tlv(SubTlv::EmbeddedLabelHandling(EmbeddedLabelHandlingSubTlv {
+                        handling: 2,
+                    })),
+                ],
+                "vxlan(8)  endpoint 10.0.0.10  vn-id 100  mac aa:bb:cc:00:00:01  udp-port 4790  label-handling vn-id",
+            ),
+            (
+                9,
+                vec![sub_tlv(SubTlv::VirtualNetworkEncap(
+                    VirtualNetworkEncapSubTlv {
+                        vn_id: None,
+                        mac_address: None,
+                    },
+                ))],
+                "nvgre(9)  encapsulation",
+            ),
+            (
+                1,
+                vec![sub_tlv(SubTlv::L2tpv3Encap(L2tpv3EncapSubTlv {
+                    session_id: 7,
+                    cookie: vec![0xde, 0xad],
+                }))],
+                "l2tpv3(1)  session-id 7  cookie 0xdead",
+            ),
+            (
+                11,
+                vec![
+                    sub_tlv(SubTlv::GreKey(GreKeySubTlv { gre_key: 42 })),
+                    sub_tlv(SubTlv::MplsLabelStack(MplsLabelStackSubTlv {
+                        entries: vec![
+                            Entry {
+                                label: 16,
+                                traffic_class: 0,
+                                ttl: 255,
+                            },
+                            Entry {
+                                label: 17,
+                                traffic_class: 0,
+                                ttl: 255,
+                            },
+                        ],
+                    })),
+                    sub_tlv(SubTlv::PrefixSid(PrefixSidSubTlv {
+                        label_index: Some(5),
+                        srgb: vec![SrgbRange {
+                            first_label: 16000,
+                            count: 8000,
+                        }],
+                    })),
+                ],
+                "mpls-in-gre(11)  key 42  labels 16/17  prefix-sid index 5 srgb 16000-23999",
+            ),
+            (19, vec![unknown(50)], "type 19  sub-tlv 50"),
         ];
         for (tunnel_type, sub_tlvs, expected) in cases {
             let tunnel = TunnelEncapTlv {
@@ -719,7 +849,8 @@ mod tests {
             )),
         };
         assert_eq!(format_extended_community(&encap(7)), "encap:ip-in-ip(7)");
-        assert_eq!(format_extended_community(&encap(8)), "encap:8");
+        assert_eq!(format_extended_community(&encap(8)), "encap:vxlan(8)");
+        assert_eq!(format_extended_community(&encap(19)), "encap:19");
     }
 
     #[test]

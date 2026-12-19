@@ -118,8 +118,8 @@ Each kind of `match` clause can appear once per statement. To require several co
 | `match community <AA:NN>` | Inline community match. |
 | `match rpki <valid\|invalid\|not-found>` | RFC 8097 origin validation state. |
 | `match tunnel-encap` | Route has a tunnel (Tunnel Encapsulation attribute or Encapsulation extended community). |
-| `match tunnel-type ip-in-ip` | Route has an IP-in-IP tunnel. |
-| `match tunnel-color <N>` | Route has an IP-in-IP tunnel with this color. |
+| `match tunnel-type <type>` | Route has a tunnel of this type: `ip-in-ip`, `vxlan`, `nvgre`, `gre`, `mpls-in-gre`, `l2tpv3` or `mpls-in-udp`. |
+| `match tunnel-color <N>` | Route has a tunnel with this color. |
 | `match afi-safi <afi-safi>` | |
 | `match ls-nlri-type <type>` | BGP-LS NLRI type. |
 | `match ls-protocol-id <id>` | |
@@ -147,7 +147,7 @@ The `any` / `all` / `invert` modifier on set matches:
 | `set rpki-state <valid\|invalid\|not-found>` | Override RPKI state. |
 | `set tunnel-encap <tunnel-set>` | Replace the route's tunnels with those of a `tunnel-set`. |
 | `set tunnel-encap remove` | Remove all tunnels: the attribute and Encapsulation extended communities. |
-| `set tunnel-encap remove-type ip-in-ip` | Remove IP-in-IP tunnels. |
+| `set tunnel-encap remove-type <type>` | Remove tunnels of this type (names as for `match tunnel-type`). |
 
 ### Disposition
 

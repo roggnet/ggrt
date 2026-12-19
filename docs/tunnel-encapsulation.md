@@ -6,23 +6,35 @@ weight: 7
 A route can say how to reach its destination through a tunnel: "send
 packets for 10.1.0.0/16 to 10.0.0.10 in an IP-in-IP tunnel". BGP carries
 this in the Tunnel Encapsulation attribute (path attribute 23, RFC 9012)
-and in the Encapsulation extended community. ggrt understands IP-in-IP
-tunnels: it checks, shows and passes them on, and policy can add or remove
-them.
+and in the Encapsulation extended community. ggrt checks, shows and passes
+on IP-in-IP, VXLAN, NVGRE, GRE, MPLS-in-GRE, L2TPv3 and MPLS-in-UDP
+tunnels, and policy can match and remove them. A `tunnel-set` defines
+IP-in-IP tunnels to add.
 
 ## What ggrt Supports
 
 - The Tunnel Encapsulation attribute on IPv4 and IPv6 unicast routes, with
-  IP-in-IP tunnels (type 7).
+  these tunnel types:
+
+  | Type | Name |
+  |---|---|
+  | 1 | `l2tpv3` |
+  | 2 | `gre` |
+  | 7 | `ip-in-ip` |
+  | 8 | `vxlan` |
+  | 9 | `nvgre` |
+  | 11 | `mpls-in-gre` |
+  | 13 | `mpls-in-udp` |
+
 - The Encapsulation extended community (`encapsulation:<type>` in config,
-  `encap:ip-in-ip(7)` or `encap:<type>` in ggsh): a tunnel of that type to
-  the route's next hop, with no other parameters.
+  `encap:<name>(<type>)` or `encap:<type>` in ggsh): a tunnel of that type
+  to the route's next hop, with no other parameters.
 - The Color extended community (`color:<N>`) is shown and passed on, and
   policy can match and set it like any extended community.
 
-Other tunnel types (VXLAN, GRE, MPLS-in-UDP, ...) are passed on unchanged,
-byte for byte. ggrt shows them by type number, and policy can match or
-remove them by type number, but ggrt doesn't check, decode or attach them.
+Other tunnel types (Geneve, SR Policy, ...) are passed on unchanged, byte
+for byte. ggrt shows them by type number, but doesn't check or decode them,
+and policy can't name them.
 
 Not supported:
 
@@ -34,17 +46,24 @@ Not supported:
 - Checking that a tunnel endpoint belongs to the AS that originated the
   route (RFC 9012 Section 3.1.1, optional).
 
-## IP-in-IP Tunnels
+## Tunnel Parameters
 
-Each tunnel in the attribute has a type and a few parameters. For IP-in-IP
-ggrt reads:
+Each tunnel in the attribute has a type and a few parameters (sub-TLVs).
+ggrt reads these:
 
-| Parameter | Meaning |
-|---|---|
-| Endpoint | The address to send the tunnel to, IPv4 or IPv6. `next-hop` means the route's next hop. Every tunnel has exactly one. |
-| Protocol | The payload types allowed in the tunnel: IPv4, IPv6, or both when absent. |
-| Color | One or more colors. ggrt shows them and policy matches them. |
-| DS | The DS (DSCP) byte for the outer IP header. |
+| Parameter | Tunnel types | Meaning |
+|---|---|---|
+| Endpoint | all | The address to send the tunnel to, IPv4 or IPv6. `next-hop` means the route's next hop. Every tunnel has exactly one. |
+| Encapsulation | VXLAN, NVGRE | The virtual network ID (VNI or VSID) and inner destination MAC address, each optional. |
+| | L2TPv3 | The session ID and an optional cookie of up to 8 bytes. |
+| | GRE, MPLS-in-GRE | The GRE key. |
+| Protocol | all | The payload types allowed in the tunnel. IP-in-IP carries only IPv4 and IPv6, MPLS-in-GRE and MPLS-in-UDP only MPLS. |
+| Color | all | One or more colors. ggrt shows them and policy matches them. |
+| DS | all | The DS (DSCP) byte for the outer IP header. |
+| UDP port | VXLAN, MPLS-in-UDP | A UDP destination port other than the standard one. |
+| Label handling | VXLAN, NVGRE | Where the route's MPLS label goes on labeled routes: on top of the payload's label stack, or in the virtual network ID. |
+| Label stack | all | MPLS labels to push before the route's own. |
+| Prefix-SID | all | A segment routing label index and the originator's SRGB (RFC 8669). |
 
 Other parameters are kept and passed on.
 
@@ -54,17 +73,19 @@ ggrt passes the attribute on as it received it, byte for byte, including
 tunnel types and parameters it doesn't read. The exceptions come from
 RFC 9012 Section 13:
 
-- An IP-in-IP tunnel whose endpoint is missing, given twice, has the wrong
-  length, or is an address that can't be a destination (for example
-  0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4, the documentation ranges such as
+- A tunnel of a type in the table above whose endpoint is missing, given
+  twice, has the wrong length, or is an address that can't be a
+  destination (for example 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4, the documentation ranges such as
   192.0.2.0/24, ::1, ff00::/8) is dropped from the attribute.
 - If no tunnels are left, the attribute's lengths don't add up, or it
   isn't marked transitive, the route is treated as withdrawn (RFC 7606).
   The session stays up.
-- A parameter that is malformed or means nothing for IP-in-IP (a Protocol
-  Type of MPLS) is ignored but passed on.
-- If DS appears more than once, only the first counts. The tunnel is kept
-  and every DS is passed on (RFC 9012 Section 13).
+- A parameter that is malformed (a UDP port of 0, a GRE key of 3 bytes) or
+  means nothing for its tunnel type (a UDP port on a GRE tunnel, a
+  Protocol of MPLS on IP-in-IP) is ignored but passed on.
+- If a parameter other than Protocol and Color appears more than once,
+  only the first counts. The tunnel is kept and every copy is passed on
+  (RFC 9012 Section 13).
 
 `ggsh show bgp routes` and the gRPC API show parameters as received, including
 ones that don't count.

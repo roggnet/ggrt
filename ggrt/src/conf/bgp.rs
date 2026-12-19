@@ -1105,7 +1105,7 @@ pub struct ConditionsConfig {
     /// Has a tunnel: the attribute or an Encapsulation extended community.
     #[serde(default)]
     pub match_tunnel_encap: Option<bool>,
-    /// `ip-in-ip`.
+    /// Tunnel type name, e.g. `ip-in-ip`.
     #[serde(default)]
     pub match_tunnel_type: Option<String>,
     #[serde(default)]
@@ -1178,7 +1178,7 @@ pub enum TunnelEncapActionConfig {
     Set(String),
     /// Remove every tunnel.
     Remove,
-    /// Remove tunnels of a type: `ip-in-ip`.
+    /// Remove tunnels of a type, e.g. `ip-in-ip`.
     RemoveType(String),
 }
 

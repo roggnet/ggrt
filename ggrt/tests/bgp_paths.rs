@@ -1673,8 +1673,8 @@ async fn test_tunnel_encap_ipv6() {
 }
 
 /// RFC 9012 Sections 2 and 13: the Tunnel Encapsulation attribute is passed on
-/// byte for byte, without the IP-in-IP tunnels whose egress endpoint is
-/// malformed.
+/// byte for byte, without the tunnels of types we decode whose egress endpoint
+/// is malformed or missing.
 #[tokio::test]
 async fn test_tunnel_encap_propagation() {
     let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
@@ -1714,11 +1714,27 @@ async fn test_tunnel_encap_propagation() {
         &[99, 2, 0xab, 0xcd],
     ]
     .concat();
-    // Unknown tunnel type 8 without an endpoint
-    let kept_other = vec![0, 8, 0, 3, 50, 1, 0xff];
-    // IP-in-IP to a loopback address: removed
+    // VXLAN to 10.0.0.2: VN-ID 100, UDP port 4790
+    let kept_vxlan = [
+        &[0, 8, 0, 30][..],
+        &[6, 10, 0, 0, 0, 0, 0, 1, 10, 0, 0, 2],
+        &[1, 12, 0x80, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[8, 2, 0x12, 0xb6],
+    ]
+    .concat();
+    // Unknown tunnel type 19 without an endpoint
+    let kept_other = vec![0, 19, 0, 3, 50, 1, 0xff];
+    // IP-in-IP to a loopback address, VXLAN without an endpoint: removed
     let removed = vec![0, 7, 0, 12, 6, 10, 0, 0, 0, 0, 0, 1, 127, 0, 0, 1];
-    let value = [kept_ip_in_ip.clone(), removed, kept_other.clone()].concat();
+    let removed_vxlan = vec![0, 8, 0, 4, 8, 2, 0x12, 0xb6];
+    let value = [
+        kept_ip_in_ip.clone(),
+        removed,
+        kept_vxlan.clone(),
+        removed_vxlan,
+        kept_other.clone(),
+    ]
+    .concat();
     let flags = attr_flags::OPTIONAL | attr_flags::TRANSITIVE;
 
     sender
@@ -1746,7 +1762,7 @@ async fn test_tunnel_encap_propagation() {
         .expect("Tunnel Encapsulation attribute");
     assert_eq!(
         tunnel_encap.to_bytes(),
-        [kept_ip_in_ip, kept_other].concat()
+        [kept_ip_in_ip, kept_vxlan, kept_other].concat()
     );
     assert!(update.unknown_attrs().is_empty());
 
@@ -1783,6 +1799,26 @@ async fn test_tunnel_encap_propagation() {
             },
             proto::TunnelEncapTlv {
                 tunnel_type: 8,
+                sub_tlvs: vec![
+                    sub_tlv(SubTlv::TunnelEgressEndpoint(
+                        proto::TunnelEgressEndpointSubTlv {
+                            address_family: 1,
+                            address: "10.0.0.2".to_string(),
+                        }
+                    )),
+                    sub_tlv(SubTlv::VirtualNetworkEncap(
+                        proto::VirtualNetworkEncapSubTlv {
+                            vn_id: Some(100),
+                            mac_address: None,
+                        }
+                    )),
+                    sub_tlv(SubTlv::UdpDestinationPort(
+                        proto::UdpDestinationPortSubTlv { port: 4790 }
+                    )),
+                ],
+            },
+            proto::TunnelEncapTlv {
+                tunnel_type: 19,
                 sub_tlvs: vec![unknown(50, &[0xff])],
             },
         ]

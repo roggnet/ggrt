@@ -418,12 +418,13 @@ message Path {
 
 // Tunnel Encapsulation TLV (RFC 9012 Section 2)
 message TunnelEncapTlv {
-    uint32 tunnel_type = 1;  // 7 = IP-in-IP
+    uint32 tunnel_type = 1;  // RFC 9012 Section 14.4
     repeated TunnelEncapSubTlv sub_tlvs = 2;
 }
 
-// Tunnel Encapsulation sub-TLV, as received (RFC 9012 Section 3). Those of
-// IP-in-IP tunnels below are decoded; other and malformed ones are `unknown`.
+// Tunnel Encapsulation sub-TLV, as received (RFC 9012 Section 3). Ones we
+// don't decode, malformed ones, ones the tunnel type doesn't use and all of
+// a tunnel type we don't decode are `unknown`.
 message TunnelEncapSubTlv {
     // A sub-TLV we don't decode, or a malformed one
     message Unknown {
@@ -436,6 +437,13 @@ message TunnelEncapSubTlv {
         ProtocolTypeSubTlv protocol_type = 3;
         ColorSubTlv color = 4;
         DsFieldSubTlv ds_field = 5;
+        VirtualNetworkEncapSubTlv virtual_network_encap = 6;
+        L2tpv3EncapSubTlv l2tpv3_encap = 7;
+        GreKeySubTlv gre_key = 8;
+        UdpDestinationPortSubTlv udp_destination_port = 9;
+        EmbeddedLabelHandlingSubTlv embedded_label_handling = 10;
+        MplsLabelStackSubTlv mpls_label_stack = 11;
+        PrefixSidSubTlv prefix_sid = 12;
     }
 }
 
@@ -458,6 +466,57 @@ message ColorSubTlv {
 // DS Field Sub-TLV (RFC 9012 Section 3.3.1)
 message DsFieldSubTlv {
     uint32 ds_value = 1;
+}
+
+// Encapsulation Sub-TLV of a VXLAN or NVGRE tunnel (RFC 9012 Sections 3.2.1
+// and 3.2.2). Each field is set only when its flag (V or M) is.
+message VirtualNetworkEncapSubTlv {
+    optional uint32 vn_id = 1;
+    optional bytes mac_address = 2;  // 6 octets
+}
+
+// Encapsulation Sub-TLV of an L2TPv3 tunnel (RFC 9012 Section 3.2.3)
+message L2tpv3EncapSubTlv {
+    uint32 session_id = 1;
+    bytes cookie = 2;
+}
+
+// Encapsulation Sub-TLV of a GRE or MPLS-in-GRE tunnel (RFC 9012 Sections
+// 3.2.4 and 3.2.5)
+message GreKeySubTlv {
+    uint32 gre_key = 1;
+}
+
+// UDP Destination Port Sub-TLV (RFC 9012 Section 3.3.2)
+message UdpDestinationPortSubTlv {
+    uint32 port = 1;
+}
+
+// Embedded Label Handling Sub-TLV (RFC 9012 Section 3.5): 1 = the label
+// tops the payload's label stack, 2 = it goes in the virtual network ID
+message EmbeddedLabelHandlingSubTlv {
+    uint32 handling = 1;
+}
+
+// MPLS Label Stack Sub-TLV (RFC 9012 Section 3.6), topmost label first
+message MplsLabelStackSubTlv {
+    message Entry {
+        uint32 label = 1;
+        uint32 traffic_class = 2;
+        uint32 ttl = 3;
+    }
+    repeated Entry entries = 1;
+}
+
+// Prefix-SID Sub-TLV (RFC 9012 Section 3.7): the Label-Index and Originator
+// SRGB of a BGP Prefix-SID (RFC 8669 Section 3)
+message PrefixSidSubTlv {
+    message SrgbRange {
+        uint32 first_label = 1;
+        uint32 count = 2;
+    }
+    optional uint32 label_index = 1;
+    repeated SrgbRange srgb = 2;
 }
 
 message Aggregator {

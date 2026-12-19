@@ -1414,7 +1414,7 @@ pub enum MatchClause {
     LsNodeRouterId(String),
     /// Has a tunnel: the attribute or an Encapsulation extended community.
     TunnelEncap,
-    /// `ip-in-ip`.
+    /// Tunnel type name, e.g. `ip-in-ip`.
     TunnelType(String),
     TunnelColor(u32),
 }
@@ -1461,7 +1461,7 @@ pub enum TunnelEncapSet {
     /// Name of a tunnel-set.
     Set(String),
     Remove,
-    /// `ip-in-ip`.
+    /// Tunnel type name, e.g. `ip-in-ip`.
     RemoveType(String),
 }
 

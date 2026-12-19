@@ -796,8 +796,8 @@ impl Condition {
                 path.attrs.tunnel_encap.as_ref().is_some_and(|encap| {
                     encap.tunnels.iter().any(|tunnel| {
                         tunnel
-                            .ip_in_ip()
-                            .is_some_and(|ip_in_ip| ip_in_ip.colors.contains(color))
+                            .info()
+                            .is_some_and(|info| info.colors.contains(color))
                     })
                 })
             }
@@ -1184,7 +1184,7 @@ mod tests {
     use crate::bgp::wire::ext_community::{
         from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
     };
-    use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP};
+    use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
     use crate::conf::bgp::{PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
     use crate::conf::language_bgp::TunnelEndpointConfig;
     use crate::net::Ipv4Net;
@@ -1754,12 +1754,8 @@ mod tests {
         Tunnel::new_ip_in_ip(TunnelEndpoint::Addr(test_ip(last)))
     }
 
-    /// A tunnel of type 8, kept raw.
     fn vxlan() -> Tunnel {
-        TunnelEncap::from_bytes(&[0, 8, 0, 3, 50, 1, 0xff])
-            .unwrap()
-            .tunnels
-            .remove(0)
+        Tunnel::new(TunnelType::Vxlan, TunnelEndpoint::Addr(test_ip(20)))
     }
 
     fn set_tunnels(path: &mut Path, tunnels: Vec<Tunnel>) {
@@ -1856,6 +1852,27 @@ mod tests {
                 vec![],
                 Condition::TunnelColor(11),
                 false,
+            ),
+            (
+                "vxlan in attribute",
+                Some(vec![ip_in_ip(10), vxlan()]),
+                vec![],
+                Condition::TunnelType(TunnelType::Vxlan),
+                true,
+            ),
+            (
+                "mpls-in-udp in community",
+                None,
+                vec![from_encapsulation(MPLS_IN_UDP)],
+                Condition::TunnelType(TunnelType::MplsInUdp),
+                true,
+            ),
+            (
+                "color of a vxlan tunnel",
+                Some(vec![vxlan().with_color(12)]),
+                vec![],
+                Condition::TunnelColor(12),
+                true,
             ),
         ];
         for (name, tunnel_list, ext_communities, condition, want) in cases {
@@ -1956,6 +1973,10 @@ mod tests {
                 None,
                 TunnelEncapActionConfig::RemoveType("ip-in-ip".to_string()),
             ),
+            (
+                Some("vxlan"),
+                TunnelEncapActionConfig::RemoveType("mpls-in-udp".to_string()),
+            ),
         ];
         for (tunnel_type, action) in cases {
             let config = StatementConfig {
@@ -1979,11 +2000,11 @@ mod tests {
         let errors = [
             (
                 ConditionsConfig {
-                    match_tunnel_type: Some("vxlan".to_string()),
+                    match_tunnel_type: Some("geneve".to_string()),
                     ..Default::default()
                 },
                 None,
-                "invalid tunnel type 'vxlan'",
+                "invalid tunnel type 'geneve'",
             ),
             (
                 ConditionsConfig::default(),
