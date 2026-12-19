@@ -90,6 +90,10 @@ the Loc-RIB are views of it. Each peer's Adj-RIB-Out is a separate table:
 Each peer also has an index of the prefixes it sent, so work on one peer's
 routes costs only as much as that peer's table.
 
+Paths with the same attributes share one copy of them, in every table.
+A full table has far fewer distinct attribute sets than prefixes, and the
+paths we export to several peers often end up with the same attributes.
+
 ### How a route flows
 
 ```

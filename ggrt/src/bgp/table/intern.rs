@@ -75,7 +75,6 @@ pub fn purge() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_update::NextHopAddr;
     use std::net::Ipv4Addr;
 

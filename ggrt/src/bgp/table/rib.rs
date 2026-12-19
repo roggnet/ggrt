@@ -508,7 +508,7 @@ impl<A: PathIdAllocator> Rib<A> {
                 }) => {
                     let mut path = (**received).clone();
                     let accepted = import(key, &mut path);
-                    if !Arc::ptr_eq(&path.attrs, &received.attrs) {
+                    if accepted && !Arc::ptr_eq(&path.attrs, &received.attrs) {
                         path.attrs = intern(path.attrs);
                     }
                     if !accepted {
