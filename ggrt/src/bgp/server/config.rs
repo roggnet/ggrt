@@ -22,7 +22,7 @@ use crate::bgp::log::{error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::policy::sets::TunnelSet;
 use crate::bgp::policy::PolicyContext;
-use crate::bgp::table::rib_loc::RouteDelta;
+use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{PathAttrs, RouteKey};
 use crate::bgp::wire::bgpls::{LsAttrTlvType, LsTlv};
 use crate::bgp::wire::bgpls_attr::{

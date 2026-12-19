@@ -22,9 +22,9 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use libfuzzer_sys::fuzz_target;
 use ggrt::bgp::peer::PendingRoute;
-use ggrt::bgp::table::rib_loc::{LocRib, RouteDelta};
+use ggrt::bgp::table::rib_loc::LocRib;
+use ggrt::bgp::table::RouteDelta;
 use ggrt::bgp::table::{
     Path, PathAttrs, Rib, RouteKey, RoutePath, RouteSource, DEFAULT_LOCAL_PREF,
 };
@@ -32,6 +32,7 @@ use ggrt::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType, NextHo
 use ggrt::bgp::RpkiValidation;
 use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use ggrt_fuzz::check;
+use libfuzzer_sys::fuzz_target;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -406,7 +407,7 @@ fn check_order(model: &Model) {
     }
     for index in 0..6 {
         let key = prefix(index);
-        if let Some(best) = reversed.loc_rib().get_best_path(&key) {
+        if let Some(best) = reversed.loc().get_best_path(&key) {
             let winners = model.best_slots(index);
             check!(
                 "rib-order",
@@ -421,13 +422,13 @@ fn check_order(model: &Model) {
 fn check_sync(rib: &Rib, step: usize) {
     for index in 0..6 {
         let key = prefix(index);
-        for path in rib.loc_rib().get_all_paths(&key) {
+        for path in rib.loc().get_all_paths(&key) {
             let Some(peer) = peer_of(&path) else {
                 continue;
             };
             let in_adj_rib_in = rib
-                .adj_rib_in(peer_ip(peer))
-                .and_then(|adj_rib_in| adj_rib_in.get(&key))
+                .adj_in(peer_ip(peer))
+                .get(&key)
                 .is_some_and(|route| {
                     route
                         .paths
@@ -442,6 +443,24 @@ fn check_sync(rib: &Rib, step: usize) {
             );
         }
     }
+    for peer in 0..PEERS {
+        let adj_rib_in = rib.adj_in(peer_ip(peer));
+        let listed: BTreeSet<String> = adj_rib_in
+            .get_routes(None)
+            .iter()
+            .map(|route| format!("{:?}", route.key))
+            .collect();
+        let found: BTreeSet<String> = (0..6)
+            .map(prefix)
+            .filter(|key| adj_rib_in.get(key).is_some())
+            .map(|key| format!("{key:?}"))
+            .collect();
+        check!(
+            "peer-keys",
+            listed == found && adj_rib_in.len() == found.len(),
+            "step {step}, peer {peer}: listed {listed:?}, found {found:?}"
+        );
+    }
 }
 
 fuzz_target!(|ops: Vec<Op>| {
@@ -450,7 +469,7 @@ fuzz_target!(|ops: Vec<Op>| {
         paths: BTreeMap::new(),
     };
     for (step, op) in ops.iter().take(64).enumerate() {
-        let before = best_identities(rib.loc_rib());
+        let before = best_identities(&rib.loc());
         let mut changed = HashSet::new();
         let delta = match op {
             Op::Update { peer, routes } => {
@@ -488,7 +507,7 @@ fuzz_target!(|ops: Vec<Op>| {
                 rib.remove_peer(peer_ip(peer))
             }
         };
-        check_rib(rib.loc_rib(), &model, &before, &changed, &delta, step);
+        check_rib(&rib.loc(), &model, &before, &changed, &delta, step);
         check_sync(&rib, step);
     }
     check_order(&model);

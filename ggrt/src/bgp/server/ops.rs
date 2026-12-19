@@ -19,7 +19,7 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
-use crate::bgp::table::rib_loc::RouteDelta;
+use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
     filter_and_mark_llgr_stale, Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF,
 };
@@ -379,7 +379,7 @@ impl BgpServer {
         };
 
         peer.conn.reset();
-        self.rib.clear_adj_rib_out(peer_ip);
+        self.rib.clear_adj_out(peer_ip);
         peer.rr_stale_timers.cancel_all();
         info!(%peer_ip, ?gr_afi_safis, "peer session ended");
 
@@ -676,7 +676,7 @@ impl BgpServer {
 
         // Server handles all state cleanup
         peer.admin_state = AdminState::PrefixLimitReached;
-        self.rib.clear_adj_rib_out(peer_ip);
+        self.rib.clear_adj_out(peer_ip);
         // PeerDown is sent below, not again when the peer reports the disconnect
         peer.bmp_session = None;
 
@@ -914,11 +914,12 @@ impl BgpServer {
         self.vrp_table.add(&added);
         self.vrp_table.remove(&removed);
 
-        // Adj-rib-in, not loc-rib: it also holds routes rejected as Invalid.
-        let mut changed = VrpTable::new();
-        changed.add(&added);
-        changed.add(&removed);
-        let affected = self.affected_prefixes(&changed);
+        // Includes routes import policy rejected, e.g. as Invalid.
+        let affected: HashSet<IpNetwork> = added
+            .iter()
+            .chain(&removed)
+            .flat_map(|vrp| self.rib.subtree(&vrp.prefix))
+            .collect();
         if affected.is_empty() {
             return;
         }
@@ -983,24 +984,6 @@ impl BgpServer {
             delta.extend(self.reapply_import_policy(peer_ip, keys));
         }
         delta
-    }
-
-    /// Prefixes in any peer's adj-rib-in covered by a VRP in `changed`.
-    fn affected_prefixes(&self, changed: &VrpTable) -> HashSet<IpNetwork> {
-        let mut affected = HashSet::new();
-        for &peer_ip in self.peers.keys() {
-            let Some(adj_rib_in) = self.rib.adj_rib_in(peer_ip) else {
-                continue;
-            };
-            for route in adj_rib_in.routes(None) {
-                if let RouteKey::Prefix(prefix) = route.key {
-                    if !changed.covering_vrps(prefix).is_empty() {
-                        affected.insert(prefix);
-                    }
-                }
-            }
-        }
-        affected
     }
 
     /// UPDATE-time checks for the peer's last established session, None if

@@ -1301,7 +1301,7 @@ impl BgpServer {
         };
         peer_info.llgr_timers.cancel_all();
         peer_info.rr_stale_timers.cancel_all();
-        self.rib.clear_adj_rib_out(peer_ip);
+        self.rib.clear_adj_out(peer_ip);
         let delta = self.rib.remove_peer(peer_ip);
         self.propagate_routes(delta).await;
 
