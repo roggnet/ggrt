@@ -29,7 +29,6 @@ use ggrt::bgp::table::{
     Path, PathAttrs, Rib, RouteKey, RoutePath, RouteSource, DEFAULT_LOCAL_PREF,
 };
 use ggrt::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
-use ggrt::bgp::RpkiValidation;
 use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use ggrt_fuzz::check;
 use libfuzzer_sys::fuzz_target;
@@ -147,37 +146,32 @@ fn path(peer: u8, path_id: Option<u32>, attrs: &Attrs) -> Path {
     if attrs.reject {
         communities.push(REJECT);
     }
-    Path {
-        local_path_id: None,
-        remote_path_id: path_id,
-        stale: false,
-        rpki_state: RpkiValidation::NotFound,
-        attrs: Arc::new(PathAttrs {
-            origin: match attrs.origin % 3 {
-                0 => Origin::IGP,
-                1 => Origin::EGP,
-                _ => Origin::INCOMPLETE,
-            },
-            as_path,
-            next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, attrs.next_hop % 4)),
-            source: source(peer),
-            local_pref: attrs.local_pref.map(|pref| u32::from(pref % 4) * 50),
-            med: attrs.med.map(|med| u32::from(med % 4)),
-            atomic_aggregate: false,
-            aggregator: None,
-            communities,
-            extended_communities: vec![],
-            large_communities: vec![],
-            unknown_attrs: vec![],
-            originator_id: attrs.originator_id.map(|id| Ipv4Addr::new(2, 2, 2, id % 4)),
-            cluster_list: (0..attrs.cluster_len % 3)
-                .map(|i| Ipv4Addr::new(3, 3, 3, i))
-                .collect(),
-            ls_attr: None,
-            tunnel_encap: None,
-            partial_attrs: vec![],
-        }),
-    }
+    Path::new(PathAttrs {
+        origin: match attrs.origin % 3 {
+            0 => Origin::IGP,
+            1 => Origin::EGP,
+            _ => Origin::INCOMPLETE,
+        },
+        as_path,
+        next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, attrs.next_hop % 4)),
+        source: source(peer),
+        local_pref: attrs.local_pref.map(|pref| u32::from(pref % 4) * 50),
+        med: attrs.med.map(|med| u32::from(med % 4)),
+        atomic_aggregate: false,
+        aggregator: None,
+        communities,
+        extended_communities: vec![],
+        large_communities: vec![],
+        unknown_attrs: vec![],
+        originator_id: attrs.originator_id.map(|id| Ipv4Addr::new(2, 2, 2, id % 4)),
+        cluster_list: (0..attrs.cluster_len % 3)
+            .map(|i| Ipv4Addr::new(3, 3, 3, i))
+            .collect(),
+        ls_attr: None,
+        tunnel_encap: None,
+        partial_attrs: vec![],
+    })
+    .with_remote_path_id(path_id)
 }
 
 fn import(_key: &RouteKey, path: &mut Path) -> bool {

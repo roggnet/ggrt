@@ -32,7 +32,6 @@ mod utils;
 // Re-export for convenience
 pub use route_generator::calculate_expected_best_paths;
 
-use ggrt::bgp::rpki::vrp::RpkiValidation;
 use ggrt::bgp::table::{Path, PathAttrs, RouteSource};
 use ggrt::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message, MessageFormat};
 use ggrt::bgp::wire::msg_keepalive::KeepaliveMessage;
@@ -42,7 +41,6 @@ use ggrt::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType, Origin
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -171,31 +169,25 @@ pub fn create_update_message(
         }]
     };
 
-    let path = Path {
-        local_path_id: None,
-        remote_path_id: None,
-        stale: false,
-        rpki_state: RpkiValidation::NotFound,
-        attrs: Arc::new(PathAttrs {
-            origin,
-            as_path: as_path_segments,
-            next_hop: NextHopAddr::Ipv4(next_hop),
-            source: RouteSource::Local,
-            local_pref,
-            med,
-            atomic_aggregate: false,
-            aggregator: None,
-            communities,
-            extended_communities: vec![],
-            large_communities: vec![],
-            unknown_attrs: vec![],
-            originator_id: None,
-            cluster_list: vec![],
-            ls_attr: None,
-            tunnel_encap: None,
-            partial_attrs: vec![],
-        }),
-    };
+    let path = Path::new(PathAttrs {
+        origin,
+        as_path: as_path_segments,
+        next_hop: NextHopAddr::Ipv4(next_hop),
+        source: RouteSource::Local,
+        local_pref,
+        med,
+        atomic_aggregate: false,
+        aggregator: None,
+        communities,
+        extended_communities: vec![],
+        large_communities: vec![],
+        unknown_attrs: vec![],
+        originator_id: None,
+        cluster_list: vec![],
+        ls_attr: None,
+        tunnel_encap: None,
+        partial_attrs: vec![],
+    });
 
     let update = UpdateMessage::new(
         &path,
@@ -220,44 +212,44 @@ pub fn transform_path_for_ebgp_export(
     local_router_id: Ipv4Addr,
 ) -> Path {
     let mut exported = path.clone();
-    let attrs = exported.attrs_mut();
-
-    // Prepend local ASN to AS_PATH
-    if !attrs.as_path.is_empty() {
-        let first_segment = &attrs.as_path[0];
-        if first_segment.segment_type == AsPathSegmentType::AsSequence {
-            // Prepend to existing AS_SEQUENCE
-            let mut new_asn_list = vec![local_asn as u32];
-            new_asn_list.extend_from_slice(&first_segment.asn_list);
-            attrs.as_path[0] = AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: new_asn_list,
-            };
+    exported.update_attrs(|attrs| {
+        // Prepend local ASN to AS_PATH
+        if !attrs.as_path.is_empty() {
+            let first_segment = &attrs.as_path[0];
+            if first_segment.segment_type == AsPathSegmentType::AsSequence {
+                // Prepend to existing AS_SEQUENCE
+                let mut new_asn_list = vec![local_asn as u32];
+                new_asn_list.extend_from_slice(&first_segment.asn_list);
+                attrs.as_path[0] = AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: new_asn_list,
+                };
+            } else {
+                // Create new AS_SEQUENCE with local ASN
+                let mut new_segments = vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![local_asn as u32],
+                }];
+                new_segments.extend_from_slice(&attrs.as_path);
+                attrs.as_path = new_segments;
+            }
         } else {
-            // Create new AS_SEQUENCE with local ASN
-            let mut new_segments = vec![AsPathSegment {
+            // Empty AS_PATH, create new segment
+            attrs.as_path = vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
                 asn_list: vec![local_asn as u32],
             }];
-            new_segments.extend_from_slice(&attrs.as_path);
-            attrs.as_path = new_segments;
         }
-    } else {
-        // Empty AS_PATH, create new segment
-        attrs.as_path = vec![AsPathSegment {
-            segment_type: AsPathSegmentType::AsSequence,
-            asn_list: vec![local_asn as u32],
-        }];
-    }
 
-    // Rewrite next_hop to local router ID
-    attrs.next_hop = NextHopAddr::Ipv4(local_router_id);
+        // Rewrite next_hop to local router ID
+        attrs.next_hop = NextHopAddr::Ipv4(local_router_id);
 
-    // Remove local_pref (not used in eBGP)
-    attrs.local_pref = None;
+        // Remove local_pref (not used in eBGP)
+        attrs.local_pref = None;
 
-    // Remove MED (typically not propagated across AS boundaries)
-    attrs.med = None;
+        // Remove MED (typically not propagated across AS boundaries)
+        attrs.med = None;
+    });
 
     exported
 }
@@ -311,29 +303,23 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
     // Convert communities
     let communities: Vec<u32> = proto_path.communities.clone();
 
-    Ok(Path {
-        local_path_id: None,
-        remote_path_id: None,
-        stale: false,
-        rpki_state: RpkiValidation::NotFound,
-        attrs: Arc::new(PathAttrs {
-            origin,
-            as_path,
-            next_hop: NextHopAddr::Ipv4(next_hop),
-            source,
-            local_pref: proto_path.local_pref,
-            med: proto_path.med,
-            atomic_aggregate: proto_path.atomic_aggregate,
-            aggregator: None,
-            communities,
-            extended_communities: vec![],
-            large_communities: vec![],
-            unknown_attrs: vec![],
-            originator_id: None,
-            cluster_list: vec![],
-            ls_attr: None,
-            tunnel_encap: None,
-            partial_attrs: vec![],
-        }),
-    })
+    Ok(Path::new(PathAttrs {
+        origin,
+        as_path,
+        next_hop: NextHopAddr::Ipv4(next_hop),
+        source,
+        local_pref: proto_path.local_pref,
+        med: proto_path.med,
+        atomic_aggregate: proto_path.atomic_aggregate,
+        aggregator: None,
+        communities,
+        extended_communities: vec![],
+        large_communities: vec![],
+        unknown_attrs: vec![],
+        originator_id: None,
+        cluster_list: vec![],
+        ls_attr: None,
+        tunnel_encap: None,
+        partial_attrs: vec![],
+    }))
 }

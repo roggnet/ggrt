@@ -201,6 +201,16 @@ pub(crate) struct BgpdProcess {
 
 impl BgpdProcess {
     pub(crate) async fn spawn(asn: u16, router_id: Ipv4Addr) -> io::Result<Self> {
+        Self::spawn_with_limit(asn, router_id, Some(BGPD_AS_LIMIT_BYTES)).await
+    }
+
+    /// Spawn with an address space limit, or none. The limit counts memory
+    /// the allocator reserved but never touched, so it is not a limit on RSS.
+    pub(crate) async fn spawn_with_limit(
+        asn: u16,
+        router_id: Ipv4Addr,
+        as_limit: Option<u64>,
+    ) -> io::Result<Self> {
         // Create temporary config file
         let mut config_file = tempfile::NamedTempFile::new()?;
         let runtime_dir = tempfile::tempdir()?;
@@ -241,17 +251,19 @@ impl BgpdProcess {
             .arg(config_file.path())
             .arg("--grpc-socket")
             .arg(&socket);
-        unsafe {
-            command.pre_exec(|| {
-                let limit = libc::rlimit {
-                    rlim_cur: BGPD_AS_LIMIT_BYTES as libc::rlim_t,
-                    rlim_max: BGPD_AS_LIMIT_BYTES as libc::rlim_t,
-                };
-                if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        if let Some(limit) = as_limit {
+            unsafe {
+                command.pre_exec(move || {
+                    let limit = libc::rlimit {
+                        rlim_cur: limit as libc::rlim_t,
+                        rlim_max: limit as libc::rlim_t,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
         let process = command.spawn()?;
 

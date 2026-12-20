@@ -54,7 +54,6 @@ pub use wire::tunnel_encap::{Tunnel, TunnelEncap, TunnelEndpoint};
 
 #[cfg(test)]
 pub(crate) mod test_helpers {
-    use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::path_id::PathIdAllocator;
     use crate::bgp::table::{Path, PathAttrs, RouteSource};
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
@@ -93,34 +92,28 @@ pub(crate) mod test_helpers {
     }
 
     pub fn create_test_path(peer_ip: IpAddr, bgp_id: Ipv4Addr) -> Arc<Path> {
-        Arc::new(Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
-                origin: Origin::IGP,
-                as_path: vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![100, 200],
-                }],
-                next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-                source: RouteSource::Ebgp { peer_ip, bgp_id },
-                local_pref: Some(100),
-                med: Some(0),
-                atomic_aggregate: false,
-                aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
-                originator_id: None,
-                cluster_list: vec![],
-                ls_attr: None,
-                tunnel_encap: None,
-                partial_attrs: vec![],
-            }),
-        })
+        Arc::new(Path::new(PathAttrs {
+            origin: Origin::IGP,
+            as_path: vec![AsPathSegment {
+                segment_type: AsPathSegmentType::AsSequence,
+                asn_list: vec![100, 200],
+            }],
+            next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+            source: RouteSource::Ebgp { peer_ip, bgp_id },
+            local_pref: Some(100),
+            med: Some(0),
+            atomic_aggregate: false,
+            aggregator: None,
+            communities: vec![],
+            extended_communities: vec![],
+            large_communities: vec![],
+            unknown_attrs: vec![],
+            originator_id: None,
+            cluster_list: vec![],
+            ls_attr: None,
+            tunnel_encap: None,
+            partial_attrs: vec![],
+        }))
     }
 
     pub fn create_test_path_with(
@@ -128,34 +121,28 @@ pub(crate) mod test_helpers {
         bgp_id: Ipv4Addr,
         f: impl FnOnce(&mut Path),
     ) -> Arc<Path> {
-        let mut path = Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
-                origin: Origin::IGP,
-                as_path: vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![100, 200],
-                }],
-                next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-                source: RouteSource::Ebgp { peer_ip, bgp_id },
-                local_pref: Some(100),
-                med: Some(0),
-                atomic_aggregate: false,
-                aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
-                originator_id: None,
-                cluster_list: vec![],
-                ls_attr: None,
-                tunnel_encap: None,
-                partial_attrs: vec![],
-            }),
-        };
+        let mut path = Path::new(PathAttrs {
+            origin: Origin::IGP,
+            as_path: vec![AsPathSegment {
+                segment_type: AsPathSegmentType::AsSequence,
+                asn_list: vec![100, 200],
+            }],
+            next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+            source: RouteSource::Ebgp { peer_ip, bgp_id },
+            local_pref: Some(100),
+            med: Some(0),
+            atomic_aggregate: false,
+            aggregator: None,
+            communities: vec![],
+            extended_communities: vec![],
+            large_communities: vec![],
+            unknown_attrs: vec![],
+            originator_id: None,
+            cluster_list: vec![],
+            ls_attr: None,
+            tunnel_encap: None,
+            partial_attrs: vec![],
+        });
         f(&mut path);
         Arc::new(path)
     }

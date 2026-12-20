@@ -16,9 +16,7 @@
 //! paths, then eBGP receivers take the table and reconnect.
 
 use crate::sender::{establish_connection, SenderConnection};
-use crate::utils::{
-    create_load_test_policies, establish_upstream_peers, BgpClient, BgpdProcess,
-};
+use crate::utils::{create_load_test_policies, establish_upstream_peers, BgpClient, BgpdProcess};
 use crate::{create_update_message, generate_test_routes};
 use ggrt::bgp::grpc::proto::{
     AddPeerRequest, BgpState, GetServerInfoRequest, ListPeersRequest, SessionConfig,
@@ -208,9 +206,8 @@ async fn receive_table(target: SocketAddr, index: usize, routes: usize) -> Sende
     };
     let mut received = 0;
     while received < routes {
-        if let BgpMessage::Update(update) = read_bgp_message(&mut conn.stream, format)
-            .await
-            .unwrap()
+        if let BgpMessage::Update(update) =
+            read_bgp_message(&mut conn.stream, format).await.unwrap()
         {
             received += update.nlri_prefixes().len();
         }
@@ -230,7 +227,9 @@ async fn test_memory_full_tables() {
     let routes = env_usize("MEMTEST_ROUTES", 1_000_000);
     let per_update = env_usize("MEMTEST_PER_UPDATE", PREFIXES_PER_ATTRS);
 
-    let mut bgpd = BgpdProcess::spawn(65000, Ipv4Addr::new(1, 1, 1, 1))
+    // No address space limit: jemalloc reserves address space it never
+    // touches, so only RSS is a fair measure.
+    let mut bgpd = BgpdProcess::spawn_with_limit(65000, Ipv4Addr::new(1, 1, 1, 1), None)
         .await
         .unwrap();
     let mut client = bgpd.connect_grpc().await.unwrap();
