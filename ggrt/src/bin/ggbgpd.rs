@@ -17,9 +17,11 @@ use ggrt::bgp::grpc::proto::bgp_service_server::BgpServiceServer;
 use ggrt::bgp::grpc::BgpGrpcService;
 use ggrt::bgp::server::BgpServer;
 use ggrt::conf::fs as conf_fs;
+use std::ffi::c_char;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
+use tikv_jemallocator::Jemalloc;
 use tokio::net::UnixListener;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{signal, SignalKind};
@@ -28,6 +30,21 @@ use tonic::transport::Server;
 use tracing::{error, info};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::FmtSpan;
+
+#[global_allocator]
+static ALLOCATOR: Jemalloc = Jemalloc;
+
+/// jemalloc's `malloc_conf`: return freed memory to the OS within a
+/// second, from a background thread.
+#[repr(transparent)]
+struct MallocConf(*const c_char);
+
+// SAFETY: points to a static string that is never written.
+unsafe impl Sync for MallocConf {}
+
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static MALLOC_CONF: MallocConf =
+    MallocConf(c"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000".as_ptr());
 
 #[derive(Parser)]
 #[command(name = "ggbgpd")]
