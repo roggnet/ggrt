@@ -118,6 +118,7 @@ use super::proto_policy::{
 };
 use super::proto_tunnel::tunnel_to_proto;
 use super::{config_chunks, CONFIG_CHUNK_BYTES};
+use thin_vec::ThinVec;
 
 const LOCAL_ROUTE_SOURCE_STR: &str = "127.0.0.1";
 
@@ -203,7 +204,7 @@ fn route_to_proto(route: Route) -> ProtoRoute {
                     }
                 })
                 .collect(),
-            communities: path.communities().clone(),
+            communities: path.communities().to_vec(),
             extended_communities: path
                 .extended_communities()
                 .iter()
@@ -232,7 +233,11 @@ fn route_to_proto(route: Route) -> ProtoRoute {
                 RpkiValidation::Invalid => proto::RpkiValidation::RpkiInvalid,
             }
             .into(),
-            ls_attribute: path.attrs.ls_attr.as_ref().map(proto_ls::ls_attr_to_proto),
+            ls_attribute: path
+                .attrs
+                .ls_attr
+                .as_deref()
+                .map(proto_ls::ls_attr_to_proto),
             tunnel_encap: path
                 .attrs
                 .tunnel_encap
@@ -636,22 +641,22 @@ fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAt
         .map_err(|_| "Invalid cluster_list".to_string())?;
     let attrs = PathAttrs {
         origin,
-        as_path,
+        as_path: as_path.into(),
         next_hop,
         source: RouteSource::Local,
         local_pref: ip.local_pref,
         med: ip.med,
         atomic_aggregate: ip.atomic_aggregate,
         aggregator: None,
-        communities: ip.communities,
-        extended_communities,
+        communities: ip.communities.into(),
+        extended_communities: extended_communities.into(),
         large_communities,
-        unknown_attrs: vec![],
+        unknown_attrs: ThinVec::new(),
         originator_id,
-        cluster_list,
+        cluster_list: cluster_list.into(),
         ls_attr: None,
         tunnel_encap: None,
-        partial_attrs: vec![],
+        partial_attrs: ThinVec::new(),
     };
     Ok((RouteKey::Prefix(prefix), attrs))
 }
@@ -674,22 +679,22 @@ fn ls_route_from_proto(ls: proto::AddLsRouteRequest) -> Result<(RouteKey, PathAt
     };
     let attrs = PathAttrs {
         origin: Origin::IGP,
-        as_path: vec![],
+        as_path: ThinVec::new(),
         next_hop,
         source: RouteSource::Local,
         local_pref: None,
         med: None,
         atomic_aggregate: false,
         aggregator: None,
-        communities: vec![],
-        extended_communities: vec![],
-        large_communities: vec![],
-        unknown_attrs: vec![],
+        communities: ThinVec::new(),
+        extended_communities: ThinVec::new(),
+        large_communities: ThinVec::new(),
+        unknown_attrs: ThinVec::new(),
         originator_id: None,
-        cluster_list: vec![],
-        ls_attr,
+        cluster_list: ThinVec::new(),
+        ls_attr: ls_attr.map(Box::new),
         tunnel_encap: None,
-        partial_attrs: vec![],
+        partial_attrs: ThinVec::new(),
     };
     Ok((RouteKey::LinkState(Box::new(nlri)), attrs))
 }

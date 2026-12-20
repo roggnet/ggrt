@@ -12,6 +12,7 @@ prost.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3"
+thin-vec.workspace = true
 rand = "0.8"
 libc = "0.2"
 
