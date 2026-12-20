@@ -26,7 +26,7 @@ The daemon keeps your lines in their order, with their `#` comments and blank li
 | `/etc/ggrt/ggrt.conf` | Daemon configuration. Override with `ggbgpd --config <path>`. |
 | `/etc/ggrt/ggrt.conf.prev` | The file as it was before the last write. |
 | `/etc/ggrt/ggrt.conf.lock` | Empty. A daemon locks it while it writes `ggrt.conf`, so daemons sharing the file don't overwrite each other's changes. A write waits up to 5 seconds for the lock, then fails. |
-| `/run/ggrt/ggbgpd.sock` | gRPC socket when the daemon runs as root. As another user it's `$XDG_RUNTIME_DIR/ggrt/ggbgpd.sock`, or `/tmp/ggrt-<uid>/ggbgpd.sock` without `XDG_RUNTIME_DIR`. Owner and group can use it. Override with `ggbgpd --grpc-socket <path>`. |
+| `/run/ggrt/<daemon>.sock` | gRPC socket when the daemon runs as root: `ggrtd.sock` or `ggbgpd.sock`. As another user it's `$XDG_RUNTIME_DIR/ggrt/<daemon>.sock`, or `/tmp/ggrt-<uid>/<daemon>.sock` without `XDG_RUNTIME_DIR`. Owner and group can use it. Override with `--grpc-socket <path>`. |
 | `${XDG_STATE_HOME:-$HOME/.local/state}/ggrt/ggsh_history` | Per-user `ggsh` command history. |
 
 ## Syntax

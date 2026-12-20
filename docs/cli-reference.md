@@ -13,7 +13,7 @@ ggsh show bgp summary                      # One-shot
 echo show bgp routes | ggsh                # Piped
 ```
 
-By default, ggsh connects to a daemon you started yourself, or else to one running as root, through its socket (see [Files and Paths](configuration.md#files-and-paths)). To use another socket:
+By default, ggsh connects to a daemon you started yourself, or else to one running as root, through its socket. It tries `ggrtd` before `ggbgpd` (see [Files and Paths](configuration.md#files-and-paths)). To use another socket:
 
 ```bash
 ggsh --bgp-addr unix:/tmp/peer1.sock show bgp summary
