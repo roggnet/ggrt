@@ -63,18 +63,23 @@ it is future work.
 
 ## What krib does
 
-krib (`ggrt::krib`) is one task with two parts:
+krib (`ggrt::krib`) is one task with three parts:
 
 - **Interfaces**: links and addresses. Always on. krib keeps the only
   copy: BGP asks krib for an interface when it needs one, and keeps none
   of its own.
+- **Fib**: a copy of the kernel's main table, ours and others'
+  routes, connected subnets included. Always on. krib checks our routes
+  against it, and next hop resolution, which comes later, looks in it;
+  today `KribClient::fib_lookup()` looks one up.
 - **Routes**: BGP's best routes, and installs of them in the kernel's
   main table. On only with a `service krib { ... }` block in `ggrt.conf`.
 
 A route server or reflector runs BGP and krib with installs off.
 
-Kernel installs work on Linux. On FreeBSD krib reads interfaces, and
-installing routes is an error at startup.
+Kernel installs and kernel routes work on Linux. On FreeBSD krib reads
+interfaces, it keeps no kernel routes, and installing routes is an error
+at startup.
 
 ## Binaries
 
@@ -132,6 +137,11 @@ who gives BGP no krib gets one started for it, with installs off.
   between theirs and ours by metric, so theirs win unless their metric
   is above ours.
 - Plain routes with their gateways, one next hop each.
+- On carrier loss the kernel keeps routes through the link, flagged
+  `linkdown`, and still forwards with them. Until next hop tracking, an
+  operator can set `net.ipv4.conf.all.ignore_routes_with_linkdown=1` (and
+  the `net.ipv6` one) so the kernel skips them. BGP still advertises
+  them: see "Fast external fallover".
 
 ## Interfaces
 
@@ -143,6 +153,36 @@ who gives BGP no krib gets one started for it, with installs off.
 - A link is up when it is admin up and has carrier. A next hop on a named
   interface that is down counts as gone. A plain gateway route stays in
   the kernel on carrier loss, flagged `linkdown`, and krib leaves it.
+
+## Fib
+
+- The rib is what our daemons want. The fib (`Fib`) is what the kernel
+  has: every route in the main table, ours and others', from kernel
+  events and our own writes. Plain data, keyed like the kernel by
+  prefix and metric, in a trie for longest match. Connected
+  subnets come with it: the kernel adds a route for each address's
+  subnet.
+- Kernel routes never take part in selection: selection is between our
+  daemons' routes. The kernel picks between theirs and ours by metric.
+- Each route has a kind: unicast with its next hops (gateway, interface,
+  or both, several with ECMP), or blackhole, unreachable or prohibit with
+  none. A next hop under a more specific blackhole is unreachable, so
+  resolution needs them. Other tables and cached routes are left out.
+- Resync: krib replaces the fib with a fresh read of every route at
+  startup, when interfaces change, and when route events are lost
+  (`ENOBUFS`). A link going down deletes the routes through it without a
+  route message, so only a fresh read shows what's gone.
+- Repair: after a resync or a route event, krib checks that the fib still
+  has each route we installed. If another process deleted or changed
+  one, krib writes ours again. A resync also retries the ones that
+  failed. The kernel adds the interface to a route we wrote without one,
+  so the check ignores it.
+- Every route is a copy of what the kernel already holds, ours included,
+  about 100 bytes each: about 100 MB for a full table.
+- Lookup: `fib_lookup(addr)`, longest match then lowest metric, never
+  one of ours: today all ours are BGP's, and a BGP next hop must not
+  resolve through a BGP route (RFC 4271 Section 9.1.2.1). Once static or
+  OSPF install too, resolution also looks in the rib for their routes.
 
 ## Data flow
 
@@ -171,9 +211,11 @@ ggrt/src/krib/
   mod.rs            KribClient, RouteProtocol, ProtocolRoute, KernelRoute, KribOp
   task.rs           start() and KribTask: applies ops, writes the kernel
   interface.rs      the kernel's interfaces (getifaddrs) and lookups in them
+  fib.rs            Fib: the kernel's main table, longest match
   rib.rs            Rib: per-source routes, selection, FIB state per prefix
   kernel.rs         Kernel trait, errors
-  kernel_linux.rs   netlink, over libc
+  kernel_linux.rs   routes and events over netlink
+  netlink.rs        netlink socket, message framing, socket filter
   kernel_bsd.rs     routing socket, over libc
   kernel_memory.rs  in-memory (MemoryKernel), for tests and dry runs
 ```
@@ -303,6 +345,7 @@ impl KribClient {
     pub async fn interface_with_addr(&self, addr: IpAddr) -> Option<InterfaceInfo>;
     pub fn update(&self, changes: Vec<KribChange>);
     pub fn remove_protocol(&self, protocol: RouteProtocol);
+    pub async fn fib_lookup(&self, addr: IpAddr) -> Option<FibRoute>;
     pub async fn shutdown(&self);
 }
 
@@ -347,10 +390,10 @@ struct KribTask<B: Kernel> {
   the interface flags (`IFF_UP` and `IFF_RUNNING`). A link going down
   makes the kernel delete our routes through it, with no route message.
   Removing a link's last address does the same. So when interfaces or
-  addresses change, krib asks the kernel for our routes
-  (`routes()`), marks the ones it lost, and those that failed, as not
-  installed and pending, and the next write adds them again. While the
-  link is down the add fails; when it comes back up it succeeds. Plain
+  addresses change, krib resyncs the fib and repairs our routes: the
+  next write adds back the ones the kernel lost, and the ones that
+  failed. While the link is down the add fails; when it comes back up it
+  succeeds. Plain
   gateways don't say which link they use, so this checks every route,
   which is fine at the rate interfaces change.
 - A link-local next hop whose interface is down counts as gone: the route
@@ -359,7 +402,7 @@ struct KribTask<B: Kernel> {
 ## Kernel trait
 
 The `Kernel` trait is the thin layer that hides Linux and FreeBSD from the rest
-of krib. Above it, krib deals only in `KernelRoute` and `KernelError`. Below
+of krib. Above it, krib deals only in `KernelRoute`, `FibRoute` and `KernelError`. Below
 it, each implementation handles its own OS: message formats, flags, error codes
 and quirks. Nothing OS-specific leaks above it.
 
@@ -372,13 +415,31 @@ pub enum KernelError {
     Exists,          // EEXIST: someone else's route is in the way
     NotFound,        // ESRCH/ENOENT on delete: treat as success
     Permission,      // EPERM: no CAP_NET_ADMIN / not root
+    Unsupported,     // not on this OS
     Io(i32),         // any other errno
 }
 
-/// Something that changed in the kernel. Route and next hop events come
-/// with the features that need them.
+/// A route in the kernel's main table, ours or another's.
+pub struct FibRoute {
+    pub prefix: IpNetwork,
+    pub metric: u32,
+    pub ours: bool,                  // our marking
+    pub kind: FibRouteKind,        // unicast, blackhole, unreachable, prohibit
+    pub next_hops: Vec<FibNextHop>, // unicast only; several with ECMP
+}
+
+pub struct FibNextHop {
+    pub gateway: Option<IpAddr>, // None: straight out of an interface
+    pub ifindex: Option<u32>,
+}
+
+/// Something that changed in the kernel. Next hop events come with the
+/// features that need them.
 pub enum KernelEvent {
-    InterfacesChanged, // read interfaces again
+    InterfacesChanged,         // read interfaces again
+    RouteAdded(FibRoute),      // by another process: ours are filtered out
+    RouteDeleted(FibRoute),
+    RoutesLost,                // ENOBUFS: resync the fib
 }
 
 pub trait Kernel: Send + 'static {
@@ -388,12 +449,13 @@ pub trait Kernel: Send + 'static {
     /// Deletes every route in the main table with our protocol ID,
     /// whatever its metric.
     async fn delete_all_routes(&mut self) -> Result<(), KernelError>;
-    /// Prefixes of our routes in the main table with this metric.
-    async fn routes(&mut self, metric: u32) -> Result<Vec<IpNetwork>, KernelError>;
+    /// Every route in the main table, ours and others'.
+    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError>;
     /// Every interface and its addresses.
     async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError>;
-    /// Sends `events` each change in the kernel, until krib is gone.
-    fn watch(&mut self, events: UnboundedSender<KernelEvent>) -> Result<(), KernelError>;
+    /// Sends `events` each change to interfaces, and to routes others
+    /// make, until krib is gone.
+    fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError>;
 }
 ```
 
@@ -416,12 +478,25 @@ pub trait Kernel: Send + 'static {
   `/etc/iproute2/rt_protos`. A `NETLINK_ROUTE` socket, our own attribute
   encode/decode, ACK and multi-part dump parsing. libc lacks a few items
   from `linux/rtnetlink.h` (`rtmsg`, `ifaddrmsg`): they are defined, with
-  `RTPROT_GGRT`, in `kernel_linux.rs`. Unit tests cover encode and decode
-  at the byte level.
+  `RTPROT_GGRT`, in `kernel_linux.rs` and `netlink.rs`. Unit tests cover
+  encode and decode at the byte level.
+- Linux events: one socket joins the link, address and route groups.
+- The kernel tells every route listener about every route we write, even
+  an IPv6 replace that changes nothing. A socket filter
+  (`SO_ATTACH_FILTER`) on the event socket drops messages whose
+  `nlmsg_pid` is our write socket's port ID, so a full table install
+  sends the event socket nothing. An echo that gets through anyway
+  matches the fib and changes nothing.
+- The event socket has a 32 MB receive buffer (`SO_RCVBUFFORCE`, else
+  `SO_RCVBUF` up to the system's limit) for bursts of others' changes.
+  When it drops messages anyway (`ENOBUFS`), we send `InterfacesChanged`
+  and `RoutesLost`, and krib reads everything again.
 - FreeBSD: interfaces and their events over the routing socket. Route
-  calls fail with `EOPNOTSUPP`.
+  calls fail with `Unsupported`.
 - Memory (`MemoryKernel`): a map of routes, with a way to inject
-  errors per prefix, and a shared handle to read the state. For tests, dry
+  errors per prefix, and a shared handle to read the state. Tests add
+  and delete others' routes with or without an event, delete ours as
+  someone else would, and lose route events. For tests, dry
   runs and platforms without a kernel implementation.
 - OS code sits behind `cfg(target_os)`, like `src/net/{linux,bsd}.rs`.
 
@@ -472,7 +547,12 @@ BGP converts each changed best path before it sends it to krib:
   kernel state and `FibState` out: add, replace next hop, remove,
   unreachable, exists, a coalesced flap, a link going down and up
   (the lost route comes back), a link-local route whose interface goes
-  down and up.
+  down and up, our route deleted or changed by someone else (written
+  again) and the echo of our own write (not), and the fib from
+  the startup read, events, lost events and an interface change.
+- `Fib` unit tests: longest match skipping ours, lowest metric,
+  blackholes, replace and delete by metric. Linux decode tests: gateway, `RTA_VIA`, connected,
+  multipath, and the routes left out.
 - Integration `ggrt/tests/krib_install.rs`: an in-process server with
   `MemoryKernel` and `FakePeer`: an eBGP route is installed, withdrawn
   and deleted; an iBGP route is installed the same way, or fails as
@@ -480,9 +560,11 @@ BGP converts each changed best path before it sends it to krib:
   routes; shutdown deletes everything; startup cleans leftovers.
 - Real kernel: `systests/linux.sh` (root): bgpd with `service krib`, a peer
   announces, check `ip route show proto 210 metric 20`, and with
-  `metric 30`, withdraw, check it's gone, take the link down and up and
-  check the route comes back, stop bgpd, check it's clean. A link-local
-  next hop goes through the session's interface.
+  `metric 30`, withdraw, check it's gone, delete it with `ip route del`
+  and check it comes back, take the link down and up and check the route
+  comes back, stop bgpd, check it's clean. A link-local next hop goes
+  through the session's interface, and the route isn't written again
+  while nothing changes.
 - Config: parse and print `service krib { }` and `metric`.
 
 # Future work
@@ -491,11 +573,14 @@ Nothing below is built yet.
 
 ## Roadmap
 
-1. FreeBSD route writes (see below).
-2. Connected check for single-hop eBGP (see "Next hop tracking").
-3. krib keeps connected and kernel routes (see "Kernel routes in krib").
-4. Next hop resolution in krib: iBGP and multihop eBGP. Next hop groups,
-   and kernel next hop objects on Linux.
+1. FreeBSD route writes, and reading its routes (see below).
+2. Fast external fallover (see below).
+3. Connected check for single-hop eBGP (see "Next hop tracking").
+4. Next hop resolution in krib: iBGP and multihop eBGP, through the
+   kernel's routes. Next hop groups, and kernel next hop objects on
+   Linux. Each group knows its interface, so on link down krib drops the
+   routes through that interface's groups instead of reading the whole
+   table again.
 5. Restarts: keep our routes as stale and reconcile, restart a panicked
    task. Then BGP's restarting speaker side of graceful restart, which it
    lacks today (it is only a helper): R and F bits set when the kernel kept
@@ -535,24 +620,6 @@ blackhole routes, tunnels and EVPN, and the smaller items at the end.
 
 Each comes with the feature that needs it: the table with VRFs, groups
 with next hop resolution, the rest as their features arrive.
-
-## Kernel routes in krib
-
-- krib keeps the kernel's routes, ours and others', from a route event
-  socket. Others' routes are used only to resolve next hops.
-- The task has two kernel event sockets: one joins only the link and
-  address groups, the other only the route groups. A full table install
-  floods only the route socket, so link and address changes are never
-  dropped because of it.
-- The kernel echoes every route we write to every route listener, so
-  installing a full table sends us one message per route. The socket gets
-  a large receive buffer (`SO_RCVBUFFORCE`). When it drops messages anyway
-  (`ENOBUFS`), krib dumps routes again and fixes what differs.
-- A BPF filter (`SO_ATTACH_FILTER`) on the route event socket drops the
-  echoes of our own writes, by the write socket's `nlmsg_pid`. A full
-  table install then sends nothing to it, and `ENOBUFS` becomes rare.
-- When a link goes admin down, krib drops others' routes through it from
-  its copy.
 
 ## Kernel next hop objects
 
@@ -599,7 +666,7 @@ ip nexthop replace id 1 via 192.0.2.9 dev eth0 protocol 210
   hop resolves through a different gateway, one write instead of one per
   route.
 - The kernel still sends a route message for every route using a
-  replaced object, so our route event socket sees one message per route
+  replaced object, so our event socket sees one message per route
   anyway.
 - For IPv4 they save no kernel memory, since `fib_info` is already
   shared. For IPv6 they do.
@@ -631,6 +698,24 @@ ip nexthop replace id 1 via 192.0.2.9 dev eth0 protocol 210
 - FreeBSD, older Linux and the memory kernel keep writing plain routes.
   The `Kernel` trait gets a route with its group, and each
   implementation writes it as it can.
+
+## Fast external fallover
+
+When a link loses carrier, BGP doesn't know until the session's hold
+timer expires, up to 180 seconds. Meanwhile its routes through the link
+stay best and stay advertised.
+
+- krib pushes interface changes to BGP: a snapshot, then events, on its
+  own channel. Today BGP only asks krib.
+- When the interface of a single-hop eBGP session goes down (admin down
+  or no carrier), BGP drops the session at once, as if the hold timer
+  expired. Its routes are withdrawn, BGP selects again and tells its
+  peers, and krib deletes them from the kernel.
+- On by default, with a per-peer switch to turn it off. FRR
+  (`fast-external-failover`, on by default) and BIRD (`check link`) do
+  the same.
+- Covers the common setup, directly connected eBGP. Next hop tracking
+  covers the rest, and BFD covers failures the link doesn't show.
 
 ## Next hop tracking
 
@@ -710,9 +795,9 @@ impl KribClient {
    hop is resolvable if it is on the subnet of an interface that is up.
    This closes the gap for today's setup. `InterfaceInfo` needs each
    address's prefix length.
-2. krib keeps connected and kernel routes.
-3. Resolution through them: iBGP and multihop eBGP.
-4. Tracking in BGP for every next hop.
+2. Resolution through the kernel's routes krib keeps: iBGP and multihop
+   eBGP.
+3. Tracking in BGP for every next hop.
 
 Open: whether a next hop may resolve through the default route.
 
@@ -750,6 +835,9 @@ under "Binaries" keep that possible. It would also need:
   else's route is there, `RTM_ADD` gets `EEXIST`: we report `Exists` and
   never replace or change it. `RTM_CHANGE` only on prefixes we
   installed. Dump with `sysctl NET_RT_DUMP`, filtered by `RTF_PROTO1`.
+- Kernel routes: the same dump for every route, and `RTM_ADD` /
+  `RTM_CHANGE` / `RTM_DELETE` events on the routing socket we already
+  watch for interfaces. Skip events from our own process (`rtm_pid`).
 - Tests: the same as `systests/linux.sh` in `make test-freebsd`.
 
 ## Blackhole routes

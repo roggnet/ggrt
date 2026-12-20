@@ -15,6 +15,7 @@
 //! krib: the kernel's interfaces, routes from every protocol, selection
 //! between them, and route installs in the kernel.
 
+mod fib;
 mod interface;
 mod kernel;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
@@ -22,6 +23,8 @@ mod kernel_bsd;
 #[cfg(target_os = "linux")]
 mod kernel_linux;
 mod kernel_memory;
+#[cfg(target_os = "linux")]
+mod netlink;
 mod rib;
 mod task;
 
@@ -30,7 +33,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use tokio::sync::{mpsc, oneshot};
 
 pub use interface::{InterfaceInfo, InterfaceName};
-pub use kernel::{Kernel, KernelError, KernelEvent};
+pub use kernel::{FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent};
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub use kernel_bsd::BsdKernel;
 #[cfg(target_os = "linux")]
@@ -95,6 +98,8 @@ pub enum KribOp {
     InterfaceByName(InterfaceName, oneshot::Sender<Option<InterfaceInfo>>),
     /// The interface that has this address of ours, if any.
     InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
+    /// The route in the kernel this address goes through, skipping ours.
+    FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
     /// Deletes every installed route and stops krib.
     Shutdown(oneshot::Sender<()>),
 }
@@ -148,6 +153,15 @@ impl KribClient {
         self.tx
             .send(KribOp::InterfaceWithAddr(addr, reply_tx))
             .ok()?;
+        reply_rx.await.ok()?
+    }
+
+    /// The route in the kernel's main table that `addr` goes through,
+    /// skipping ours: longest match, then lowest metric. None if there is
+    /// none or krib has stopped.
+    pub async fn fib_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx.send(KribOp::FibLookup(addr, reply_tx)).ok()?;
         reply_rx.await.ok()?
     }
 

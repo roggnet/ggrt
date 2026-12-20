@@ -423,6 +423,11 @@ CONF
     fi
     echo "  leftovers deleted, others kept"
 
+    # Someone else deletes our route: krib installs it again.
+    ip netns exec "$NS2" ip route del 10.99.0.0/24 proto 210 metric "$metric"
+    poll_until "route not installed again after someone deleted it" 15 "$installed"
+    echo "  installed again after someone deleted it"
+
     # The kernel deletes our route when the link goes down, without a
     # route message. krib installs it again once the link is back.
     ip netns exec "$NS2" ip link set "$VETH2" down
@@ -516,6 +521,17 @@ CONF
     poll_until "route not installed via fe80::1 dev $VETH2" 15 \
         "ip netns exec $NS2 ip -6 route show proto 210 | grep -q '^2001:db8:99::/48 via fe80::1 dev $VETH2 '"
     echo "  installed via fe80::1 dev $VETH2"
+
+    # The kernel tells route listeners about our own writes, even an IPv6
+    # replace that changes nothing. We ignore those, so we write the route
+    # once, not again and again.
+    local writes
+    writes=$(ip netns exec "$NS2" timeout 2 ip -6 monitor route | grep -c 2001:db8:99::/48 || true)
+    if [ "$writes" -ne 0 ]; then
+        echo "Failed: route written $writes times in 2s while nothing changed"
+        exit 1
+    fi
+    echo "  not written again"
 
     cleanup
 }

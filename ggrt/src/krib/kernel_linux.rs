@@ -14,135 +14,72 @@
 
 //! Linux kernel: routes and interface events over rtnetlink.
 
-use std::io;
-use std::mem::{self, size_of};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use libc::{
-    nlmsghdr, rtattr, sockaddr_nl, AF_INET, AF_INET6, AF_NETLINK, AF_UNSPEC, NETLINK_ROUTE,
-    NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_REPLACE, NLM_F_REQUEST,
-    RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV6_IFADDR,
-    RTMGRP_LINK, RTM_DELROUTE, RTM_GETROUTE, RTM_NEWROUTE, RTN_UNICAST, RT_SCOPE_NOWHERE,
-    RT_SCOPE_UNIVERSE, RT_TABLE_MAIN, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW,
+    AF_INET, AF_INET6, AF_UNSPEC, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
+    NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY,
+    RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE,
+    RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR,
+    RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE,
+    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
-use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::sleep;
 use tracing::warn;
 
 use super::interface::{read_interfaces, InterfaceInfo};
-use super::kernel::{Kernel, KernelError, KernelEvent, WATCH_RETRY};
+use super::kernel::{
+    FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, WATCH_RETRY,
+};
+use super::netlink::{
+    align, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32,
+    write_header, NetlinkSocket, NLMSG_HDRLEN,
+};
 use super::KernelRoute;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// Kernel protocol ID of our routes (`proto ggrt`).
 pub const RTPROT_GGRT: u8 = 210;
 
-const NLMSG_HDRLEN: usize = size_of::<nlmsghdr>();
-const RTA_HDRLEN: usize = size_of::<rtattr>();
 /// Size of `struct rtmsg`.
 const RTMSG_LEN: usize = 12;
+/// Size of `struct rtnexthop`.
+const RTNH_LEN: usize = 8;
+
+/// Missing from libc for musl.
+const RTA_VIA: u16 = 18;
 
 const RECV_BUF_LEN: usize = 64 * 1024;
 
-/// Netlink groups of link and address changes.
-const INTERFACE_GROUPS: u32 = (RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR) as u32;
+/// Kernel receive buffer of the event socket, so a burst of others' route
+/// changes fits.
+const EVENT_SOCKET_BUF_LEN: usize = 32 * 1024 * 1024;
 
-/// A `NETLINK_ROUTE` socket.
-struct NetlinkSocket {
-    fd: AsyncFd<OwnedFd>,
-}
-
-impl NetlinkSocket {
-    /// Opens a socket that joins the multicast `groups`.
-    fn open(groups: u32) -> Result<Self, KernelError> {
-        // SAFETY: plain socket(2) call; the fd is owned below.
-        let raw = unsafe {
-            libc::socket(
-                AF_NETLINK,
-                SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK,
-                NETLINK_ROUTE,
-            )
-        };
-        if raw < 0 {
-            return Err(io_error(io::Error::last_os_error()));
-        }
-        // SAFETY: `raw` is a fresh fd that nothing else owns.
-        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-        if groups != 0 {
-            // SAFETY: all-zero is a valid sockaddr_nl.
-            let mut addr: sockaddr_nl = unsafe { mem::zeroed() };
-            addr.nl_family = AF_NETLINK as u16;
-            addr.nl_groups = groups;
-            // SAFETY: `addr` is a sockaddr_nl of the given size.
-            let result = unsafe {
-                libc::bind(
-                    owned.as_raw_fd(),
-                    (&addr as *const sockaddr_nl).cast(),
-                    size_of::<sockaddr_nl>() as libc::socklen_t,
-                )
-            };
-            if result < 0 {
-                return Err(io_error(io::Error::last_os_error()));
-            }
-        }
-        let fd = AsyncFd::new(owned).map_err(io_error)?;
-        Ok(NetlinkSocket { fd })
-    }
-
-    async fn send(&self, buf: &[u8]) -> Result<(), KernelError> {
-        loop {
-            let mut guard = self.fd.writable().await.map_err(io_error)?;
-            let result = guard.try_io(|inner| {
-                // SAFETY: `buf` is valid for `buf.len()` bytes.
-                let sent =
-                    unsafe { libc::send(inner.as_raw_fd(), buf.as_ptr().cast(), buf.len(), 0) };
-                if sent < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-            match result {
-                Ok(result) => return result.map_err(io_error),
-                Err(_would_block) => continue,
-            }
-        }
-    }
-
-    async fn recv(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
-        loop {
-            let mut guard = self.fd.readable().await.map_err(io_error)?;
-            let result = guard.try_io(|inner| {
-                // SAFETY: `buf` is valid for `buf.len()` bytes.
-                let len =
-                    unsafe { libc::recv(inner.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-                if len < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(len as usize)
-                }
-            });
-            match result {
-                Ok(result) => return result.map_err(io_error),
-                Err(_would_block) => continue,
-            }
-        }
-    }
-}
+/// Netlink groups of link, address and route changes.
+const EVENT_GROUPS: u32 =
+    (RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE)
+        as u32;
 
 /// Routes in the main table over netlink, and interfaces. One request at
 /// a time: we read a request's replies before sending the next.
 pub struct LinuxKernel {
     socket: NetlinkSocket,
+    /// The write socket's port ID, shared with the watcher so its filter
+    /// drops the events of our own writes.
+    port_id: Arc<AtomicU32>,
     recv_buf: Vec<u8>,
 }
 
 impl LinuxKernel {
     pub fn new() -> Result<Self, KernelError> {
+        let socket = NetlinkSocket::open(0)?;
+        let port_id = Arc::new(AtomicU32::new(socket.port_id()?));
         Ok(LinuxKernel {
-            socket: NetlinkSocket::open(0)?,
+            socket,
+            port_id,
             recv_buf: vec![0u8; RECV_BUF_LEN],
         })
     }
@@ -181,15 +118,19 @@ impl LinuxKernel {
     }
 
     fn reopen(&mut self) {
-        match NetlinkSocket::open(0) {
-            Ok(socket) => self.socket = socket,
+        let opened = NetlinkSocket::open(0)
+            .and_then(|socket| socket.port_id().map(|port_id| (socket, port_id)));
+        match opened {
+            Ok((socket, port_id)) => {
+                self.socket = socket;
+                self.port_id.store(port_id, Ordering::Relaxed);
+            }
             Err(err) => warn!(%err, "failed to reopen netlink socket"),
         }
     }
 
-    /// Routes in the main table that we installed, by our protocol ID,
-    /// each with its metric. Dumps every route, IPv4 and IPv6.
-    async fn dump_installed(&mut self) -> Result<Vec<(IpNetwork, u32)>, KernelError> {
+    /// Every route in the main table, IPv4 and IPv6.
+    async fn dump_routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
         let mut message = vec![0u8; NLMSG_HDRLEN + RTMSG_LEN];
         // Family: AF_UNSPEC dumps every family.
         message[NLMSG_HDRLEN] = AF_UNSPEC as u8;
@@ -241,7 +182,12 @@ impl Kernel for LinuxKernel {
     }
 
     async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
-        for (prefix, metric) in self.dump_installed().await? {
+        let ours = self
+            .dump_routes()
+            .await?
+            .into_iter()
+            .filter(|route| route.ours);
+        for FibRoute { prefix, metric, .. } in ours {
             match self.request(&encode_delete(metric, &prefix)).await {
                 Ok(()) | Err(KernelError::NotFound) => {}
                 Err(KernelError::Permission) => return Err(KernelError::Permission),
@@ -251,53 +197,99 @@ impl Kernel for LinuxKernel {
         Ok(())
     }
 
-    async fn routes(&mut self, metric: u32) -> Result<Vec<IpNetwork>, KernelError> {
-        let routes = self.dump_installed().await?;
-        Ok(routes
-            .into_iter()
-            .filter(|(_, installed)| *installed == metric)
-            .map(|(prefix, _)| prefix)
-            .collect())
+    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
+        self.dump_routes().await
     }
 
     async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
         read_interfaces().map_err(io_error)
     }
 
-    fn watch(&mut self, events: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
-        let socket = NetlinkSocket::open(INTERFACE_GROUPS)?;
-        tokio::spawn(watch_interfaces(socket, events));
+    fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
+        let socket = open_event_socket(self.port_id.load(Ordering::Relaxed))?;
+        tokio::spawn(watch(socket, self.port_id.clone(), events_tx));
         Ok(())
     }
 }
 
-/// Tells krib about each interface change, until krib is gone. After a
-/// socket error we open a new socket, and krib reads everything again since
-/// events may be lost.
-async fn watch_interfaces(mut socket: NetlinkSocket, events: UnboundedSender<KernelEvent>) {
+/// A socket for link, address and route events, without those of writes on
+/// the socket with port ID `own`.
+fn open_event_socket(own: u32) -> Result<NetlinkSocket, KernelError> {
+    let socket = NetlinkSocket::open(EVENT_GROUPS)?;
+    socket.set_receive_buffer(EVENT_SOCKET_BUF_LEN);
+    socket.drop_messages_from(own)?;
+    Ok(socket)
+}
+
+/// Tells krib about each change to interfaces and each route change others
+/// make, until krib is gone. On `ENOBUFS` or a socket error, events were
+/// lost, so krib reads everything again.
+async fn watch(
+    mut socket: NetlinkSocket,
+    own: Arc<AtomicU32>,
+    events_tx: UnboundedSender<KernelEvent>,
+) {
+    let mut filtered = own.load(Ordering::Relaxed);
     let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
-        match socket.recv(&mut buf).await {
-            // ENOBUFS: events were dropped, so read everything again.
-            Ok(_) | Err(KernelError::Io(libc::ENOBUFS)) => {}
-            Err(err) => {
-                warn!(%err, "failed to watch interfaces, opening a new socket");
-                loop {
-                    sleep(WATCH_RETRY).await;
-                    if events.is_closed() {
-                        return;
-                    }
-                    match NetlinkSocket::open(INTERFACE_GROUPS) {
-                        Ok(new) => break socket = new,
-                        Err(err) => warn!(%err, "failed to open interface watch socket"),
-                    }
-                }
+        // Our write socket was opened again, with a new port ID.
+        let current = own.load(Ordering::Relaxed);
+        if current != filtered {
+            match socket.drop_messages_from(current) {
+                Ok(()) => filtered = current,
+                Err(err) => warn!(%err, "failed to filter route events"),
             }
         }
-        if events.send(KernelEvent::InterfacesChanged).is_err() {
-            return;
+        // Events lost: read everything again.
+        let lost = vec![KernelEvent::InterfacesChanged, KernelEvent::RoutesLost];
+        let batch = match socket.recv(&mut buf).await {
+            Ok(len) => decode_events(&buf[..len]),
+            Err(KernelError::Io(libc::ENOBUFS)) => lost,
+            Err(err) => {
+                warn!(%err, "failed to watch the kernel, opening a new socket");
+                loop {
+                    sleep(WATCH_RETRY).await;
+                    if events_tx.is_closed() {
+                        return;
+                    }
+                    match open_event_socket(own.load(Ordering::Relaxed)) {
+                        Ok(new) => break socket = new,
+                        Err(err) => warn!(%err, "failed to open watch socket"),
+                    }
+                }
+                filtered = own.load(Ordering::Relaxed);
+                lost
+            }
+        };
+        for event in batch {
+            if events_tx.send(event).is_err() {
+                return;
+            }
         }
     }
+}
+
+/// The events in a datagram: one `InterfacesChanged` for any link or
+/// address messages, and a route event for each route message.
+fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
+    let mut events = Vec::new();
+    let mut interfaces_changed = false;
+    for message in parse_nlmsgs(buf) {
+        match message.msg_type {
+            RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => interfaces_changed = true,
+            RTM_NEWROUTE => {
+                events.extend(decode_route(message.payload).map(KernelEvent::RouteAdded))
+            }
+            RTM_DELROUTE => {
+                events.extend(decode_route(message.payload).map(KernelEvent::RouteDeleted))
+            }
+            _ => {}
+        }
+    }
+    if interfaces_changed {
+        events.insert(0, KernelEvent::InterfacesChanged);
+    }
+    events
 }
 
 /// An add or replace of our route with kernel metric `metric`.
@@ -349,97 +341,43 @@ fn encode_rtmsg(metric: u32, prefix: &IpNetwork, scope: u8, route_type: u8) -> V
     buf
 }
 
-/// Fills in the netlink header at the start of `buf`.
-fn write_header(buf: &mut [u8], msg_type: u16, flags: u16) {
-    let len = buf.len() as u32;
-    buf[0..4].copy_from_slice(&len.to_ne_bytes());
-    buf[4..6].copy_from_slice(&msg_type.to_ne_bytes());
-    buf[6..8].copy_from_slice(&flags.to_ne_bytes());
-    // Sequence number and port ID: unused, we have one request at a time.
-    buf[8..16].fill(0);
-}
-
-fn push_attr(buf: &mut Vec<u8>, attr_type: u16, data: &[u8]) {
-    let len = (RTA_HDRLEN + data.len()) as u16;
-    buf.extend_from_slice(&len.to_ne_bytes());
-    buf.extend_from_slice(&attr_type.to_ne_bytes());
-    buf.extend_from_slice(data);
-    buf.resize(align(buf.len()), 0);
-}
-
-fn align(len: usize) -> usize {
-    (len + 3) & !3
-}
-
-struct NetlinkMessage<'a> {
-    msg_type: u16,
-    payload: &'a [u8],
-}
-
-/// The netlink messages in a datagram.
-fn parse_nlmsgs(buf: &[u8]) -> Vec<NetlinkMessage<'_>> {
-    let mut messages = Vec::new();
-    let mut offset = 0;
-    while offset + NLMSG_HDRLEN <= buf.len() {
-        let len = read_u32(&buf[offset..]) as usize;
-        if len < NLMSG_HDRLEN || offset + len > buf.len() {
-            break;
-        }
-        messages.push(NetlinkMessage {
-            msg_type: read_u16(&buf[offset + 4..]),
-            payload: &buf[offset + NLMSG_HDRLEN..offset + len],
-        });
-        offset += align(len);
-    }
-    messages
-}
-
-/// Attributes as (type, data).
-fn parse_rtattrs(mut buf: &[u8]) -> Vec<(u16, &[u8])> {
-    let mut attrs = Vec::new();
-    while buf.len() >= RTA_HDRLEN {
-        let len = read_u16(buf) as usize;
-        if len < RTA_HDRLEN || len > buf.len() {
-            break;
-        }
-        attrs.push((read_u16(&buf[2..]), &buf[RTA_HDRLEN..len]));
-        buf = &buf[align(len).min(buf.len())..];
-    }
-    attrs
-}
-
-/// The result an `NLMSG_ERROR` payload reports.
-fn nlmsgerr_result(payload: &[u8]) -> Result<(), KernelError> {
-    if payload.len() < 4 {
-        return Err(KernelError::Io(libc::EIO));
-    }
-    match -(read_u32(payload) as i32) {
-        0 => Ok(()),
-        errno => Err(kernel_error(errno)),
-    }
-}
-
-/// The prefix and metric of one of our routes in the main table, from an
-/// `RTM_NEWROUTE` payload.
-fn decode_route(payload: &[u8]) -> Option<(IpNetwork, u32)> {
+/// A route in the main table, from an `RTM_NEWROUTE` or
+/// `RTM_DELROUTE` payload.
+fn decode_route(payload: &[u8]) -> Option<FibRoute> {
     if payload.len() < RTMSG_LEN {
         return None;
     }
     let family = i32::from(payload[0]);
     let prefix_len = payload[1];
     let mut table = u32::from(payload[4]);
-    if payload[5] != RTPROT_GGRT {
+    let protocol = payload[5];
+    let flags = read_u32(&payload[8..]);
+    // Cache entries, e.g. from path MTU discovery, aren't routes.
+    if flags & RTM_F_CLONED != 0 {
         return None;
     }
+    let kind = match payload[7] {
+        RTN_UNICAST => FibRouteKind::Unicast,
+        RTN_BLACKHOLE => FibRouteKind::Blackhole,
+        RTN_UNREACHABLE => FibRouteKind::Unreachable,
+        RTN_PROHIBIT => FibRouteKind::Prohibit,
+        _ => return None,
+    };
 
     let mut dst = None;
     let mut metric = 0;
+    let mut next_hop = FibNextHop {
+        gateway: None,
+        ifindex: None,
+    };
+    let mut multipath = None;
     for (attr_type, data) in parse_rtattrs(&payload[RTMSG_LEN..]) {
         match attr_type {
             RTA_DST => dst = Some(data),
             RTA_PRIORITY if data.len() >= 4 => metric = read_u32(data),
             RTA_TABLE if data.len() >= 4 => table = read_u32(data),
-            _ => {}
+            RTA_MULTIPATH => multipath = Some(data),
+            _ => decode_next_hop_attr(&mut next_hop, attr_type, data),
         }
     }
     if table != u32::from(RT_TABLE_MAIN) {
@@ -457,21 +395,60 @@ fn decode_route(payload: &[u8]) -> Option<(IpNetwork, u32)> {
         }),
         _ => return None,
     };
-    Some((prefix, metric))
+    let next_hops = match (kind, multipath) {
+        (FibRouteKind::Unicast, Some(data)) => decode_multipath(data),
+        (FibRouteKind::Unicast, None) => vec![next_hop],
+        _ => Vec::new(),
+    };
+    Some(FibRoute {
+        prefix,
+        metric,
+        ours: protocol == RTPROT_GGRT,
+        kind,
+        next_hops,
+    })
 }
 
-fn kernel_error(errno: i32) -> KernelError {
-    match errno {
-        libc::ENETUNREACH | libc::EHOSTUNREACH => KernelError::Unreachable,
-        libc::EEXIST => KernelError::Exists,
-        libc::ESRCH | libc::ENOENT => KernelError::NotFound,
-        libc::EPERM | libc::EACCES => KernelError::Permission,
-        errno => KernelError::Io(errno),
+/// Fills in a next hop from `RTA_GATEWAY`, `RTA_VIA` or `RTA_OIF`.
+fn decode_next_hop_attr(next_hop: &mut FibNextHop, attr_type: u16, data: &[u8]) {
+    match attr_type {
+        RTA_GATEWAY => next_hop.gateway = ip_addr(data),
+        // `struct rtvia`: an address family, then the address.
+        RTA_VIA if data.len() >= 2 => next_hop.gateway = ip_addr(&data[2..]),
+        RTA_OIF if data.len() >= 4 => next_hop.ifindex = Some(read_u32(data)),
+        _ => {}
     }
 }
 
-fn io_error(err: io::Error) -> KernelError {
-    kernel_error(err.raw_os_error().unwrap_or(libc::EIO))
+/// The next hops of an `RTA_MULTIPATH` attribute: each a `struct
+/// rtnexthop` followed by its attributes.
+fn decode_multipath(mut data: &[u8]) -> Vec<FibNextHop> {
+    let mut next_hops = Vec::new();
+    while data.len() >= RTNH_LEN {
+        let len = read_u16(data) as usize;
+        if len < RTNH_LEN || len > data.len() {
+            break;
+        }
+        let ifindex = read_u32(&data[4..]);
+        let mut next_hop = FibNextHop {
+            gateway: None,
+            ifindex: (ifindex != 0).then_some(ifindex),
+        };
+        for (attr_type, attr) in parse_rtattrs(&data[RTNH_LEN..len]) {
+            decode_next_hop_attr(&mut next_hop, attr_type, attr);
+        }
+        next_hops.push(next_hop);
+        data = &data[align(len).min(data.len())..];
+    }
+    next_hops
+}
+
+fn ip_addr(data: &[u8]) -> Option<IpAddr> {
+    match data.len() {
+        4 => ipv4(data).map(IpAddr::V4),
+        16 => ipv6(data).map(IpAddr::V6),
+        _ => None,
+    }
 }
 
 fn ipv4(data: &[u8]) -> Option<Ipv4Addr> {
@@ -484,18 +461,11 @@ fn ipv6(data: &[u8]) -> Option<Ipv6Addr> {
     Some(Ipv6Addr::from(octets))
 }
 
-fn read_u16(buf: &[u8]) -> u16 {
-    u16::from_ne_bytes([buf[0], buf[1]])
-}
-
-fn read_u32(buf: &[u8]) -> u32 {
-    u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use libc::RTPROT_STATIC;
+    use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
 
     fn net(s: &str) -> IpNetwork {
         s.parse().unwrap()
@@ -568,8 +538,37 @@ mod tests {
         assert_eq!(types, vec![RTA_TABLE, RTA_DST, RTA_PRIORITY]);
     }
 
+    fn next_hop(gateway: Option<&str>, ifindex: Option<u32>) -> FibNextHop {
+        FibNextHop {
+            gateway: gateway.map(|gateway| gateway.parse().unwrap()),
+            ifindex,
+        }
+    }
+
+    /// An `RTM_NEWROUTE` payload from another protocol, with `attrs` after
+    /// the table, prefix and metric.
+    fn other_route(prefix: &str, route_type: u8, flags: u32, attrs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut buf = encode_rtmsg(100, &net(prefix), RT_SCOPE_UNIVERSE, route_type);
+        buf[NLMSG_HDRLEN + 5] = RTPROT_STATIC;
+        buf[NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 12].copy_from_slice(&flags.to_ne_bytes());
+        for (attr_type, data) in attrs {
+            push_attr(&mut buf, *attr_type, data);
+        }
+        buf.split_off(NLMSG_HDRLEN)
+    }
+
+    /// An `RTA_MULTIPATH` entry: `struct rtnexthop`, then a gateway.
+    fn rtnexthop(ifindex: u32, gateway: Ipv4Addr) -> Vec<u8> {
+        let mut entry = vec![0u8; RTNH_LEN];
+        entry[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        push_attr(&mut entry, RTA_GATEWAY, &gateway.octets());
+        let len = entry.len() as u16;
+        entry[0..2].copy_from_slice(&len.to_ne_bytes());
+        entry
+    }
+
     #[test]
-    fn test_decode_route() {
+    fn test_decode_our_route() {
         let cases = [
             (route("10.0.0.0/24", "192.0.2.1", None), 20),
             (route("0.0.0.0/0", "192.0.2.1", None), 30),
@@ -580,9 +579,19 @@ mod tests {
             let buf = encode_add(metric, &route);
             let messages = parse_nlmsgs(&buf);
             assert_eq!(messages.len(), 1);
+            let expected = FibRoute {
+                prefix: route.prefix,
+                metric,
+                ours: true,
+                kind: FibRouteKind::Unicast,
+                next_hops: vec![FibNextHop {
+                    gateway: Some(route.gateway),
+                    ifindex: route.ifindex,
+                }],
+            };
             assert_eq!(
                 decode_route(messages[0].payload),
-                Some((route.prefix, metric)),
+                Some(expected),
                 "{:?}",
                 route
             );
@@ -590,119 +599,141 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_skips_other_routes() {
-        let mut buf = encode_add(20, &route("10.0.0.0/24", "192.0.2.1", None));
-        // Another protocol's route.
-        buf[NLMSG_HDRLEN + 5] = RTPROT_STATIC;
-        assert_eq!(decode_route(&buf[NLMSG_HDRLEN..]), None);
-    }
-
-    #[test]
-    fn test_parse_nlmsgs() {
+    fn test_decode_events() {
         let message = |msg_type: u16, payload: &[u8]| {
             let mut msg = vec![0u8; NLMSG_HDRLEN];
             msg.extend_from_slice(payload);
             write_header(&mut msg, msg_type, 0);
-            msg.resize(align(msg.len()), 0);
             msg
         };
-        let two = [message(1, &[7]), message(2, &[])].concat();
-        let mut bad_len = message(1, &[]);
-        bad_len[0..4].copy_from_slice(&4u32.to_ne_bytes());
-        let mut past_end = message(1, &[]);
-        past_end[0..4].copy_from_slice(&100u32.to_ne_bytes());
-        let cases = [
-            ("two messages", two.clone(), vec![(1, vec![7]), (2, vec![])]),
-            ("empty", vec![], vec![]),
-            ("short header", two[..NLMSG_HDRLEN - 1].to_vec(), vec![]),
-            ("length below header", bad_len, vec![]),
-            ("length past the end", past_end, vec![]),
-        ];
-        for (name, buf, expected) in cases {
-            let parsed: Vec<(u16, Vec<u8>)> = parse_nlmsgs(&buf)
-                .iter()
-                .map(|msg| (msg.msg_type, msg.payload.to_vec()))
-                .collect();
-            assert_eq!(parsed, expected, "{}", name);
-        }
-    }
-
-    #[test]
-    fn test_parse_rtattrs() {
-        let mut two = Vec::new();
-        push_attr(&mut two, 1, &[1, 2, 3]);
-        push_attr(&mut two, 2, &[4, 5, 6, 7]);
-        let mut short_len = Vec::new();
-        push_attr(&mut short_len, 1, &[1]);
-        short_len[0..2].copy_from_slice(&2u16.to_ne_bytes());
-        let mut past_end = Vec::new();
-        push_attr(&mut past_end, 1, &[1]);
-        past_end[0..2].copy_from_slice(&100u16.to_ne_bytes());
-        let mut no_padding = Vec::new();
-        push_attr(&mut no_padding, 1, &[1, 2, 3]);
-        no_padding.truncate(RTA_HDRLEN + 3);
+        let route = other_route("10.0.0.0/8", RTN_UNICAST, 0, &[]);
+        let decoded = decode_route(&route).unwrap();
         let cases = [
             (
-                "two attributes",
-                two,
-                vec![(1, vec![1, 2, 3]), (2, vec![4, 5, 6, 7])],
+                "link",
+                vec![message(RTM_NEWLINK, &[])],
+                vec![KernelEvent::InterfacesChanged],
             ),
-            ("empty", vec![], vec![]),
-            ("short header", vec![4, 0, 1], vec![]),
-            ("length below header", short_len, vec![]),
-            ("length past the end", past_end, vec![]),
-            ("last one unpadded", no_padding, vec![(1, vec![1, 2, 3])]),
+            (
+                "addresses, once",
+                vec![message(RTM_NEWADDR, &[]), message(RTM_DELADDR, &[])],
+                vec![KernelEvent::InterfacesChanged],
+            ),
+            (
+                "route deleted",
+                vec![message(RTM_DELROUTE, &route)],
+                vec![KernelEvent::RouteDeleted(decoded.clone())],
+            ),
+            (
+                "interfaces first",
+                vec![message(RTM_NEWROUTE, &route), message(RTM_DELLINK, &[])],
+                vec![
+                    KernelEvent::InterfacesChanged,
+                    KernelEvent::RouteAdded(decoded.clone()),
+                ],
+            ),
         ];
-        for (name, buf, expected) in cases {
-            let parsed: Vec<(u16, Vec<u8>)> = parse_rtattrs(&buf)
-                .into_iter()
-                .map(|(attr_type, data)| (attr_type, data.to_vec()))
-                .collect();
-            assert_eq!(parsed, expected, "{}", name);
+        for (name, messages, expected) in cases {
+            assert_eq!(decode_events(&messages.concat()), expected, "{}", name);
         }
     }
 
     #[test]
-    fn test_nlmsgerr_result() {
-        let ack = |errno: i32| (-errno).to_ne_bytes().to_vec();
+    fn test_decode_other_route() {
+        let gateway = |addr: &str| addr.parse::<Ipv4Addr>().unwrap().octets().to_vec();
+        let mut via = (AF_INET6 as u16).to_ne_bytes().to_vec();
+        via.extend_from_slice(&"fe80::1".parse::<Ipv6Addr>().unwrap().octets());
+        let multipath = [
+            rtnexthop(2, "192.0.2.1".parse().unwrap()),
+            rtnexthop(3, "192.0.2.2".parse().unwrap()),
+        ]
+        .concat();
         let cases = [
-            ("ok", ack(0), Ok(())),
+            (
+                "gateway",
+                other_route(
+                    "10.0.0.0/8",
+                    RTN_UNICAST,
+                    0,
+                    &[(RTA_GATEWAY, gateway("192.0.2.1"))],
+                ),
+                Some((Unicast, vec![next_hop(Some("192.0.2.1"), None)])),
+            ),
+            (
+                "connected",
+                other_route(
+                    "10.0.0.0/8",
+                    RTN_UNICAST,
+                    0,
+                    &[(RTA_OIF, 2u32.to_ne_bytes().to_vec())],
+                ),
+                Some((Unicast, vec![next_hop(None, Some(2))])),
+            ),
+            (
+                "IPv6 gateway with RTA_VIA",
+                other_route("10.0.0.0/8", RTN_UNICAST, 0, &[(RTA_VIA, via)]),
+                Some((Unicast, vec![next_hop(Some("fe80::1"), None)])),
+            ),
+            (
+                "multipath",
+                other_route("10.0.0.0/8", RTN_UNICAST, 0, &[(RTA_MULTIPATH, multipath)]),
+                Some((
+                    Unicast,
+                    vec![
+                        next_hop(Some("192.0.2.1"), Some(2)),
+                        next_hop(Some("192.0.2.2"), Some(3)),
+                    ],
+                )),
+            ),
+            (
+                "blackhole",
+                other_route("10.0.0.0/8", RTN_BLACKHOLE, 0, &[]),
+                Some((Blackhole, vec![])),
+            ),
             (
                 "unreachable",
-                ack(libc::ENETUNREACH),
-                Err(KernelError::Unreachable),
+                other_route("10.0.0.0/8", RTN_UNREACHABLE, 0, &[]),
+                Some((Unreachable, vec![])),
             ),
             (
-                "host unreachable",
-                ack(libc::EHOSTUNREACH),
-                Err(KernelError::Unreachable),
-            ),
-            ("exists", ack(libc::EEXIST), Err(KernelError::Exists)),
-            (
-                "no such process",
-                ack(libc::ESRCH),
-                Err(KernelError::NotFound),
-            ),
-            ("no entry", ack(libc::ENOENT), Err(KernelError::NotFound)),
-            (
-                "not permitted",
-                ack(libc::EPERM),
-                Err(KernelError::Permission),
+                "prohibit",
+                other_route("10.0.0.0/8", RTN_PROHIBIT, 0, &[]),
+                Some((Prohibit, vec![])),
             ),
             (
-                "access denied",
-                ack(libc::EACCES),
-                Err(KernelError::Permission),
+                "local",
+                other_route("10.0.0.0/8", libc::RTN_LOCAL, 0, &[]),
+                None,
             ),
             (
-                "other",
-                ack(libc::EINVAL),
-                Err(KernelError::Io(libc::EINVAL)),
+                "cache entry",
+                other_route("10.0.0.0/8", RTN_UNICAST, RTM_F_CLONED, &[]),
+                None,
             ),
-            ("short payload", vec![0, 0], Err(KernelError::Io(libc::EIO))),
+            (
+                "other table",
+                other_route(
+                    "10.0.0.0/8",
+                    RTN_UNICAST,
+                    0,
+                    &[(RTA_TABLE, 100u32.to_ne_bytes().to_vec())],
+                ),
+                None,
+            ),
         ];
         for (name, payload, expected) in cases {
-            assert_eq!(nlmsgerr_result(&payload), expected, "{}", name);
+            let decoded = decode_route(&payload);
+            if let Some(route) = &decoded {
+                assert_eq!(route.prefix, net("10.0.0.0/8"), "{}", name);
+                assert_eq!(route.metric, 100, "{}", name);
+                assert!(!route.ours, "{}", name);
+            }
+            assert_eq!(
+                decoded.map(|route| (route.kind, route.next_hops)),
+                expected,
+                "{}",
+                name
+            );
         }
     }
 

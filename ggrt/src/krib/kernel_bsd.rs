@@ -25,7 +25,7 @@ use tokio::time::sleep;
 use tracing::warn;
 
 use super::interface::{read_interfaces, InterfaceInfo};
-use super::kernel::{Kernel, KernelError, KernelEvent, WATCH_RETRY};
+use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, WATCH_RETRY};
 use super::KernelRoute;
 use crate::net::IpNetwork;
 
@@ -35,7 +35,7 @@ const RTM_TYPE_OFFSET: usize = 3;
 const RECV_BUF_LEN: usize = 16 * 1024;
 
 /// Interfaces from the kernel. Routes aren't supported: route calls fail
-/// with `EOPNOTSUPP`.
+/// with `Unsupported`.
 pub struct BsdKernel;
 
 impl BsdKernel {
@@ -50,7 +50,7 @@ impl Kernel for BsdKernel {
         _metric: u32,
         routes: &[KernelRoute],
     ) -> Vec<Result<(), KernelError>> {
-        vec![Err(KernelError::Io(libc::EOPNOTSUPP)); routes.len()]
+        vec![Err(KernelError::Unsupported); routes.len()]
     }
 
     async fn delete_routes(
@@ -58,24 +58,24 @@ impl Kernel for BsdKernel {
         _metric: u32,
         prefixes: &[IpNetwork],
     ) -> Vec<Result<(), KernelError>> {
-        vec![Err(KernelError::Io(libc::EOPNOTSUPP)); prefixes.len()]
+        vec![Err(KernelError::Unsupported); prefixes.len()]
     }
 
     async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
-        Err(KernelError::Io(libc::EOPNOTSUPP))
+        Err(KernelError::Unsupported)
     }
 
-    async fn routes(&mut self, _metric: u32) -> Result<Vec<IpNetwork>, KernelError> {
-        Err(KernelError::Io(libc::EOPNOTSUPP))
+    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
+        Err(KernelError::Unsupported)
     }
 
     async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
         read_interfaces().map_err(io_error)
     }
 
-    fn watch(&mut self, events: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
+    fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
         let fd = open_route_socket()?;
-        tokio::spawn(watch_interfaces(fd, events));
+        tokio::spawn(watch_interfaces(fd, events_tx));
         Ok(())
     }
 }
@@ -103,7 +103,7 @@ fn open_route_socket() -> Result<AsyncFd<OwnedFd>, KernelError> {
 /// Tells krib about each interface change, until krib is gone. After a
 /// socket error we open a new socket, and krib reads everything again since
 /// events may be lost.
-async fn watch_interfaces(mut fd: AsyncFd<OwnedFd>, events: UnboundedSender<KernelEvent>) {
+async fn watch_interfaces(mut fd: AsyncFd<OwnedFd>, events_tx: UnboundedSender<KernelEvent>) {
     let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
         match recv(&fd, &mut buf).await {
@@ -119,7 +119,7 @@ async fn watch_interfaces(mut fd: AsyncFd<OwnedFd>, events: UnboundedSender<Kern
                 warn!(%err, "failed to watch interfaces, opening a new socket");
                 loop {
                     sleep(WATCH_RETRY).await;
-                    if events.is_closed() {
+                    if events_tx.is_closed() {
                         return;
                     }
                     match open_route_socket() {
@@ -129,7 +129,7 @@ async fn watch_interfaces(mut fd: AsyncFd<OwnedFd>, events: UnboundedSender<Kern
                 }
             }
         }
-        if events.send(KernelEvent::InterfacesChanged).is_err() {
+        if events_tx.send(KernelEvent::InterfacesChanged).is_err() {
             return;
         }
     }
