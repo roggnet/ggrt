@@ -1411,6 +1411,7 @@ mod tests {
     use crate::bgp::wire::msg::AfiSafiMask;
     use crate::bgp::wire::msg_notification::{BgpError, UpdateMessageError};
     use crate::bgp::wire::msg_update_types::AttrType;
+    use crate::bgp::wire::msg_update_types::PathId;
     use crate::bgp::wire::{
         nlri_v4, ADDPATH_FORMAT, DEFAULT_FORMAT, PATH_ATTR_COMMUNITIES_TWO,
         PATH_ATTR_EXTENDED_COMMUNITIES_TWO,
@@ -2237,7 +2238,7 @@ mod tests {
                     0x00, 0x00, 0x00, 0x2a, 0x08, 0x0a,
                 ],
                 ADDPATH_FORMAT,
-                vec![nlri_v4(10, 0, 0, 0, 8, Some(42))],
+                vec![nlri_v4(10, 0, 0, 0, 8, Some(PathId::from(42)))],
             ),
             (
                 "with add_path multiple NLRIs",
@@ -2254,8 +2255,8 @@ mod tests {
                 ],
                 ADDPATH_FORMAT,
                 vec![
-                    nlri_v4(10, 0, 0, 0, 8, Some(1)),
-                    nlri_v4(172, 16, 0, 0, 16, Some(2)),
+                    nlri_v4(10, 0, 0, 0, 8, Some(PathId::from(1))),
+                    nlri_v4(172, 16, 0, 0, 16, Some(PathId::from(2))),
                 ],
             ),
         ];
@@ -2280,8 +2281,8 @@ mod tests {
             safi: Safi::Unicast,
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
             nlri: vec![
-                nlri_v4(10, 0, 0, 0, 8, Some(1)),
-                nlri_v4(172, 16, 0, 0, 16, Some(2)),
+                nlri_v4(10, 0, 0, 0, 8, Some(PathId::from(1))),
+                nlri_v4(172, 16, 0, 0, 16, Some(PathId::from(2))),
             ],
             ls_nlri: vec![],
         };
@@ -2631,7 +2632,7 @@ mod tests {
                         addr: Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0),
                         prefix_length: 32,
                     }),
-                    path_id: Some(100),
+                    path_id: Some(PathId::from(100)),
                 }],
             ),
         ];
@@ -2675,7 +2676,7 @@ mod tests {
                     0x00, 0x00, 0x00, 0x05, 0x08, 0x0a,
                 ],
                 ADDPATH_FORMAT,
-                vec![nlri_v4(10, 0, 0, 0, 8, Some(5))],
+                vec![nlri_v4(10, 0, 0, 0, 8, Some(PathId::from(5)))],
             ),
             (
                 "with add_path same prefix different path_ids",
@@ -2688,8 +2689,8 @@ mod tests {
                 ],
                 ADDPATH_FORMAT,
                 vec![
-                    nlri_v4(10, 0, 0, 0, 8, Some(1)),
-                    nlri_v4(10, 0, 0, 0, 8, Some(2)),
+                    nlri_v4(10, 0, 0, 0, 8, Some(PathId::from(1))),
+                    nlri_v4(10, 0, 0, 0, 8, Some(PathId::from(2))),
                 ],
             ),
         ];
@@ -2736,7 +2737,7 @@ mod tests {
                         addr: Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0),
                         prefix_length: 32,
                     }),
-                    path_id: Some(7),
+                    path_id: Some(PathId::from(7)),
                 }],
             ),
         ];
