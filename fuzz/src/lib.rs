@@ -16,7 +16,7 @@
 //! UPDATE decoder written independently of ggrt's, used as an oracle.
 
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_MARKER};
-use ggrt::bgp::wire::msg_update_types::Nlri;
+use ggrt::bgp::wire::msg_update_types::{Nlri, PathId};
 use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
@@ -106,11 +106,11 @@ pub struct Prefix {
     pub afi: u16,
     pub len: u8,
     pub addr: [u8; 16],
-    pub path_id: Option<u32>,
+    pub path_id: Option<PathId>,
 }
 
 impl Prefix {
-    fn new(afi: u16, len: u8, bytes: &[u8], path_id: Option<u32>) -> Self {
+    fn new(afi: u16, len: u8, bytes: &[u8], path_id: Option<PathId>) -> Self {
         let mut addr = [0u8; 16];
         addr[..bytes.len()].copy_from_slice(bytes);
         for (i, byte) in addr.iter_mut().enumerate() {
@@ -126,6 +126,7 @@ impl Prefix {
     }
 
     pub fn from_ip(addr: IpAddr, len: u8, path_id: Option<u32>) -> Self {
+        let path_id = path_id.map(PathId::from);
         match addr {
             IpAddr::V4(addr) => Prefix::new(1, len, &addr.octets(), path_id),
             IpAddr::V6(addr) => Prefix::new(2, len, &addr.octets(), path_id),
@@ -177,7 +178,7 @@ pub fn read_prefixes_partial(mut buf: &[u8], afi: u16, add_path: bool) -> (Vec<P
                 return (out, false);
             };
             buf = rest;
-            Some(u32::from_be_bytes(*id))
+            Some(PathId::from_be_bytes(*id))
         } else {
             None
         };

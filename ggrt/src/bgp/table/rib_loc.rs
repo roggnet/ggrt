@@ -109,6 +109,7 @@ mod tests {
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::bgpls_nlri::LsNlri;
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
+    use crate::bgp::wire::msg_update_types::PathId;
     use crate::bgp::wire::multiprotocol::Afi;
     use crate::bgp::wire::multiprotocol::Safi;
     use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
@@ -176,7 +177,7 @@ mod tests {
         let routes = loc_rib.loc().get_routes(None);
         assert_eq!(routes.len(), 1);
         let expected_path = create_test_path_with(peer_ip, test_bgp_id(), |p| {
-            p.local_path_id = Some(1);
+            p.local_path_id = Some(PathId::from(1));
         });
         assert_eq!(
             routes[0],
@@ -211,10 +212,10 @@ mod tests {
         routes.sort_by_key(|r| format!("{:?}", r.key));
 
         let expected_path1 = create_test_path_with(peer_ip, test_bgp_id(), |p| {
-            p.local_path_id = Some(1);
+            p.local_path_id = Some(PathId::from(1));
         });
         let expected_path2 = create_test_path_with(peer_ip, test_bgp_id(), |p| {
-            p.local_path_id = Some(2);
+            p.local_path_id = Some(PathId::from(2));
         });
         let mut expected = [
             Route {
@@ -282,7 +283,7 @@ mod tests {
         let routes = loc_rib.loc().get_routes(None);
         assert_eq!(routes.len(), 1);
         let expected_path = create_test_path_with(peer_ip, test_bgp_id(), |p| {
-            p.local_path_id = Some(1);
+            p.local_path_id = Some(PathId::from(1));
             p.update_attrs(|attrs| attrs.as_path = path2.attrs.as_path.clone());
         });
         assert_eq!(
@@ -312,7 +313,7 @@ mod tests {
         let routes = loc_rib.loc().get_routes(None);
         assert_eq!(routes.len(), 1);
         let expected_path = create_test_path_with(peer2, test_bgp_id2(), |p| {
-            p.local_path_id = Some(2);
+            p.local_path_id = Some(PathId::from(2));
         });
         assert_eq!(
             routes[0],
@@ -473,7 +474,7 @@ mod tests {
         // upsert_path assigns local_path_id sequentially: 1, 2, 3
         fn make_expected(key: RouteKey, path: &Arc<Path>, path_id: u32) -> Route {
             let mut expected_path = (**path).clone();
-            expected_path.local_path_id = Some(path_id);
+            expected_path.local_path_id = Some(PathId::from(path_id));
             Route {
                 key,
                 paths: vec![Arc::new(expected_path)],
@@ -658,7 +659,7 @@ mod tests {
         );
 
         let routes = loc_rib.loc().get_routes(None);
-        let ids: Vec<Option<u32>> = routes[0].paths.iter().map(|p| p.local_path_id).collect();
+        let ids: Vec<Option<PathId>> = routes[0].paths.iter().map(|p| p.local_path_id).collect();
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1], "different sources should get different IDs");
     }
@@ -671,12 +672,12 @@ mod tests {
 
         // Add two paths from same peer with different remote path IDs
         let path1 = create_test_path_with(peer_ip, test_bgp_id(), |p| {
-            p.remote_path_id = Some(1);
+            p.remote_path_id = Some(PathId::from(1));
         });
         loc_rib.announce_path(RouteKey::Prefix(prefix), path1);
 
         let path2 = create_test_path_with(peer_ip, test_bgp_id(), |p| {
-            p.remote_path_id = Some(2);
+            p.remote_path_id = Some(PathId::from(2));
         });
         loc_rib.announce_path(RouteKey::Prefix(prefix), path2);
 
@@ -687,7 +688,7 @@ mod tests {
             "different remote_path_ids should coexist"
         );
 
-        let ids: Vec<Option<u32>> = routes[0].paths.iter().map(|p| p.local_path_id).collect();
+        let ids: Vec<Option<PathId>> = routes[0].paths.iter().map(|p| p.local_path_id).collect();
         assert_ne!(ids[0], ids[1]);
     }
 
@@ -703,7 +704,7 @@ mod tests {
         );
         loc_rib.remove_peer(peer_ip);
 
-        assert_eq!(loc_rib.path_ids.freed, vec![1]);
+        assert_eq!(loc_rib.path_ids.freed, vec![PathId::from(1)]);
     }
 
     #[test]
@@ -738,7 +739,7 @@ mod tests {
             .expect("add_local_route should succeed");
         loc_rib.remove_local_route(&key);
 
-        assert_eq!(loc_rib.path_ids.freed, vec![1]);
+        assert_eq!(loc_rib.path_ids.freed, vec![PathId::from(1)]);
     }
 
     #[test]
@@ -758,7 +759,7 @@ mod tests {
 
         let mut freed = loc_rib.path_ids.freed.clone();
         freed.sort();
-        assert_eq!(freed, vec![1, 2]);
+        assert_eq!(freed, vec![PathId::from(1), PathId::from(2)]);
     }
 
     #[test]
@@ -966,7 +967,7 @@ mod tests {
         );
         let best = loc_rib.loc().get_best_path(&key);
         assert!(best.is_some());
-        assert_eq!(best.unwrap().local_path_id, Some(1));
+        assert_eq!(best.unwrap().local_path_id, Some(PathId::from(1)));
     }
 
     #[test]

@@ -19,6 +19,7 @@ use super::multiprotocol::{Afi, Safi};
 use super::tunnel_encap::TunnelEncap;
 use super::utils::ParserError;
 use crate::net::IpNetwork;
+use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// RFC 7606 Section 7: Should a malformed attribute trigger treat-as-withdraw?
@@ -157,15 +158,47 @@ pub mod attr_type_code {
 pub const AS_TRANS: u16 = 23456;
 pub const MAX_2BYTE_ASN: u32 = 65535;
 
+/// ADD-PATH Path Identifier (RFC 7911 Section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PathId(u32);
+
+impl PathId {
+    pub fn to_be_bytes(self) -> [u8; 4] {
+        self.0.to_be_bytes()
+    }
+
+    pub fn from_be_bytes(bytes: [u8; 4]) -> Self {
+        PathId(u32::from_be_bytes(bytes))
+    }
+}
+
+impl From<u32> for PathId {
+    fn from(id: u32) -> Self {
+        PathId(id)
+    }
+}
+
+impl From<PathId> for u32 {
+    fn from(id: PathId) -> Self {
+        id.0
+    }
+}
+
+impl fmt::Display for PathId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// A prefix with its optional ADD-PATH path identifier (RFC 7911).
 #[derive(Debug, PartialEq, Clone, Copy, Eq, Hash)]
 pub struct Nlri {
     pub prefix: IpNetwork,
-    pub path_id: Option<u32>,
+    pub path_id: Option<PathId>,
 }
 
 /// Pair each prefix with the same path identifier.
-pub fn make_nlri_list(prefixes: &[IpNetwork], path_id: Option<u32>) -> Vec<Nlri> {
+pub fn make_nlri_list(prefixes: &[IpNetwork], path_id: Option<PathId>) -> Vec<Nlri> {
     prefixes
         .iter()
         .map(|net| Nlri {

@@ -57,6 +57,7 @@ pub(crate) mod test_helpers {
     use crate::bgp::table::path_id::PathIdAllocator;
     use crate::bgp::table::{Path, PathAttrs, RouteSource};
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
+    use crate::bgp::wire::msg_update_types::PathId;
     use crate::net::{IpNetwork, Ipv4Net};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
@@ -66,7 +67,7 @@ pub(crate) mod test_helpers {
     /// Tracks freed IDs so tests can assert free() was called.
     pub struct FakeAllocator {
         next: u32,
-        pub freed: Vec<u32>,
+        pub freed: Vec<PathId>,
     }
 
     impl FakeAllocator {
@@ -79,15 +80,15 @@ pub(crate) mod test_helpers {
     }
 
     impl PathIdAllocator for FakeAllocator {
-        fn alloc(&mut self) -> u32 {
-            let id = self.next;
+        fn alloc(&mut self) -> PathId {
+            let id = PathId::from(self.next);
             self.next += 1;
             id
         }
-        fn free(&mut self, id: u32) {
+        fn free(&mut self, id: PathId) {
             self.freed.push(id);
         }
-        fn free_all(&mut self, ids: Vec<u32>) {
+        fn free_all(&mut self, ids: Vec<PathId>) {
             self.freed.extend(&ids);
         }
     }

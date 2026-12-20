@@ -83,6 +83,7 @@ mod tests {
     use crate::bgp::wire::bgpls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
     };
+    use crate::bgp::wire::msg_update_types::PathId;
     use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
     use std::collections::{HashMap, HashSet};
     use std::net::{IpAddr, Ipv4Addr};
@@ -95,7 +96,7 @@ mod tests {
         RouteKey::Prefix(create_test_prefix_n(octet))
     }
 
-    fn announce(from: u8, octet: u8, remote_path_id: Option<u32>, med: u32) -> PendingRoute {
+    fn announce(from: u8, octet: u8, remote_path_id: Option<PathId>, med: u32) -> PendingRoute {
         PendingRoute::Announce(RoutePath {
             key: key(octet),
             path: create_test_path_with(peer(from), Ipv4Addr::new(192, 0, 2, from), |p| {
@@ -105,7 +106,7 @@ mod tests {
         })
     }
 
-    fn withdraw(octet: u8, remote_path_id: Option<u32>) -> PendingRoute {
+    fn withdraw(octet: u8, remote_path_id: Option<PathId>) -> PendingRoute {
         PendingRoute::Withdraw((key(octet), remote_path_id))
     }
 
@@ -113,7 +114,7 @@ mod tests {
     fn test_adj_rib_in() {
         // Routes from peer 1, then peer 2, each rejected by import policy.
         // (name, from peer 1, from peer 2, peer 1's (prefix, path ID, MED))
-        type Paths = Vec<(u8, Option<u32>, u32)>;
+        type Paths = Vec<(u8, Option<PathId>, u32)>;
         let cases: Vec<(&str, Vec<PendingRoute>, Vec<PendingRoute>, Paths)> = vec![
             (
                 "add",
@@ -141,22 +142,25 @@ mod tests {
             (
                 "add-path",
                 vec![
-                    announce(1, 1, Some(1), 10),
-                    announce(1, 1, Some(2), 10),
-                    announce(1, 1, Some(1), 20),
+                    announce(1, 1, Some(PathId::from(1)), 10),
+                    announce(1, 1, Some(PathId::from(2)), 10),
+                    announce(1, 1, Some(PathId::from(1)), 20),
                 ],
                 vec![],
-                vec![(1, Some(1), 20), (1, Some(2), 10)],
+                vec![
+                    (1, Some(PathId::from(1)), 20),
+                    (1, Some(PathId::from(2)), 10),
+                ],
             ),
             (
                 "add-path withdraw",
                 vec![
-                    announce(1, 1, Some(1), 10),
-                    announce(1, 1, Some(2), 10),
-                    withdraw(1, Some(1)),
+                    announce(1, 1, Some(PathId::from(1)), 10),
+                    announce(1, 1, Some(PathId::from(2)), 10),
+                    withdraw(1, Some(PathId::from(1))),
                 ],
                 vec![],
-                vec![(1, Some(2), 10)],
+                vec![(1, Some(PathId::from(2)), 10)],
             ),
             (
                 "other peer",

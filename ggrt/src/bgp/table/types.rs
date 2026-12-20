@@ -16,6 +16,7 @@ use crate::bgp::peer::SessionType;
 use crate::bgp::table::path::Path;
 use crate::bgp::wire::bgpls_nlri::LsNlri;
 use crate::bgp::wire::msg_update_types::Nlri;
+use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
 use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
@@ -38,7 +39,7 @@ impl RouteKey {
 }
 
 /// (route_key, remote_path_id) -- None means remove all paths from peer (non-ADD-PATH)
-pub type Withdrawal = (RouteKey, Option<u32>);
+pub type Withdrawal = (RouteKey, Option<PathId>);
 
 /// Split withdrawals into IP (as Nlri), LS (SAFI 71), and LS-VPN (SAFI 72)
 /// for separate UPDATE encoding.

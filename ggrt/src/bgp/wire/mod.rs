@@ -38,12 +38,12 @@ pub use msg_update_codec::merge_as_paths;
 #[cfg(test)]
 use crate::net::{IpNetwork, Ipv4Net};
 #[cfg(test)]
-use msg_update_types::{AttrType, Nlri, PathAttrFlag};
+use msg_update_types::{AttrType, Nlri, PathAttrFlag, PathId};
 #[cfg(test)]
 use std::net::Ipv4Addr;
 
 #[cfg(test)]
-pub(crate) fn nlri_v4(a: u8, b: u8, c: u8, d: u8, len: u8, path_id: Option<u32>) -> Nlri {
+pub(crate) fn nlri_v4(a: u8, b: u8, c: u8, d: u8, len: u8, path_id: Option<PathId>) -> Nlri {
     Nlri {
         prefix: IpNetwork::V4(Ipv4Net {
             addr: Ipv4Addr::new(a, b, c, d),
