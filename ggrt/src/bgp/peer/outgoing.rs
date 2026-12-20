@@ -18,7 +18,6 @@ use crate::bgp::log::{error, info, warn};
 use crate::bgp::peer::PeerCapabilities;
 use crate::bgp::peer::PeerOp;
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
-use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::rib_loc::LocRib;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
@@ -42,6 +41,7 @@ use crate::bgp::policy::Policy;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 
+use crate::bgp::table::Interned;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -406,7 +406,7 @@ fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format:
 /// AFI/SAFI ensures different families never share a batch (RFC 4271 Section 6.3).
 /// The path ID is None unless ADD-PATH send is on for the family, so paths
 /// with the same attributes share UPDATEs (RFC 7911 Section 3).
-type BatchingKey = (AfiSafi, Arc<PathAttrs>, Option<u32>);
+type BatchingKey = (AfiSafi, Interned<PathAttrs>, Option<u32>);
 
 /// Group announcements by path attributes to enable batching
 /// Returns a vector of batches, where each batch contains a path and all prefixes sharing those attributes
@@ -419,7 +419,7 @@ pub(crate) fn batch_announcements(
     for RoutePath { key, path } in to_announce {
         let afi_safi = key.afi_safi();
         let path_id = path.path_id_for(add_path, &afi_safi);
-        let batch_key = (afi_safi, Arc::clone(&path.attrs), path_id);
+        let batch_key = (afi_safi, path.attrs.clone(), path_id);
         let batch = batches
             .entry(batch_key)
             .or_insert_with(|| AnnouncementBatch {
@@ -592,7 +592,7 @@ fn build_export_attrs(
     path: &Path,
     ctx: &PeerExportContext,
     route_key: &RouteKey,
-) -> Option<Arc<PathAttrs>> {
+) -> Option<PathAttrs> {
     // RFC 4456: RR attributes (skip for RS clients)
     let (originator_id, cluster_list) = if ctx.rs_client {
         (None, Vec::new()) // RS doesn't add RR attributes
@@ -600,7 +600,7 @@ fn build_export_attrs(
         build_export_rr_attrs(path, ctx, ctx.is_ibgp())
     };
 
-    Some(Arc::new(PathAttrs {
+    Some(PathAttrs {
         origin: path.attrs.origin,
         as_path: build_export_as_path(path, ctx),
         next_hop: build_export_next_hop(path, ctx, route_key)?,
@@ -623,7 +623,7 @@ fn build_export_attrs(
             .clone()
             .filter(|_| ctx.tunnel_encap_send),
         partial_attrs: path.attrs.partial_attrs.clone(),
-    }))
+    })
 }
 
 /// Build RR attributes for export (originator_id, cluster_list).
@@ -674,13 +674,11 @@ fn compute_export_path(
         return None;
     }
 
-    Some(Path {
-        local_path_id: exported.local_path_id,
-        remote_path_id: exported.remote_path_id,
-        attrs: build_export_attrs(&exported, ctx, route_key)?,
-        stale: false,
-        rpki_state: RpkiValidation::NotFound,
-    })
+    Some(
+        Path::new(build_export_attrs(&exported, ctx, route_key)?)
+            .with_local_path_id(exported.local_path_id)
+            .with_remote_path_id(exported.remote_path_id),
+    )
 }
 
 /// Compute filtered and transformed routes for a peer
@@ -943,6 +941,7 @@ mod tests {
     use super::*;
     use crate::bgp::policy::statement::{Action, Condition};
     use crate::bgp::policy::Statement;
+    use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::{PathAttrs, Rib, RouteKey, RoutePath, RouteSource};
     use crate::bgp::wire::ext_community::{
         from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
@@ -961,31 +960,25 @@ mod tests {
     }
 
     fn make_path(source: RouteSource, as_path: Vec<AsPathSegment>, next_hop: NextHopAddr) -> Path {
-        Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
-                origin: Origin::IGP,
-                as_path,
-                next_hop,
-                source,
-                local_pref: Some(100),
-                med: None,
-                atomic_aggregate: false,
-                aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
-                originator_id: None,
-                cluster_list: vec![],
-                ls_attr: None,
-                tunnel_encap: None,
-                partial_attrs: vec![],
-            }),
-        }
+        Path::new(PathAttrs {
+            origin: Origin::IGP,
+            as_path,
+            next_hop,
+            source,
+            local_pref: Some(100),
+            med: None,
+            atomic_aggregate: false,
+            aggregator: None,
+            communities: vec![],
+            extended_communities: vec![],
+            large_communities: vec![],
+            unknown_attrs: vec![],
+            originator_id: None,
+            cluster_list: vec![],
+            ls_attr: None,
+            tunnel_encap: None,
+            partial_attrs: vec![],
+        })
     }
 
     fn as_seq(asns: Vec<u32>) -> AsPathSegment {
@@ -2006,31 +1999,25 @@ mod tests {
 
     #[test]
     fn test_build_export_local_pref() {
-        let path = Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
-                origin: Origin::IGP,
-                as_path: vec![],
-                next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
-                source: RouteSource::Local,
-                local_pref: Some(200),
-                med: None,
-                atomic_aggregate: false,
-                aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
-                originator_id: None,
-                cluster_list: vec![],
-                ls_attr: None,
-                tunnel_encap: None,
-                partial_attrs: vec![],
-            }),
-        };
+        let path = Path::new(PathAttrs {
+            origin: Origin::IGP,
+            as_path: vec![],
+            next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+            source: RouteSource::Local,
+            local_pref: Some(200),
+            med: None,
+            atomic_aggregate: false,
+            aggregator: None,
+            communities: vec![],
+            extended_communities: vec![],
+            large_communities: vec![],
+            unknown_attrs: vec![],
+            originator_id: None,
+            cluster_list: vec![],
+            ls_attr: None,
+            tunnel_encap: None,
+            partial_attrs: vec![],
+        });
 
         // iBGP: include LOCAL_PREF
         let ctx_ibgp = make_peer_export_ctx(65001, 65001, false, false, false);
@@ -2213,31 +2200,25 @@ mod tests {
         ];
 
         for test_case in test_cases {
-            let path = Path {
-                local_path_id: None,
-                remote_path_id: None,
-                stale: false,
-                rpki_state: RpkiValidation::NotFound,
-                attrs: Arc::new(PathAttrs {
-                    origin: Origin::IGP,
-                    as_path: test_case.as_path,
-                    next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
-                    source: test_case.source,
-                    local_pref: Some(100),
-                    med: Some(50),
-                    atomic_aggregate: false,
-                    aggregator: None,
-                    communities: vec![],
-                    extended_communities: vec![],
-                    large_communities: vec![],
-                    unknown_attrs: vec![],
-                    originator_id: None,
-                    cluster_list: vec![],
-                    ls_attr: None,
-                    tunnel_encap: None,
-                    partial_attrs: vec![],
-                }),
-            };
+            let path = Path::new(PathAttrs {
+                origin: Origin::IGP,
+                as_path: test_case.as_path,
+                next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+                source: test_case.source,
+                local_pref: Some(100),
+                med: Some(50),
+                atomic_aggregate: false,
+                aggregator: None,
+                communities: vec![],
+                extended_communities: vec![],
+                large_communities: vec![],
+                unknown_attrs: vec![],
+                originator_id: None,
+                cluster_list: vec![],
+                ls_attr: None,
+                tunnel_encap: None,
+                partial_attrs: vec![],
+            });
 
             let ctx = make_peer_export_ctx(
                 test_case.local_asn,
@@ -2510,31 +2491,26 @@ mod tests {
         ];
 
         for test_case in test_cases {
-            let path = Path {
-                local_path_id: None,
-                remote_path_id: None,
-                stale: false,
-                rpki_state: test_case.rpki_state,
-                attrs: Arc::new(PathAttrs {
-                    origin: Origin::IGP,
-                    as_path: vec![],
-                    next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
-                    source: RouteSource::Local,
-                    local_pref: None,
-                    med: None,
-                    atomic_aggregate: false,
-                    aggregator: None,
-                    communities: vec![],
-                    extended_communities: test_case.input_communities,
-                    large_communities: vec![],
-                    unknown_attrs: vec![],
-                    originator_id: None,
-                    cluster_list: vec![],
-                    ls_attr: None,
-                    tunnel_encap: None,
-                    partial_attrs: vec![],
-                }),
-            };
+            let path = Path::new(PathAttrs {
+                origin: Origin::IGP,
+                as_path: vec![],
+                next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
+                source: RouteSource::Local,
+                local_pref: None,
+                med: None,
+                atomic_aggregate: false,
+                aggregator: None,
+                communities: vec![],
+                extended_communities: test_case.input_communities,
+                large_communities: vec![],
+                unknown_attrs: vec![],
+                originator_id: None,
+                cluster_list: vec![],
+                ls_attr: None,
+                tunnel_encap: None,
+                partial_attrs: vec![],
+            })
+            .with_rpki_state(test_case.rpki_state);
 
             let ctx = make_peer_export_ctx(
                 test_case.local_asn,
@@ -2612,8 +2588,9 @@ mod tests {
                 vec![],
                 NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
             );
-            path.attrs_mut().unknown_attrs =
-                vec![transitive_attr.clone(), non_transitive_attr.clone()];
+            path.update_attrs(|attrs| {
+                attrs.unknown_attrs = vec![transitive_attr.clone(), non_transitive_attr.clone()]
+            });
 
             let ctx = make_peer_export_ctx(
                 test_case.local_asn,
@@ -2659,8 +2636,10 @@ mod tests {
                 vec![],
                 NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
             );
-            path.attrs_mut().tunnel_encap = Some(Arc::new(tunnel.clone()));
-            path.attrs_mut().extended_communities = vec![route_target, from_encapsulation(7)];
+            path.update_attrs(|attrs| attrs.tunnel_encap = Some(Arc::new(tunnel.clone())));
+            path.update_attrs(|attrs| {
+                attrs.extended_communities = vec![route_target, from_encapsulation(7)]
+            });
 
             let mut ctx = make_peer_export_ctx(local_asn, peer_asn, rs_client, false, false);
             ctx.tunnel_encap_send = tunnel_encap_send;
@@ -2736,9 +2715,10 @@ mod tests {
         // Preserves existing ORIGINATOR_ID, prepends to CLUSTER_LIST
         let existing_originator = Ipv4Addr::new(3, 3, 3, 3);
         let existing_cluster = Ipv4Addr::new(4, 4, 4, 4);
-        let attrs = path.attrs_mut();
-        attrs.originator_id = Some(existing_originator);
-        attrs.cluster_list = vec![existing_cluster];
+        path.update_attrs(|attrs| {
+            attrs.originator_id = Some(existing_originator);
+            attrs.cluster_list = vec![existing_cluster];
+        });
         let (originator_id, cluster_list) = build_export_rr_attrs(&path, &ctx, true);
         assert_eq!(originator_id, Some(existing_originator));
         assert_eq!(cluster_list, vec![cluster_id, existing_cluster]);
@@ -2816,12 +2796,8 @@ mod tests {
 
     #[test]
     fn test_build_export_communities() {
-        let make_path = |communities: Vec<u32>| Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
+        let make_path = |communities: Vec<u32>| {
+            Path::new(PathAttrs {
                 origin: Origin::IGP,
                 as_path: vec![],
                 next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
@@ -2839,7 +2815,7 @@ mod tests {
                 ls_attr: None,
                 tunnel_encap: None,
                 partial_attrs: vec![],
-            }),
+            })
         };
 
         struct TestCase {

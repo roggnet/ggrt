@@ -14,7 +14,6 @@
 
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::peer::PendingRoute;
-use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::path_id::{BitmapPathIdAllocator, PathIdAllocator};
 use crate::bgp::table::rib_in::AdjRibIn;
 use crate::bgp::table::rib_loc::{LocRib, LocRibConfig, LocRibError};
@@ -333,17 +332,11 @@ impl<A: PathIdAllocator> Rib<A> {
         path_attrs: PathAttrs,
     ) -> Result<RouteDelta, LocRibError> {
         let old_best = self.loc().get_best_path(&key).cloned();
-        let path = Arc::new(Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
-                source: RouteSource::Local,
-                local_pref: path_attrs.local_pref.or(Some(DEFAULT_LOCAL_PREF)),
-                ..path_attrs
-            }),
-        });
+        let path = Arc::new(Path::new(PathAttrs {
+            source: RouteSource::Local,
+            local_pref: path_attrs.local_pref.or(Some(DEFAULT_LOCAL_PREF)),
+            ..path_attrs
+        }));
         if !self.upsert_path(&key, path) {
             return Err(LocRibError::MaxLsEntriesReached {
                 limit: self.config.max_ls_entries,
@@ -692,6 +685,7 @@ fn announcements(dest: &Destination, peer_ip: IpAddr) -> impl Iterator<Item = Pe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::community;
     use crate::bgp::wire::multiprotocol::Safi;
@@ -728,7 +722,7 @@ mod tests {
             key: key(octet),
             path: create_test_path_with(test_peer_ip(), Ipv4Addr::new(192, 0, 2, 1), |p| {
                 p.remote_path_id = remote_path_id;
-                p.attrs_mut().communities = communities;
+                p.update_attrs(|attrs| attrs.communities = communities);
             }),
         })
     }

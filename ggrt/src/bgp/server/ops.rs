@@ -19,6 +19,7 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
+use crate::bgp::table::Interned;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
     filter_and_mark_llgr_stale, Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF,
@@ -1097,7 +1098,7 @@ fn withdraw_invalid_routes(routes: &mut [PendingRoute], is_invalid: impl Fn(&Pat
             continue;
         };
         let invalid = *verdicts
-            .entry(Arc::as_ptr(&route_path.path.attrs))
+            .entry(Interned::as_ptr(&route_path.path.attrs))
             .or_insert_with(|| is_invalid(&route_path.path));
         if invalid {
             *route =
@@ -1109,17 +1110,29 @@ fn withdraw_invalid_routes(routes: &mut [PendingRoute], is_invalid: impl Fn(&Pat
 /// RFC 4456/8097/8326: Scrub non-transitive attrs and apply GRACEFUL_SHUTDOWN.
 fn scrub_ebgp_pending_routes(routes: &mut [PendingRoute]) {
     for route in routes {
-        if let PendingRoute::Announce(route_path) = route {
-            let path = Arc::make_mut(&mut route_path.path);
-            let attrs = path.attrs_mut();
-            attrs.originator_id = None;
-            attrs.cluster_list.clear();
-            attrs
+        let PendingRoute::Announce(route_path) = route else {
+            continue;
+        };
+        let attrs = &route_path.path.attrs;
+        let graceful_shutdown = attrs.communities.contains(&community::GRACEFUL_SHUTDOWN);
+        let scrub = attrs.originator_id.is_some()
+            || !attrs.cluster_list.is_empty()
+            || attrs
                 .extended_communities
-                .retain(|ec| !is_rpki_state_community(*ec));
-            if attrs.communities.contains(&community::GRACEFUL_SHUTDOWN) {
-                attrs.local_pref = Some(0);
-            }
+                .iter()
+                .any(|ec| is_rpki_state_community(*ec))
+            || (graceful_shutdown && attrs.local_pref != Some(0));
+        if scrub {
+            Arc::make_mut(&mut route_path.path).update_attrs(|attrs| {
+                attrs.originator_id = None;
+                attrs.cluster_list.clear();
+                attrs
+                    .extended_communities
+                    .retain(|ec| !is_rpki_state_community(*ec));
+                if graceful_shutdown {
+                    attrs.local_pref = Some(0);
+                }
+            });
         }
     }
 }
@@ -1181,7 +1194,7 @@ fn apply_import(
     }
     // Defaulted after policy, only for routes that still have none.
     if path.attrs.local_pref.is_none() {
-        path.attrs_mut().local_pref = Some(DEFAULT_LOCAL_PREF);
+        path.update_attrs(|attrs| attrs.local_pref = Some(DEFAULT_LOCAL_PREF));
     }
     accepted
 }

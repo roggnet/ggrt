@@ -100,7 +100,7 @@ mod tests {
             key: key(octet),
             path: create_test_path_with(peer(from), Ipv4Addr::new(192, 0, 2, from), |p| {
                 p.remote_path_id = remote_path_id;
-                p.attrs_mut().med = Some(med);
+                p.update_attrs(|attrs| attrs.med = Some(med));
             }),
         })
     }

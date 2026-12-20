@@ -19,7 +19,7 @@ use crate::bgp::policy::set::{
 use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::rpki::vrp::rpki_validation_to_config;
 use crate::bgp::rpki::vrp::RpkiValidation;
-use crate::bgp::table::{Path, RouteKey, RouteSource};
+use crate::bgp::table::{Path, PathAttrs, RouteKey, RouteSource};
 use crate::bgp::wire::bgpls_nlri::LsProtocolId;
 use crate::bgp::wire::ext_community::is_encapsulation;
 use crate::bgp::wire::msg_update_types::attr_type_code;
@@ -396,17 +396,24 @@ impl Statement {
     /// Apply all actions if conditions match
     /// Returns None if no match, Some(accept) if matched
     pub(super) fn apply(&self, route_key: &RouteKey, path: &mut Path) -> Option<bool> {
-        if self.matches(route_key, path) {
-            let mut accept = true;
-            for action in &self.actions {
-                if !action.apply(path) {
-                    accept = false;
-                }
-            }
-            Some(accept)
-        } else {
-            None // Didn't match, try next statement
+        if !self.matches(route_key, path) {
+            return None; // Didn't match, try next statement
         }
+        let mut accept = true;
+        // Actions edit one copy of the attributes, shared once at the end.
+        let mut attrs: Option<PathAttrs> = None;
+        for action in &self.actions {
+            match action {
+                Action::Accept => {}
+                Action::Reject => accept = false,
+                Action::SetRpkiState(state) => path.rpki_state = *state,
+                _ => action.edit(attrs.get_or_insert_with(|| PathAttrs::clone(&path.attrs))),
+            }
+        }
+        if let Some(attrs) = attrs {
+            path.set_attrs(attrs);
+        }
+        Some(accept)
     }
 }
 
@@ -440,104 +447,77 @@ pub enum Action {
 }
 
 impl Action {
-    fn apply(&self, path: &mut Path) -> bool {
+    /// Apply the action to `attrs`. Accept, Reject and SetRpkiState don't
+    /// change attributes.
+    fn edit(&self, attrs: &mut PathAttrs) {
         match self {
-            Action::Accept => true,
-            Action::Reject => false,
-            Action::SetLocalPref(value) => {
-                path.attrs_mut().local_pref = Some(*value);
-                true
-            }
-            Action::SetMed(value) => {
-                path.attrs_mut().med = *value;
-                true
-            }
-            Action::SetCommunity(op) => {
-                match op {
-                    CommunityOp::Add(to_add) => {
-                        for &comm in to_add {
-                            if !path.communities().contains(&comm) {
-                                path.attrs_mut().communities.push(comm);
-                            }
+            Action::Accept | Action::Reject | Action::SetRpkiState(_) => {}
+            Action::SetLocalPref(value) => attrs.local_pref = Some(*value),
+            Action::SetMed(value) => attrs.med = *value,
+            Action::SetCommunity(op) => match op {
+                CommunityOp::Add(to_add) => {
+                    for &comm in to_add {
+                        if !attrs.communities.contains(&comm) {
+                            attrs.communities.push(comm);
                         }
                     }
-                    CommunityOp::Remove(to_remove) => {
-                        path.attrs_mut()
-                            .communities
-                            .retain(|comm| !to_remove.contains(comm));
-                    }
-                    CommunityOp::Replace(new_communities) => {
-                        path.attrs_mut().communities = new_communities.clone();
-                    }
                 }
-                true
-            }
-            Action::SetExtCommunity(op) => {
-                match op {
-                    ExtCommunityOp::Add(to_add) => {
-                        for &ec in to_add {
-                            if !path.extended_communities().contains(&ec) {
-                                path.attrs_mut().extended_communities.push(ec);
-                            }
+                CommunityOp::Remove(to_remove) => {
+                    attrs.communities.retain(|comm| !to_remove.contains(comm));
+                }
+                CommunityOp::Replace(new_communities) => {
+                    attrs.communities = new_communities.clone();
+                }
+            },
+            Action::SetExtCommunity(op) => match op {
+                ExtCommunityOp::Add(to_add) => {
+                    for &ec in to_add {
+                        if !attrs.extended_communities.contains(&ec) {
+                            attrs.extended_communities.push(ec);
                         }
                     }
-                    ExtCommunityOp::Remove(to_remove) => {
-                        path.attrs_mut()
-                            .extended_communities
-                            .retain(|ec| !to_remove.contains(ec));
-                    }
-                    ExtCommunityOp::Replace(new_ext_communities) => {
-                        path.attrs_mut().extended_communities = new_ext_communities.clone();
-                    }
                 }
-                true
-            }
-            Action::SetLargeCommunity(op) => {
-                match op {
-                    LargeCommunityOp::Add(to_add) => {
-                        for &lc in to_add {
-                            if !path.large_communities().contains(&lc) {
-                                path.attrs_mut().large_communities.push(lc);
-                            }
+                ExtCommunityOp::Remove(to_remove) => {
+                    attrs
+                        .extended_communities
+                        .retain(|ec| !to_remove.contains(ec));
+                }
+                ExtCommunityOp::Replace(new_ext_communities) => {
+                    attrs.extended_communities = new_ext_communities.clone();
+                }
+            },
+            Action::SetLargeCommunity(op) => match op {
+                LargeCommunityOp::Add(to_add) => {
+                    for &lc in to_add {
+                        if !attrs.large_communities.contains(&lc) {
+                            attrs.large_communities.push(lc);
                         }
                     }
-                    LargeCommunityOp::Remove(to_remove) => {
-                        path.attrs_mut()
-                            .large_communities
-                            .retain(|lc| !to_remove.contains(lc));
-                    }
-                    LargeCommunityOp::Replace(new_large_communities) => {
-                        path.attrs_mut().large_communities = new_large_communities.clone();
-                    }
                 }
-                true
-            }
-            Action::SetRpkiState(state) => {
-                path.rpki_state = *state;
-                true
-            }
+                LargeCommunityOp::Remove(to_remove) => {
+                    attrs.large_communities.retain(|lc| !to_remove.contains(lc));
+                }
+                LargeCommunityOp::Replace(new_large_communities) => {
+                    attrs.large_communities = new_large_communities.clone();
+                }
+            },
             Action::SetTunnelEncap(set) => {
-                let local = path.source() == RouteSource::Local;
-                let attrs = path.attrs_mut();
+                let local = attrs.source == RouteSource::Local;
                 set.attach(attrs);
                 let partial = attrs.tunnel_encap.is_some() && !local;
                 set_partial(&mut attrs.partial_attrs, partial);
-                true
             }
             Action::RemoveTunnelEncap => {
-                if has_tunnel(path, None) {
-                    let attrs = path.attrs_mut();
+                if has_tunnel(attrs, None) {
                     attrs.tunnel_encap = None;
                     attrs
                         .extended_communities
                         .retain(|ec| !is_encapsulation(*ec));
                     set_partial(&mut attrs.partial_attrs, false);
                 }
-                true
             }
             Action::RemoveTunnelType(tunnel_type) => {
-                if has_tunnel(path, Some(tunnel_type.code())) {
-                    let attrs = path.attrs_mut();
+                if has_tunnel(attrs, Some(tunnel_type.code())) {
                     if let Some(encap) = &attrs.tunnel_encap {
                         let tunnels: Vec<_> = encap
                             .tunnels
@@ -555,7 +535,6 @@ impl Action {
                         .extended_communities
                         .retain(|ec| encapsulation_type(*ec) != Some(tunnel_type.code()));
                 }
-                true
             }
         }
     }
@@ -578,15 +557,15 @@ fn encapsulation_type(ec: u64) -> Option<u16> {
 
 /// Whether the path has a tunnel, of `tunnel_type` if given, in the attribute
 /// or an Encapsulation extended community.
-fn has_tunnel(path: &Path, tunnel_type: Option<u16>) -> bool {
+fn has_tunnel(attrs: &PathAttrs, tunnel_type: Option<u16>) -> bool {
     let wanted = |code: u16| tunnel_type.is_none_or(|wanted| wanted == code);
-    path.attrs.tunnel_encap.as_ref().is_some_and(|encap| {
+    attrs.tunnel_encap.as_ref().is_some_and(|encap| {
         encap
             .tunnels
             .iter()
             .any(|tunnel| wanted(tunnel.tunnel_type))
-    }) || path
-        .extended_communities()
+    }) || attrs
+        .extended_communities
         .iter()
         .any(|ec| encapsulation_type(*ec).is_some_and(wanted))
 }
@@ -791,8 +770,8 @@ impl Condition {
                 }),
                 _ => false,
             },
-            Condition::TunnelEncap => has_tunnel(path, None),
-            Condition::TunnelType(tunnel_type) => has_tunnel(path, Some(tunnel_type.code())),
+            Condition::TunnelEncap => has_tunnel(&path.attrs, None),
+            Condition::TunnelType(tunnel_type) => has_tunnel(&path.attrs, Some(tunnel_type.code())),
             Condition::TunnelColor(color) => {
                 path.attrs.tunnel_encap.as_ref().is_some_and(|encap| {
                     encap.tunnels.iter().any(|tunnel| {
@@ -1237,7 +1216,7 @@ mod tests {
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
         });
         // Overwrites a LOCAL_PREF the route already has
-        path.attrs_mut().local_pref = Some(50);
+        path.update_attrs(|attrs| attrs.local_pref = Some(50));
         assert_eq!(statement.apply(&test_prefix_key(), &mut path), Some(true));
         assert_eq!(path.local_pref(), Some(100));
     }
@@ -1260,7 +1239,7 @@ mod tests {
         assert_eq!(statement.apply(&prefix_key(prefix), &mut path), Some(true));
         assert_eq!(path.local_pref(), Some(200));
 
-        path.attrs_mut().local_pref = None;
+        path.update_attrs(|attrs| attrs.local_pref = None);
         assert_eq!(statement.apply(&prefix_key(other_prefix), &mut path), None);
         assert_eq!(path.local_pref(), None);
 
@@ -1301,7 +1280,7 @@ mod tests {
             peer_ip: test_ip(1),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
         });
-        path.attrs_mut().med = Some(100);
+        path.update_attrs(|attrs| attrs.med = Some(100));
         assert_eq!(statement.apply(&test_prefix_key(), &mut path), Some(true));
         assert_eq!(path.local_pref(), Some(200));
         assert_eq!(path.med(), None);
@@ -1760,7 +1739,7 @@ mod tests {
     }
 
     fn set_tunnels(path: &mut Path, tunnels: Vec<Tunnel>) {
-        path.attrs_mut().tunnel_encap = Some(Arc::new(TunnelEncap { tunnels }));
+        path.update_attrs(|attrs| attrs.tunnel_encap = Some(Arc::new(TunnelEncap { tunnels })));
     }
 
     fn tunnels(path: &Path) -> Option<Vec<Tunnel>> {
@@ -1877,7 +1856,7 @@ mod tests {
             if let Some(tunnel_list) = tunnel_list {
                 set_tunnels(&mut path, tunnel_list);
             }
-            path.attrs_mut().extended_communities = ext_communities;
+            path.update_attrs(|attrs| attrs.extended_communities = ext_communities);
             assert_eq!(condition.matches(&test_prefix_key(), &path), want, "{name}");
         }
     }
@@ -1891,8 +1870,10 @@ mod tests {
         // the barebones tunnel sent as a community, Partial set
         let mut path = ebgp_path();
         set_tunnels(&mut path, vec![vxlan()]);
-        path.attrs_mut().extended_communities = vec![route_target, from_encapsulation(8)];
-        assert!(action.apply(&mut path));
+        path.update_attrs(|attrs| {
+            attrs.extended_communities = vec![route_target, from_encapsulation(8)]
+        });
+        path.update_attrs(|attrs| action.edit(attrs));
         assert_eq!(tunnels(&path), Some(vec![ip_in_ip(10).with_color(10)]));
         assert_eq!(
             path.extended_communities(),
@@ -1905,7 +1886,7 @@ mod tests {
 
         // A route we originate: Partial clear
         let mut path = create_path(RouteSource::Local);
-        assert!(action.apply(&mut path));
+        path.update_attrs(|attrs| action.edit(attrs));
         assert!(tunnels(&path).is_some());
         assert!(path.attrs.partial_attrs.is_empty());
     }
@@ -1915,9 +1896,11 @@ mod tests {
         let route_target = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
         let mut path = ebgp_path();
         set_tunnels(&mut path, vec![ip_in_ip(10), vxlan()]);
-        path.attrs_mut().extended_communities = vec![from_encapsulation(8), route_target];
-        path.attrs_mut().partial_attrs = vec![attr_type_code::TUNNEL_ENCAPSULATION];
-        assert!(Action::RemoveTunnelEncap.apply(&mut path));
+        path.update_attrs(|attrs| {
+            attrs.extended_communities = vec![from_encapsulation(8), route_target]
+        });
+        path.update_attrs(|attrs| attrs.partial_attrs = vec![attr_type_code::TUNNEL_ENCAPSULATION]);
+        path.update_attrs(|attrs| Action::RemoveTunnelEncap.edit(attrs));
         assert_eq!(tunnels(&path), None);
         assert_eq!(path.extended_communities(), &vec![route_target]);
         assert!(path.attrs.partial_attrs.is_empty());
@@ -1928,15 +1911,17 @@ mod tests {
         let route_target = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
         let mut path = ebgp_path();
         set_tunnels(&mut path, vec![vxlan(), ip_in_ip(10), vxlan()]);
-        path.attrs_mut().extended_communities = vec![
-            from_encapsulation(8),
-            route_target,
-            from_encapsulation(IP_IN_IP),
-        ];
-        path.attrs_mut().partial_attrs = vec![attr_type_code::TUNNEL_ENCAPSULATION];
+        path.update_attrs(|attrs| {
+            attrs.extended_communities = vec![
+                from_encapsulation(8),
+                route_target,
+                from_encapsulation(IP_IN_IP),
+            ]
+        });
+        path.update_attrs(|attrs| attrs.partial_attrs = vec![attr_type_code::TUNNEL_ENCAPSULATION]);
 
         let remove = Action::RemoveTunnelType(TunnelType::IpInIp);
-        assert!(remove.apply(&mut path));
+        path.update_attrs(|attrs| remove.edit(attrs));
         assert_eq!(tunnels(&path), Some(vec![vxlan(), vxlan()]));
         assert_eq!(
             path.extended_communities(),
@@ -1949,7 +1934,7 @@ mod tests {
 
         // The last tunnel goes: no attribute left
         set_tunnels(&mut path, vec![ip_in_ip(10)]);
-        assert!(remove.apply(&mut path));
+        path.update_attrs(|attrs| remove.edit(attrs));
         assert_eq!(tunnels(&path), None);
         assert!(path.attrs.partial_attrs.is_empty());
     }

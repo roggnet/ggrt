@@ -174,39 +174,31 @@ impl PolicyContext {
 
 #[cfg(test)]
 pub(crate) mod test_helpers {
-    use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::{Path, PathAttrs, RouteSource};
     use crate::bgp::wire::msg_update::{NextHopAddr, Origin};
     use crate::net::{IpNetwork, Ipv4Net};
     use std::net::Ipv4Addr;
-    use std::sync::Arc;
 
     pub fn create_path(source: RouteSource) -> Path {
-        Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
-                origin: Origin::IGP,
-                as_path: vec![],
-                next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
-                source,
-                local_pref: None,
-                med: None,
-                atomic_aggregate: false,
-                aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
-                originator_id: None,
-                cluster_list: vec![],
-                ls_attr: None,
-                tunnel_encap: None,
-                partial_attrs: vec![],
-            }),
-        }
+        Path::new(PathAttrs {
+            origin: Origin::IGP,
+            as_path: vec![],
+            next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
+            source,
+            local_pref: None,
+            med: None,
+            atomic_aggregate: false,
+            aggregator: None,
+            communities: vec![],
+            extended_communities: vec![],
+            large_communities: vec![],
+            unknown_attrs: vec![],
+            originator_id: None,
+            cluster_list: vec![],
+            ls_attr: None,
+            tunnel_encap: None,
+            partial_attrs: vec![],
+        })
     }
 
     pub fn test_prefix() -> IpNetwork {

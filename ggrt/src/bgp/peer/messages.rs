@@ -722,7 +722,6 @@ mod tests {
     use super::*;
     use crate::bgp::peer::fsm::BgpState;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
-    use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::{Path, PathAttrs, RouteSource};
     use crate::bgp::wire::msg_notification::CeaseSubcode;
     use crate::bgp::wire::msg_open_types::{
@@ -734,37 +733,30 @@ mod tests {
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::conf::bgp::{AfiSafiConfig, LlgrConfig};
     use std::net::Ipv4Addr;
-    use std::sync::Arc;
 
     fn test_path() -> Path {
-        Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
-                origin: Origin::IGP,
-                as_path: vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001],
-                }],
-                next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
-                source: RouteSource::Local,
-                local_pref: None,
-                med: None,
-                atomic_aggregate: false,
-                aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
-                originator_id: None,
-                cluster_list: vec![],
-                ls_attr: None,
-                tunnel_encap: None,
-                partial_attrs: vec![],
-            }),
-        }
+        Path::new(PathAttrs {
+            origin: Origin::IGP,
+            as_path: vec![AsPathSegment {
+                segment_type: AsPathSegmentType::AsSequence,
+                asn_list: vec![65001],
+            }],
+            next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
+            source: RouteSource::Local,
+            local_pref: None,
+            med: None,
+            atomic_aggregate: false,
+            aggregator: None,
+            communities: vec![],
+            extended_communities: vec![],
+            large_communities: vec![],
+            unknown_attrs: vec![],
+            originator_id: None,
+            cluster_list: vec![],
+            ls_attr: None,
+            tunnel_encap: None,
+            partial_attrs: vec![],
+        })
     }
 
     #[test]
