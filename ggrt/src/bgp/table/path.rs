@@ -23,6 +23,7 @@ use crate::bgp::wire::msg_update::{
     Aggregator, AsPathSegment, AsPathSegmentType, NextHopAddr, NlriField, Origin, PathAttribute,
     UpdateMessage,
 };
+use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::msg_update_types::{AsPath, LargeCommunity, AS_TRANS};
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::bgp::wire::tunnel_encap::TunnelEncap;
@@ -104,9 +105,9 @@ impl PathAttrs {
 #[cfg_attr(test, derive(PartialEq))]
 pub struct Path {
     /// None = not allocated (adj-rib-in), Some(id) = loc-rib allocated by PathIdAllocator
-    pub local_path_id: Option<u32>,
+    pub local_path_id: Option<PathId>,
     /// Path ID received from peer (None = no ADD-PATH negotiated)
-    pub remote_path_id: Option<u32>,
+    pub remote_path_id: Option<PathId>,
     /// BGP path attributes. Change them with update_attrs().
     pub attrs: Interned<PathAttrs>,
     /// Stale in Adj-RIB-In (RFC 4724, RFC 7313) until the peer sends the path again.
@@ -127,12 +128,12 @@ impl Path {
         }
     }
 
-    pub fn with_local_path_id(mut self, local_path_id: Option<u32>) -> Self {
+    pub fn with_local_path_id(mut self, local_path_id: Option<PathId>) -> Self {
         self.local_path_id = local_path_id;
         self
     }
 
-    pub fn with_remote_path_id(mut self, remote_path_id: Option<u32>) -> Self {
+    pub fn with_remote_path_id(mut self, remote_path_id: Option<PathId>) -> Self {
         self.remote_path_id = remote_path_id;
         self
     }
@@ -215,7 +216,7 @@ impl Path {
     }
 
     /// Returns the local path ID if ADD-PATH is enabled for this AFI/SAFI
-    pub fn path_id_for(&self, add_path: &AfiSafiMask, afi_safi: &AfiSafi) -> Option<u32> {
+    pub fn path_id_for(&self, add_path: &AfiSafiMask, afi_safi: &AfiSafi) -> Option<PathId> {
         if add_path.contains(afi_safi) {
             self.local_path_id
         } else {
@@ -1096,14 +1097,14 @@ mod tests {
 
         // Same source, different remote_path_id -> no match
         path2.update_attrs(|attrs| attrs.source = path1.attrs.source);
-        path2.remote_path_id = Some(1);
+        path2.remote_path_id = Some(PathId::from(1));
         assert!(!path1.matches_remote(&path2));
 
         // Both have same remote_path_id -> matches
         let mut path3 = make_base_path();
-        path3.remote_path_id = Some(5);
+        path3.remote_path_id = Some(PathId::from(5));
         let mut path4 = make_base_path();
-        path4.remote_path_id = Some(5);
+        path4.remote_path_id = Some(PathId::from(5));
         assert!(path3.matches_remote(&path4));
 
         // Same remote_path_id, different source -> no match

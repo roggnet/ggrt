@@ -1201,6 +1201,7 @@ mod tests {
     use crate::bgp::wire::msg_update_codec::{
         read_path_attribute, write_path_attribute, write_path_attributes, PathAttrResult,
     };
+    use crate::bgp::wire::msg_update_types::PathId;
     use crate::bgp::wire::msg_update_types::{AttrType, MpReachNlri, MpUnreachNlri};
     use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::bgp::wire::{
@@ -1628,7 +1629,7 @@ mod tests {
                 addr: Ipv6Addr::from((0x2001_0db8_u128 << 96) + (u128::from(i) << 80)),
                 prefix_length: 48,
             }),
-            path_id: Some(i),
+            path_id: Some(PathId::from(i)),
         };
         // (IPv4 count, IPv6 count, format, expected UPDATE count)
         let cases = [
@@ -1689,7 +1690,7 @@ mod tests {
         ];
         for (v4_count, v6_count, next_hop, format, expected) in cases {
             let mut path = test_path();
-            path.local_path_id = Some(7);
+            path.local_path_id = Some(PathId::from(7));
             path.update_attrs(|attrs| attrs.next_hop = next_hop);
             path.update_attrs(|attrs| {
                 attrs.as_path = thin_vec![AsPathSegment {
@@ -1875,7 +1876,7 @@ mod tests {
         // both with and without ADD-PATH path identifiers.
         let cases = vec![
             ("without add-path", DEFAULT_FORMAT, None),
-            ("with add-path", ADDPATH_FORMAT, Some(5)),
+            ("with add-path", ADDPATH_FORMAT, Some(PathId::from(5))),
         ];
 
         for (desc, format, path_id) in cases {
@@ -2997,7 +2998,7 @@ mod tests {
 
         for (desc, prefixes, next_hop) in cases {
             let mut path = test_path();
-            path.local_path_id = Some(42);
+            path.local_path_id = Some(PathId::from(42));
             path.update_attrs(|attrs| attrs.next_hop = next_hop);
 
             let msg = UpdateMessage::new(&path, prefixes.clone(), ADDPATH_FORMAT);
@@ -3005,7 +3006,7 @@ mod tests {
                 .into_iter()
                 .map(|net| Nlri {
                     prefix: net,
-                    path_id: Some(42),
+                    path_id: Some(PathId::from(42)),
                 })
                 .collect();
             assert_eq!(msg.nlri_list(), expected_nlri, "{}", desc);
@@ -3042,7 +3043,7 @@ mod tests {
                 .iter()
                 .map(|prefix| Nlri {
                     prefix: *prefix,
-                    path_id: Some(7),
+                    path_id: Some(PathId::from(7)),
                 })
                 .collect();
             let expected_nlri = withdrawn.clone();

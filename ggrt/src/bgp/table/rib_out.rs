@@ -14,6 +14,7 @@
 
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::{Interned, Path, PathAttrs, PerFamily, Route, RouteKey, RoutePath};
+use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use std::collections::{HashMap, HashSet};
 use std::slice;
@@ -22,7 +23,7 @@ use std::sync::Arc;
 /// A path we sent.
 #[derive(Clone)]
 struct SentPath {
-    path_id: Option<u32>,
+    path_id: Option<PathId>,
     attrs: Interned<PathAttrs>,
 }
 
@@ -58,7 +59,7 @@ impl SentPaths {
     }
 
     /// Remove the path with `path_id`. Returns whether none are left.
-    fn remove(&mut self, path_id: Option<u32>) -> bool {
+    fn remove(&mut self, path_id: Option<PathId>) -> bool {
         match self {
             SentPaths::One(existing) => existing.path_id == path_id,
             SentPaths::Many(paths) => {
@@ -103,7 +104,7 @@ impl AdjRibOut {
         }
     }
 
-    pub fn remove_path(&mut self, key: &RouteKey, path_id: Option<u32>) {
+    pub fn remove_path(&mut self, key: &RouteKey, path_id: Option<PathId>) {
         if self
             .paths
             .get_mut(key)
@@ -114,11 +115,11 @@ impl AdjRibOut {
     }
 
     /// Path IDs sent at `key` that are not in `active`.
-    pub fn withdrawn_path_ids(&self, key: &RouteKey, active: &[RoutePath]) -> Vec<u32> {
+    pub fn withdrawn_path_ids(&self, key: &RouteKey, active: &[RoutePath]) -> Vec<PathId> {
         let Some(paths) = self.paths.get(key) else {
             return vec![];
         };
-        let active_ids: HashSet<u32> = active
+        let active_ids: HashSet<PathId> = active
             .iter()
             .filter_map(|route_path| route_path.path.local_path_id)
             .collect();
@@ -180,7 +181,7 @@ mod tests {
     use crate::net::IpNetwork;
     use std::net::{IpAddr, Ipv4Addr};
 
-    fn make_path(path_id: u32) -> Arc<Path> {
+    fn make_path(path_id: PathId) -> Arc<Path> {
         let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let bgp_id = Ipv4Addr::new(1, 1, 1, 1);
         create_test_path_with(peer_ip, bgp_id, |path| {
@@ -197,7 +198,7 @@ mod tests {
     fn test_insert_and_get_routes() {
         let mut rib = AdjRibOut::new();
         let key = route_key_v4("10.0.0.0/24");
-        let path = make_path(1);
+        let path = make_path(PathId::from(1));
 
         rib.insert_path(key.clone(), &path);
 
@@ -210,23 +211,30 @@ mod tests {
     #[test]
     fn test_insert_and_remove_path() {
         let key = route_key_v4("10.0.0.0/24");
-        let ids = |rib: &AdjRibOut| -> Vec<Option<u32>> {
+        let ids = |rib: &AdjRibOut| -> Vec<Option<PathId>> {
             rib.get_routes(None)
                 .iter()
                 .flat_map(|route| route.paths.iter().map(|path| path.local_path_id))
                 .collect()
         };
         let mut rib = AdjRibOut::new();
-        rib.insert_path(key.clone(), &make_path(1));
-        rib.insert_path(key.clone(), &make_path(1));
-        assert_eq!(ids(&rib), vec![Some(1)]);
-        rib.insert_path(key.clone(), &make_path(2));
-        rib.insert_path(key.clone(), &make_path(3));
-        assert_eq!(ids(&rib), vec![Some(1), Some(2), Some(3)]);
-        rib.remove_path(&key, Some(1));
-        rib.remove_path(&key, Some(3));
-        assert_eq!(ids(&rib), vec![Some(2)]);
-        rib.remove_path(&key, Some(2));
+        rib.insert_path(key.clone(), &make_path(PathId::from(1)));
+        rib.insert_path(key.clone(), &make_path(PathId::from(1)));
+        assert_eq!(ids(&rib), vec![Some(PathId::from(1))]);
+        rib.insert_path(key.clone(), &make_path(PathId::from(2)));
+        rib.insert_path(key.clone(), &make_path(PathId::from(3)));
+        assert_eq!(
+            ids(&rib),
+            vec![
+                Some(PathId::from(1)),
+                Some(PathId::from(2)),
+                Some(PathId::from(3))
+            ]
+        );
+        rib.remove_path(&key, Some(PathId::from(1)));
+        rib.remove_path(&key, Some(PathId::from(3)));
+        assert_eq!(ids(&rib), vec![Some(PathId::from(2))]);
+        rib.remove_path(&key, Some(PathId::from(2)));
         assert!(rib.is_empty());
     }
 
@@ -236,9 +244,9 @@ mod tests {
 
         struct Case {
             name: &'static str,
-            in_rib: Vec<u32>,
-            active: Vec<u32>,
-            expected: Vec<u32>,
+            in_rib: Vec<PathId>,
+            active: Vec<PathId>,
+            expected: Vec<PathId>,
         }
 
         let cases = vec![
@@ -250,26 +258,26 @@ mod tests {
             },
             Case {
                 name: "all paths active",
-                in_rib: vec![1, 2],
-                active: vec![1, 2],
+                in_rib: vec![PathId::from(1), PathId::from(2)],
+                active: vec![PathId::from(1), PathId::from(2)],
                 expected: vec![],
             },
             Case {
                 name: "some paths withdrawn",
-                in_rib: vec![1, 2, 3],
-                active: vec![2],
-                expected: vec![1, 3],
+                in_rib: vec![PathId::from(1), PathId::from(2), PathId::from(3)],
+                active: vec![PathId::from(2)],
+                expected: vec![PathId::from(1), PathId::from(3)],
             },
             Case {
                 name: "all paths withdrawn",
-                in_rib: vec![1, 2],
+                in_rib: vec![PathId::from(1), PathId::from(2)],
                 active: vec![],
-                expected: vec![1, 2],
+                expected: vec![PathId::from(1), PathId::from(2)],
             },
             Case {
                 name: "active has ids not in rib",
-                in_rib: vec![1],
-                active: vec![1, 99],
+                in_rib: vec![PathId::from(1)],
+                active: vec![PathId::from(1), PathId::from(99)],
                 expected: vec![],
             },
         ];

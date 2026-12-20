@@ -14,7 +14,7 @@
 
 use super::byte_reader::ByteReader;
 use super::msg_notification::{BgpError, UpdateMessageError};
-use super::msg_update_types::Nlri;
+use super::msg_update_types::{Nlri, PathId};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -36,9 +36,11 @@ fn read_nlri_entry<const N: usize>(
     reader: &mut ByteReader,
     add_path: bool,
     max_prefix_len: u8,
-) -> Result<(Option<u32>, [u8; N], u8), ParserError> {
+) -> Result<(Option<PathId>, [u8; N], u8), ParserError> {
     let path_id = match add_path {
-        true => Some(reader.u32().map_err(|_| invalid_network_field())?),
+        true => Some(PathId::from_be_bytes(
+            reader.array().map_err(|_| invalid_network_field())?,
+        )),
         false => None,
     };
     let prefix_length = reader.u8().map_err(|_| invalid_network_field())?;
@@ -213,7 +215,7 @@ mod tests {
                         addr: Ipv4Addr::new(10, 11, 12, 0),
                         prefix_length: 24,
                     }),
-                    path_id: Some(1),
+                    path_id: Some(PathId::from(1)),
                 }],
             ),
             (
@@ -231,14 +233,14 @@ mod tests {
                             addr: Ipv4Addr::new(10, 11, 12, 0),
                             prefix_length: 24,
                         }),
-                        path_id: Some(1),
+                        path_id: Some(PathId::from(1)),
                     },
                     Nlri {
                         prefix: IpNetwork::V4(Ipv4Net {
                             addr: Ipv4Addr::new(192, 168, 0, 0),
                             prefix_length: 16,
                         }),
-                        path_id: Some(2),
+                        path_id: Some(PathId::from(2)),
                     },
                 ],
             ),
@@ -259,14 +261,14 @@ mod tests {
                             addr: Ipv4Addr::new(10, 11, 12, 0),
                             prefix_length: 24,
                         }),
-                        path_id: Some(1),
+                        path_id: Some(PathId::from(1)),
                     },
                     Nlri {
                         prefix: IpNetwork::V4(Ipv4Net {
                             addr: Ipv4Addr::new(192, 168, 1, 0),
                             prefix_length: 24,
                         }),
-                        path_id: Some(3),
+                        path_id: Some(PathId::from(3)),
                     },
                 ],
             ),
@@ -431,7 +433,7 @@ mod tests {
                         addr: Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0),
                         prefix_length: 32,
                     }),
-                    path_id: Some(5),
+                    path_id: Some(PathId::from(5)),
                 }],
             ),
             (
@@ -449,14 +451,14 @@ mod tests {
                             addr: Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0, 0, 0, 0, 0),
                             prefix_length: 48,
                         }),
-                        path_id: Some(1),
+                        path_id: Some(PathId::from(1)),
                     },
                     Nlri {
                         prefix: IpNetwork::V6(Ipv6Net {
                             addr: Ipv6Addr::new(0x2001, 0x0db8, 0, 1, 0, 0, 0, 0),
                             prefix_length: 64,
                         }),
-                        path_id: Some(2),
+                        path_id: Some(PathId::from(2)),
                     },
                 ],
             ),

@@ -42,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 
 use crate::bgp::table::Interned;
+use crate::bgp::wire::msg_update_types::PathId;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use thin_vec::{thin_vec, ThinVec};
@@ -407,7 +408,7 @@ fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format:
 /// AFI/SAFI ensures different families never share a batch (RFC 4271 Section 6.3).
 /// The path ID is None unless ADD-PATH send is on for the family, so paths
 /// with the same attributes share UPDATEs (RFC 7911 Section 3).
-type BatchingKey = (AfiSafi, Interned<PathAttrs>, Option<u32>);
+type BatchingKey = (AfiSafi, Interned<PathAttrs>, Option<PathId>);
 
 /// Group announcements by path attributes to enable batching
 /// Returns a vector of batches, where each batch contains a path and all prefixes sharing those attributes
@@ -723,7 +724,7 @@ struct EncodedUpdates {
     /// Serialized UPDATEs, ready to send.
     updates: Vec<Vec<u8>>,
     /// Routes not encoded, as (route key, path ID or None without ADD-PATH).
-    skipped: HashSet<(RouteKey, Option<u32>)>,
+    skipped: HashSet<(RouteKey, Option<PathId>)>,
 }
 
 impl EncodedUpdates {
@@ -845,7 +846,7 @@ fn select_paths_for_export(
 /// ADD-PATH mode: one withdrawal per path_id. Normal mode: one withdrawal if all paths removed.
 fn build_withdrawals_for_route(
     route_key: &RouteKey,
-    withdrawn_path_ids: &[u32],
+    withdrawn_path_ids: &[PathId],
     export_paths: &[RoutePath],
     send_add_path: bool,
 ) -> Vec<Withdrawal> {
@@ -1185,7 +1186,7 @@ mod tests {
                 }],
                 NextHopAddr::Ipv4(Ipv4Addr::from(next_hop)),
             );
-            path.local_path_id = Some(local_path_id);
+            path.local_path_id = Some(PathId::from(local_path_id));
             path
         };
         let prefix = |octet: u8| {

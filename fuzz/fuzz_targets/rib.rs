@@ -28,7 +28,9 @@ use ggrt::bgp::table::RouteDelta;
 use ggrt::bgp::table::{
     Path, PathAttrs, Rib, RouteKey, RoutePath, RouteSource, DEFAULT_LOCAL_PREF,
 };
-use ggrt::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
+use ggrt::bgp::wire::msg_update_types::{
+    AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathId,
+};
 use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use ggrt_fuzz::check;
 use libfuzzer_sys::fuzz_target;
@@ -71,10 +73,10 @@ struct Attrs {
 }
 
 /// (prefix index, peer index, remote path ID)
-type Slot = (u8, u8, Option<u32>);
+type Slot = (u8, u8, Option<PathId>);
 
 /// Who sent a path (peer index, remote path ID) and what.
-type Identity = (Option<u8>, Option<u32>, PathAttrs);
+type Identity = (Option<u8>, Option<PathId>, PathAttrs);
 
 fn prefix(index: u8) -> RouteKey {
     let v4 = |a, b, len| {
@@ -120,7 +122,7 @@ fn source(peer: u8) -> RouteSource {
     }
 }
 
-fn path(peer: u8, path_id: Option<u32>, attrs: &Attrs) -> Path {
+fn path(peer: u8, path_id: Option<PathId>, attrs: &Attrs) -> Path {
     // Few distinct ASNs, so paths share neighbor ASes and MED is compared.
     let asns: Vec<u32> = attrs
         .as_path
@@ -184,7 +186,7 @@ fn peer_of(path: &Path) -> Option<u8> {
 }
 
 /// (peer index, remote path ID) of a Loc-RIB path.
-fn slot_of(path: &Path) -> (u8, Option<u32>) {
+fn slot_of(path: &Path) -> (u8, Option<PathId>) {
     (peer_of(path).unwrap_or(u8::MAX), path.remote_path_id)
 }
 
@@ -219,7 +221,7 @@ fn bgp_id(path: &Path) -> Ipv4Addr {
 }
 
 /// Keep the paths with the lowest `key`.
-fn keep_min<K: Ord>(paths: &mut Vec<(u8, Option<u32>, &Path)>, key: impl Fn(&Path) -> K) {
+fn keep_min<K: Ord>(paths: &mut Vec<(u8, Option<PathId>, &Path)>, key: impl Fn(&Path) -> K) {
     if let Some(min) = paths.iter().map(|(_, _, path)| key(path)).min() {
         paths.retain(|(_, _, path)| key(path) == min);
     }
@@ -235,7 +237,7 @@ struct Model {
 }
 
 impl Model {
-    fn remove(&mut self, prefix: u8, peer: u8, path_id: Option<u32>) {
+    fn remove(&mut self, prefix: u8, peer: u8, path_id: Option<PathId>) {
         // A withdrawal without a path ID removes all of the peer's paths.
         self.paths.retain(|&(p, q, id), _| {
             !(p == prefix && q == peer && (path_id.is_none() || id == path_id))
@@ -244,7 +246,7 @@ impl Model {
 
     /// RFC 4271 Section 9.1.2.2 as elimination, plus RFC 9494 (LLGR_STALE
     /// last) and RFC 4456 Section 9. Returns every equally good best path.
-    fn best_slots(&self, prefix: u8) -> BTreeSet<(u8, Option<u32>)> {
+    fn best_slots(&self, prefix: u8) -> BTreeSet<(u8, Option<PathId>)> {
         let mut paths: Vec<_> = self
             .paths
             .iter()
@@ -276,7 +278,7 @@ impl Model {
         paths.into_iter().map(|(peer, id, _)| (peer, id)).collect()
     }
 
-    fn slots(&self, prefix: u8) -> BTreeSet<(u8, Option<u32>)> {
+    fn slots(&self, prefix: u8) -> BTreeSet<(u8, Option<PathId>)> {
         self.paths
             .keys()
             .filter(|slot| slot.0 == prefix)
@@ -303,7 +305,7 @@ fn check_rib(
     for index in 0..6 {
         let key = prefix(index);
         let paths = rib.get_all_paths(&key);
-        let got: BTreeSet<(u8, Option<u32>)> = paths
+        let got: BTreeSet<(u8, Option<PathId>)> = paths
             .iter()
             .map(|path| (peer_of(path).unwrap_or(u8::MAX), path.remote_path_id))
             .collect();
@@ -472,7 +474,7 @@ fuzz_target!(|ops: Vec<Op>| {
                 let mut pending = Vec::new();
                 for route in routes.iter().take(16) {
                     let index = route.prefix % 6;
-                    let path_id = route.path_id.map(|id| u32::from(id % 4));
+                    let path_id = route.path_id.map(|id| PathId::from(u32::from(id % 4)));
                     changed.insert(index);
                     if route.withdraw {
                         model.remove(index, peer, path_id);

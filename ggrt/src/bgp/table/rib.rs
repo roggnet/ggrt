@@ -23,6 +23,7 @@ use crate::bgp::table::{
     rank_paths, Path, PathAttrs, PerFamily, RouteKey, RoutePath, RouteSource, RouteTable,
     DEFAULT_LOCAL_PREF,
 };
+use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
@@ -72,7 +73,7 @@ impl Destination {
     }
 
     /// Remove the path `peer_ip` sent with `remote_path_id`.
-    fn remove_received(&mut self, peer_ip: IpAddr, remote_path_id: Option<u32>) {
+    fn remove_received(&mut self, peer_ip: IpAddr, remote_path_id: Option<PathId>) {
         self.received
             .retain(|path| !path.is_from_peer(peer_ip) || path.remote_path_id != remote_path_id);
     }
@@ -538,7 +539,7 @@ impl<A: PathIdAllocator> Rib<A> {
         &mut self,
         key: &RouteKey,
         peer_ip: IpAddr,
-        remote_path_id: Option<u32>,
+        remote_path_id: Option<PathId>,
     ) -> bool {
         self.edit(key, None, false, |dest, path_ids| {
             dest.remove_paths(path_ids, |path| {
@@ -688,11 +689,12 @@ mod tests {
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::community;
+    use crate::bgp::wire::msg_update_types::PathId;
     use crate::bgp::wire::multiprotocol::Safi;
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::Ipv4Addr;
 
-    type PathIds = Vec<(RouteKey, Option<u32>)>;
+    type PathIds = Vec<(RouteKey, Option<PathId>)>;
 
     fn test_peer_ip() -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
@@ -709,13 +711,13 @@ mod tests {
         }))
     }
 
-    fn announce(octet: u8, remote_path_id: Option<u32>) -> PendingRoute {
+    fn announce(octet: u8, remote_path_id: Option<PathId>) -> PendingRoute {
         announce_with(octet, remote_path_id, vec![])
     }
 
     fn announce_with(
         octet: u8,
-        remote_path_id: Option<u32>,
+        remote_path_id: Option<PathId>,
         communities: Vec<u32>,
     ) -> PendingRoute {
         PendingRoute::Announce(RoutePath {
@@ -771,23 +773,34 @@ mod tests {
         // Start: 10.0.1.0/24 with path IDs 1 and 2, 10.0.2.0/24 without.
         // (name, op, Loc-RIB paths after, received paths after)
         type Op = fn(&mut Rib);
-        let all = vec![(key(1), Some(1)), (key(1), Some(2)), (key(2), None)];
+        let all = vec![
+            (key(1), Some(PathId::from(1))),
+            (key(1), Some(PathId::from(2))),
+            (key(2), None),
+        ];
         let cases: Vec<(&str, Op, PathIds, PathIds)> = vec![
             ("start", |_| {}, all.clone(), all.clone()),
             (
                 "withdraw",
                 |rib| {
-                    update(rib, vec![PendingRoute::Withdraw((key(1), Some(2)))], true);
+                    update(
+                        rib,
+                        vec![PendingRoute::Withdraw((key(1), Some(PathId::from(2))))],
+                        true,
+                    );
                 },
-                vec![(key(1), Some(1)), (key(2), None)],
-                vec![(key(1), Some(1)), (key(2), None)],
+                vec![(key(1), Some(PathId::from(1))), (key(2), None)],
+                vec![(key(1), Some(PathId::from(1))), (key(2), None)],
             ),
             (
                 "import rejects",
                 |rib| {
                     update(rib, vec![announce(2, None)], false);
                 },
-                vec![(key(1), Some(1)), (key(1), Some(2))],
+                vec![
+                    (key(1), Some(PathId::from(1))),
+                    (key(1), Some(PathId::from(2))),
+                ],
                 all.clone(),
             ),
             (
@@ -834,13 +847,13 @@ mod tests {
                 "mark, resend one, sweep",
                 |rib| {
                     assert_eq!(rib.mark_stale(test_peer_ip(), v4()), 3);
-                    update(rib, vec![announce(1, Some(1))], true);
+                    update(rib, vec![announce(1, Some(PathId::from(1)))], true);
                     assert_eq!(rib.stale_afi_safis(test_peer_ip()), HashSet::from([v4()]));
                     rib.sweep_stale(test_peer_ip(), &[v4()]);
                     assert!(rib.stale_afi_safis(test_peer_ip()).is_empty());
                 },
-                vec![(key(1), Some(1))],
-                vec![(key(1), Some(1))],
+                vec![(key(1), Some(PathId::from(1)))],
+                vec![(key(1), Some(PathId::from(1)))],
             ),
             (
                 "retain other families",
@@ -863,8 +876,8 @@ mod tests {
         for (name, op, want_loc, want_received) in cases {
             let mut rib = Rib::default();
             let routes = vec![
-                announce(1, Some(1)),
-                announce(1, Some(2)),
+                announce(1, Some(PathId::from(1))),
+                announce(1, Some(PathId::from(2))),
                 announce(2, None),
             ];
             update(&mut rib, routes, true);
@@ -897,18 +910,21 @@ mod tests {
         // NO_LLGR paths go, the rest get LLGR_STALE, received and accepted.
         let mut rib = Rib::default();
         let routes = vec![
-            announce(1, Some(1)),
-            announce(1, Some(2)),
+            announce(1, Some(PathId::from(1))),
+            announce(1, Some(PathId::from(2))),
             announce_with(2, None, vec![community::NO_LLGR]),
         ];
         update(&mut rib, routes, true);
         rib.mark_stale(test_peer_ip(), v4());
-        update(&mut rib, vec![announce(1, Some(1))], true);
+        update(&mut rib, vec![announce(1, Some(PathId::from(1)))], true);
 
         let mut delta = rib.apply_llgr(test_peer_ip(), &[v4()]);
         delta.changed.sort_by_key(|key| format!("{key:?}"));
         assert_eq!(delta.changed, vec![key(1), key(2)]);
-        let want = vec![(key(1), Some(1)), (key(1), Some(2))];
+        let want = vec![
+            (key(1), Some(PathId::from(1))),
+            (key(1), Some(PathId::from(2))),
+        ];
         assert_eq!(loc_paths(&rib), want);
         assert_eq!(received_paths(&rib), want);
 
@@ -921,10 +937,22 @@ mod tests {
         let dest = rib.table.get(&key(1)).unwrap();
         let mut received: Vec<_> = dest.received.iter().map(tagged).collect();
         received.sort();
-        assert_eq!(received, vec![(Some(1), false), (Some(2), true)]);
+        assert_eq!(
+            received,
+            vec![
+                (Some(PathId::from(1)), false),
+                (Some(PathId::from(2)), true)
+            ]
+        );
         let mut accepted: Vec<_> = dest.accepted.iter().map(tagged).collect();
         accepted.sort();
-        assert_eq!(accepted, vec![(Some(1), false), (Some(2), true)]);
+        assert_eq!(
+            accepted,
+            vec![
+                (Some(PathId::from(1)), false),
+                (Some(PathId::from(2)), true)
+            ]
+        );
     }
 
     #[test]

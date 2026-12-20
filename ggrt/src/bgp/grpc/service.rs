@@ -221,8 +221,8 @@ fn route_to_proto(route: Route) -> ProtoRoute {
                 .iter()
                 .map(|id| id.to_string())
                 .collect(),
-            local_path_id: path.local_path_id,
-            remote_path_id: path.remote_path_id,
+            local_path_id: path.local_path_id.map(u32::from),
+            remote_path_id: path.remote_path_id.map(u32::from),
             aggregator: path.aggregator().map(|agg| proto::Aggregator {
                 asn: agg.asn,
                 ip_addr: agg.ip_addr.to_string(),
