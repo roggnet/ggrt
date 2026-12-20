@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ggrt::bgp::rpki::vrp::RpkiValidation;
 use ggrt::bgp::table::{rank_paths, Path, PathAttrs, RouteSource};
 use ggrt::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
 use ggrt::net::{IpNetwork, Ipv4Net};
@@ -21,7 +20,6 @@ use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
 
 /// Configuration for route generation
 #[derive(Debug, Clone)]
@@ -138,31 +136,25 @@ impl PeerRoute {
             IpAddr::V4(v4) => v4,
             IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
         };
-        Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
-                origin: self.origin,
-                as_path: as_path_segments,
-                next_hop: NextHopAddr::Ipv4(next_hop),
-                source: RouteSource::Ebgp { peer_ip, bgp_id },
-                local_pref: Some(100), // eBGP routes get LOCAL_PREF 100 in loc-rib
-                med: self.med,
-                atomic_aggregate: false,
-                aggregator: None,
-                communities: self.communities.clone(),
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
-                originator_id: None,
-                cluster_list: vec![],
-                ls_attr: None,
-                tunnel_encap: None,
-                partial_attrs: vec![],
-            }),
-        }
+        Path::new(PathAttrs {
+            origin: self.origin,
+            as_path: as_path_segments,
+            next_hop: NextHopAddr::Ipv4(next_hop),
+            source: RouteSource::Ebgp { peer_ip, bgp_id },
+            local_pref: Some(100), // eBGP routes get LOCAL_PREF 100 in loc-rib
+            med: self.med,
+            atomic_aggregate: false,
+            aggregator: None,
+            communities: self.communities.clone(),
+            extended_communities: vec![],
+            large_communities: vec![],
+            unknown_attrs: vec![],
+            originator_id: None,
+            cluster_list: vec![],
+            ls_attr: None,
+            tunnel_encap: None,
+            partial_attrs: vec![],
+        })
     }
 }
 

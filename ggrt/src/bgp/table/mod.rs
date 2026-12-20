@@ -19,6 +19,7 @@
 //!   (Loc-RIB). AdjRibIn and LocRib are read views of it.
 //! - Adj-RIB-Out: the routes sent to each peer, one table per peer.
 
+mod interned;
 mod path;
 pub mod path_id;
 mod rib;
@@ -35,6 +36,7 @@ use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::collections::HashMap;
 
 // Re-exports
+pub use interned::{Intern, InternTable, Interned};
 pub use path::{rank_paths, Path, PathAttrs, DEFAULT_LOCAL_PREF};
 pub use rib::{Destination, Rib, RouteDelta};
 pub use rib_out::AdjRibOut;

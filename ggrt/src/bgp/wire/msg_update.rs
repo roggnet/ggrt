@@ -1191,7 +1191,6 @@ fn collect_mp_nlri(path_attributes: &[PathAttribute]) -> Vec<Nlri> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::{PathAttrs, RouteSource};
     use crate::bgp::wire::bgpls_attr::{build_ls_attr, LsAttrTlv, NodeAttrTlv};
     use crate::bgp::wire::bgpls_nlri::{
@@ -1210,35 +1209,28 @@ mod tests {
     };
     use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::sync::Arc;
 
     /// Test helper to create a base Path with sensible defaults
     fn test_path() -> Path {
-        Path {
-            local_path_id: None,
-            remote_path_id: None,
-            stale: false,
-            rpki_state: RpkiValidation::NotFound,
-            attrs: Arc::new(PathAttrs {
-                origin: Origin::IGP,
-                as_path: vec![],
-                next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
-                source: RouteSource::Local,
-                local_pref: None,
-                med: None,
-                atomic_aggregate: false,
-                aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
-                originator_id: None,
-                cluster_list: vec![],
-                ls_attr: None,
-                tunnel_encap: None,
-                partial_attrs: vec![],
-            }),
-        }
+        Path::new(PathAttrs {
+            origin: Origin::IGP,
+            as_path: vec![],
+            next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
+            source: RouteSource::Local,
+            local_pref: None,
+            med: None,
+            atomic_aggregate: false,
+            aggregator: None,
+            communities: vec![],
+            extended_communities: vec![],
+            large_communities: vec![],
+            unknown_attrs: vec![],
+            originator_id: None,
+            cluster_list: vec![],
+            ls_attr: None,
+            tunnel_encap: None,
+            partial_attrs: vec![],
+        })
     }
 
     // Sample MP_REACH_NLRI for tests (192.168.1.1, NLRI=10.0.0.0/8)
@@ -1697,12 +1689,14 @@ mod tests {
         for (v4_count, v6_count, next_hop, format, expected) in cases {
             let mut path = test_path();
             path.local_path_id = Some(7);
-            path.attrs_mut().next_hop = next_hop;
-            path.attrs_mut().as_path = vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001, 65002, 65003],
-            }];
-            path.attrs_mut().communities = (0..20).collect();
+            path.update_attrs(|attrs| attrs.next_hop = next_hop);
+            path.update_attrs(|attrs| {
+                attrs.as_path = vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![65001, 65002, 65003],
+                }]
+            });
+            path.update_attrs(|attrs| attrs.communities = (0..20).collect());
             let prefixes: Vec<IpNetwork> = (0..v4_count)
                 .map(ipv4)
                 .chain((0..v6_count).map(ipv6))
@@ -1800,7 +1794,7 @@ mod tests {
     #[test]
     fn test_get_local_pref() {
         let mut path = test_path();
-        path.attrs_mut().local_pref = Some(200);
+        path.update_attrs(|attrs| attrs.local_pref = Some(200));
         let msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
         assert_eq!(msg.local_pref(), Some(200));
 
@@ -1812,7 +1806,7 @@ mod tests {
     #[test]
     fn test_get_med() {
         let mut path = test_path();
-        path.attrs_mut().med = Some(50);
+        path.update_attrs(|attrs| attrs.med = Some(50));
         let msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
         assert_eq!(msg.med(), Some(50));
 
@@ -1833,11 +1827,12 @@ mod tests {
 
         for (origin, local_pref, med, atomic_aggregate) in test_cases {
             let mut path = test_path();
-            let attrs = path.attrs_mut();
-            attrs.origin = origin;
-            attrs.local_pref = local_pref;
-            attrs.med = med;
-            attrs.atomic_aggregate = atomic_aggregate;
+            path.update_attrs(|attrs| {
+                attrs.origin = origin;
+                attrs.local_pref = local_pref;
+                attrs.med = med;
+                attrs.atomic_aggregate = atomic_aggregate;
+            });
             let msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
 
             let bytes = msg.to_bytes();
@@ -1859,10 +1854,11 @@ mod tests {
         let cluster_list = vec![Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)];
 
         let mut path = test_path();
-        let attrs = path.attrs_mut();
-        attrs.local_pref = Some(100);
-        attrs.originator_id = Some(originator_id);
-        attrs.cluster_list = cluster_list.clone();
+        path.update_attrs(|attrs| {
+            attrs.local_pref = Some(100);
+            attrs.originator_id = Some(originator_id);
+            attrs.cluster_list = cluster_list.clone();
+        });
         let msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
 
         let bytes = msg.to_bytes();
@@ -2549,10 +2545,12 @@ mod tests {
     #[test]
     fn test_update_message_get_leftmost_as() {
         let mut path = test_path();
-        path.attrs_mut().as_path = vec![AsPathSegment {
-            segment_type: AsPathSegmentType::AsSequence,
-            asn_list: vec![65001, 65002],
-        }];
+        path.update_attrs(|attrs| {
+            attrs.as_path = vec![AsPathSegment {
+                segment_type: AsPathSegmentType::AsSequence,
+                asn_list: vec![65001, 65002],
+            }]
+        });
         let msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
         assert_eq!(msg.leftmost_as(), Some(65001));
 
@@ -2660,13 +2658,14 @@ mod tests {
         let next_hop = NextHopAddr::Ipv6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
 
         let mut path = test_path();
-        let attrs = path.attrs_mut();
-        attrs.as_path = vec![AsPathSegment {
-            segment_type: AsPathSegmentType::AsSequence,
-            asn_list: vec![65002],
-        }];
-        attrs.next_hop = next_hop;
-        attrs.local_pref = Some(100);
+        path.update_attrs(|attrs| {
+            attrs.as_path = vec![AsPathSegment {
+                segment_type: AsPathSegmentType::AsSequence,
+                asn_list: vec![65002],
+            }];
+            attrs.next_hop = next_hop;
+            attrs.local_pref = Some(100);
+        });
         let msg = UpdateMessage::new(&path, vec![ipv6_prefix], DEFAULT_FORMAT);
 
         let bytes = msg.to_bytes();
@@ -2693,7 +2692,7 @@ mod tests {
             NextHopAddr::Ipv6WithLinkLocal(global, link_local),
         ] {
             let mut path = test_path();
-            path.attrs_mut().next_hop = next_hop;
+            path.update_attrs(|attrs| attrs.next_hop = next_hop);
             let msg = UpdateMessage::new(&path, vec![prefix], format);
 
             // RFC 8950 Section 4: IPv4 NLRI in MP_REACH_NLRI, no NEXT_HOP attribute
@@ -2724,12 +2723,13 @@ mod tests {
 
         // Create an UPDATE with AS4_PATH and AS4_AGGREGATOR (protocol violation from NEW speaker)
         let mut path = test_path();
-        let attrs = path.attrs_mut();
-        attrs.as_path = vec![AsPathSegment {
-            segment_type: AsPathSegmentType::AsSequence,
-            asn_list: vec![65001],
-        }];
-        attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
+        path.update_attrs(|attrs| {
+            attrs.as_path = vec![AsPathSegment {
+                segment_type: AsPathSegmentType::AsSequence,
+                asn_list: vec![65001],
+            }];
+            attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
+        });
         let mut msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
 
         // Manually add AS4_PATH and AS4_AGGREGATOR to simulate receiving from NEW speaker
@@ -2771,15 +2771,16 @@ mod tests {
     fn test_strip_as4_attributes_preserves_other_attributes() {
         // Create UPDATE with various attributes but no AS4 attributes
         let mut path = test_path();
-        let attrs = path.attrs_mut();
-        attrs.as_path = vec![AsPathSegment {
-            segment_type: AsPathSegmentType::AsSequence,
-            asn_list: vec![65001, 65002],
-        }];
-        attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
-        attrs.local_pref = Some(100);
-        attrs.med = Some(50);
-        attrs.communities = vec![65001u32];
+        path.update_attrs(|attrs| {
+            attrs.as_path = vec![AsPathSegment {
+                segment_type: AsPathSegmentType::AsSequence,
+                asn_list: vec![65001, 65002],
+            }];
+            attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
+            attrs.local_pref = Some(100);
+            attrs.med = Some(50);
+            attrs.communities = vec![65001u32];
+        });
         let mut msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
 
         let attr_count_before = msg.path_attributes.len();
@@ -2996,7 +2997,7 @@ mod tests {
         for (desc, prefixes, next_hop) in cases {
             let mut path = test_path();
             path.local_path_id = Some(42);
-            path.attrs_mut().next_hop = next_hop;
+            path.update_attrs(|attrs| attrs.next_hop = next_hop);
 
             let msg = UpdateMessage::new(&path, prefixes.clone(), ADDPATH_FORMAT);
             let expected_nlri: Vec<Nlri> = prefixes
@@ -3189,9 +3190,11 @@ mod tests {
 
             let mut path = test_path();
             if tc.has_ls_attr {
-                path.attrs_mut().ls_attr = Some(build_ls_attr(vec![LsAttrTlv::Node(
-                    NodeAttrTlv::Name("test-node".to_string()),
-                )]));
+                path.update_attrs(|attrs| {
+                    attrs.ls_attr = Some(build_ls_attr(vec![LsAttrTlv::Node(NodeAttrTlv::Name(
+                        "test-node".to_string(),
+                    ))]))
+                });
             }
 
             let ls_family = AfiSafi::new(Afi::LinkState, Safi::LinkState);

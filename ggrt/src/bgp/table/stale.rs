@@ -23,7 +23,7 @@ fn has_no_llgr(path: &Path) -> bool {
 /// Add LLGR_STALE if missing.
 fn mark_llgr_stale(path: &mut Path) {
     if !path.attrs.communities.contains(&community::LLGR_STALE) {
-        path.attrs_mut().communities.push(community::LLGR_STALE);
+        path.update_attrs(|attrs| attrs.communities.push(community::LLGR_STALE));
     }
 }
 
@@ -47,7 +47,7 @@ mod tests {
         create_test_path_with(
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             Ipv4Addr::new(192, 0, 2, 1),
-            |p| p.attrs_mut().communities = communities,
+            |p| p.update_attrs(|attrs| attrs.communities = communities),
         )
     }
 

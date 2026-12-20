@@ -267,10 +267,12 @@ mod tests {
 
         let path1 = create_test_path(peer_ip, test_bgp_id());
         let path2 = create_test_path_with(peer_ip, test_bgp_id(), |p| {
-            p.attrs_mut().as_path = vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![300, 400],
-            }];
+            p.update_attrs(|attrs| {
+                attrs.as_path = vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![300, 400],
+                }]
+            });
         });
 
         loc_rib.announce_path(RouteKey::Prefix(prefix), path1);
@@ -280,7 +282,7 @@ mod tests {
         assert_eq!(routes.len(), 1);
         let expected_path = create_test_path_with(peer_ip, test_bgp_id(), |p| {
             p.local_path_id = Some(1);
-            p.attrs_mut().as_path = path2.attrs.as_path.clone();
+            p.update_attrs(|attrs| attrs.as_path = path2.attrs.as_path.clone());
         });
         assert_eq!(
             routes[0],
@@ -597,7 +599,7 @@ mod tests {
 
         // Replace with updated path (same source, same remote_path_id=None)
         let path2 = create_test_path_with(peer_ip, test_bgp_id(), |p| {
-            p.attrs_mut().med = Some(50);
+            p.update_attrs(|attrs| attrs.med = Some(50));
         });
         loc_rib.announce_path(RouteKey::Prefix(prefix), path2);
         let after = loc_rib
@@ -805,10 +807,12 @@ mod tests {
 
         // Now announce from peer2 with a worse path (longer AS path)
         let worse_path = create_test_path_with(peer2, test_bgp_id2(), |p| {
-            p.attrs_mut().as_path = vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![100, 200, 300],
-            }];
+            p.update_attrs(|attrs| {
+                attrs.as_path = vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![100, 200, 300],
+                }]
+            });
         });
 
         let delta = loc_rib.apply_peer_update(
@@ -970,10 +974,10 @@ mod tests {
         let key = ls_key(test_ls_nlri(1));
 
         let path_low = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.attrs_mut().local_pref = Some(50);
+            p.update_attrs(|attrs| attrs.local_pref = Some(50));
         });
         let path_high = create_test_path_with(test_peer_ip2(), test_bgp_id2(), |p| {
-            p.attrs_mut().local_pref = Some(200);
+            p.update_attrs(|attrs| attrs.local_pref = Some(200));
         });
 
         loc_rib.announce_path(key.clone(), path_low);
@@ -1018,12 +1022,12 @@ mod tests {
         let key = ls_key(test_ls_nlri(1));
 
         let path1 = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.attrs_mut().med = Some(10);
+            p.update_attrs(|attrs| attrs.med = Some(10));
         });
         loc_rib.announce_path(key.clone(), path1);
 
         let path2 = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
-            p.attrs_mut().med = Some(20);
+            p.update_attrs(|attrs| attrs.med = Some(20));
         });
         loc_rib.announce_path(key.clone(), path2);
 
@@ -1222,12 +1226,13 @@ mod tests {
     fn med_path(peer: u8, bgp_id: u8, asn: u32, med: u32) -> Arc<Path> {
         let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, peer));
         create_test_path_with(peer_ip, Ipv4Addr::new(9, 9, 9, bgp_id), |path| {
-            let attrs = path.attrs_mut();
-            attrs.as_path = vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![asn],
-            }];
-            attrs.med = Some(med);
+            path.update_attrs(|attrs| {
+                attrs.as_path = vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![asn],
+                }];
+                attrs.med = Some(med);
+            });
         })
     }
 
