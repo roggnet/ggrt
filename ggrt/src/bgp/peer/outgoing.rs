@@ -44,6 +44,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use crate::bgp::table::Interned;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use thin_vec::{thin_vec, ThinVec};
 use tokio::sync::mpsc;
 
 /// A batch of route announcements sharing the same AFI and path attributes.
@@ -214,36 +215,36 @@ fn should_filter_by_community(communities: &[u32], local_asn: u32, peer_asn: u32
 /// RFC 7947: Route servers preserve AS_PATH unchanged (no local ASN prepending)
 ///
 /// Preserves AS_SET segments during propagation
-pub fn build_export_as_path(path: &Path, ctx: &PeerExportContext) -> Vec<AsPathSegment> {
+pub fn build_export_as_path(path: &Path, ctx: &PeerExportContext) -> ThinVec<AsPathSegment> {
     // RFC 7947: Route servers preserve AS_PATH (no prepending)
     if ctx.rs_client {
-        return path.as_path().clone();
+        return path.attrs.as_path.clone();
     }
 
     // Truly locally originated routes (empty AS_PATH)
     if matches!(path.source(), RouteSource::Local) && path.as_path().is_empty() {
         if ctx.is_ebgp() {
             // eBGP: AS_PATH = [local_asn]
-            vec![AsPathSegment {
+            thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
                 asn_list: vec![ctx.local_asn],
             }]
         } else {
             // iBGP: AS_PATH = [] (empty)
-            vec![]
+            ThinVec::new()
         }
     } else if ctx.is_ebgp() {
         prepend_local_asn(path.as_path(), ctx.local_asn)
     } else {
         // iBGP: preserve AS_PATH unchanged
-        path.as_path().clone()
+        path.attrs.as_path.clone()
     }
 }
 
 /// Prepend local ASN to AS_PATH for eBGP export
 /// RFC 4271: Prepend to existing AS_SEQUENCE or create new segment
-fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> Vec<AsPathSegment> {
-    let mut new_segments = Vec::new();
+fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> ThinVec<AsPathSegment> {
+    let mut new_segments = ThinVec::new();
 
     if let Some(first) = as_path.first() {
         if first.segment_type == AsPathSegmentType::AsSequence {
@@ -328,8 +329,8 @@ pub fn build_export_med(path: &Path, ctx: &PeerExportContext) -> Option<u32> {
 /// RFC 8097: attach the RPKI state extended community toward iBGP peers.
 /// RFC 9012 Section 11: Encapsulation communities only to peers we send
 /// tunnels to, route server clients included.
-pub fn build_export_extended_communities(path: &Path, ctx: &PeerExportContext) -> Vec<u64> {
-    let mut communities: Vec<u64> = path
+pub fn build_export_extended_communities(path: &Path, ctx: &PeerExportContext) -> ThinVec<u64> {
+    let mut communities: ThinVec<u64> = path
         .extended_communities()
         .iter()
         .filter(|&&extcomm| ctx.rs_client || !ctx.is_ebgp() || is_transitive(extcomm))
@@ -345,7 +346,7 @@ pub fn build_export_extended_communities(path: &Path, ctx: &PeerExportContext) -
 
 /// Build communities for export to peer.
 /// RFC 8326: inject GRACEFUL_SHUTDOWN community when the flag is set on this peer session.
-pub fn build_export_communities(path: &Path, ctx: &PeerExportContext) -> Vec<u32> {
+pub fn build_export_communities(path: &Path, ctx: &PeerExportContext) -> ThinVec<u32> {
     let mut comms = path.attrs.communities.clone();
     if ctx.graceful_shutdown && !comms.contains(&community::GRACEFUL_SHUTDOWN) {
         comms.push(community::GRACEFUL_SHUTDOWN);
@@ -357,7 +358,7 @@ pub fn build_export_communities(path: &Path, ctx: &PeerExportContext) -> Vec<u32
 /// RFC 7947 Section 2.2: Route servers preserve all unknown attributes (transitive and non-transitive).
 /// RFC 4271 Section 5: unrecognized non-transitive optional attributes are not passed
 /// along, iBGP included.
-fn build_export_unknown_attrs(path: &Path, ctx: &PeerExportContext) -> Vec<PathAttribute> {
+fn build_export_unknown_attrs(path: &Path, ctx: &PeerExportContext) -> ThinVec<PathAttribute> {
     if ctx.rs_client {
         return path.attrs.unknown_attrs.clone();
     }
@@ -595,7 +596,7 @@ fn build_export_attrs(
 ) -> Option<PathAttrs> {
     // RFC 4456: RR attributes (skip for RS clients)
     let (originator_id, cluster_list) = if ctx.rs_client {
-        (None, Vec::new()) // RS doesn't add RR attributes
+        (None, ThinVec::new()) // RS doesn't add RR attributes
     } else {
         build_export_rr_attrs(path, ctx, ctx.is_ibgp())
     };
@@ -631,12 +632,12 @@ fn build_export_rr_attrs(
     path: &Path,
     ctx: &PeerExportContext,
     is_ibgp: bool,
-) -> (Option<Ipv4Addr>, Vec<Ipv4Addr>) {
+) -> (Option<Ipv4Addr>, ThinVec<Ipv4Addr>) {
     // RFC 4456: RR attributes are non-transitive, strip for eBGP.
     // For iBGP: preserve when reflecting or when explicitly set.
     let preserve = is_ibgp && (path.source().is_ibgp() || path.originator_id().is_some());
     if !preserve {
-        return (None, Vec::new());
+        return (None, ThinVec::new());
     }
 
     // RFC 4456: When reflecting, set ORIGINATOR_ID and prepend cluster_id
@@ -962,22 +963,22 @@ mod tests {
     fn make_path(source: RouteSource, as_path: Vec<AsPathSegment>, next_hop: NextHopAddr) -> Path {
         Path::new(PathAttrs {
             origin: Origin::IGP,
-            as_path,
+            as_path: as_path.into(),
             next_hop,
             source,
             local_pref: Some(100),
             med: None,
             atomic_aggregate: false,
             aggregator: None,
-            communities: vec![],
-            extended_communities: vec![],
-            large_communities: vec![],
-            unknown_attrs: vec![],
+            communities: ThinVec::new(),
+            extended_communities: ThinVec::new(),
+            large_communities: ThinVec::new(),
+            unknown_attrs: ThinVec::new(),
             originator_id: None,
-            cluster_list: vec![],
+            cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
-            partial_attrs: vec![],
+            partial_attrs: ThinVec::new(),
         })
     }
 
@@ -2001,22 +2002,22 @@ mod tests {
     fn test_build_export_local_pref() {
         let path = Path::new(PathAttrs {
             origin: Origin::IGP,
-            as_path: vec![],
+            as_path: ThinVec::new(),
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
             source: RouteSource::Local,
             local_pref: Some(200),
             med: None,
             atomic_aggregate: false,
             aggregator: None,
-            communities: vec![],
-            extended_communities: vec![],
-            large_communities: vec![],
-            unknown_attrs: vec![],
+            communities: ThinVec::new(),
+            extended_communities: ThinVec::new(),
+            large_communities: ThinVec::new(),
+            unknown_attrs: ThinVec::new(),
             originator_id: None,
-            cluster_list: vec![],
+            cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
-            partial_attrs: vec![],
+            partial_attrs: ThinVec::new(),
         });
 
         // iBGP: include LOCAL_PREF
@@ -2202,22 +2203,22 @@ mod tests {
         for test_case in test_cases {
             let path = Path::new(PathAttrs {
                 origin: Origin::IGP,
-                as_path: test_case.as_path,
+                as_path: test_case.as_path.into(),
                 next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
                 source: test_case.source,
                 local_pref: Some(100),
                 med: Some(50),
                 atomic_aggregate: false,
                 aggregator: None,
-                communities: vec![],
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
+                communities: ThinVec::new(),
+                extended_communities: ThinVec::new(),
+                large_communities: ThinVec::new(),
+                unknown_attrs: ThinVec::new(),
                 originator_id: None,
-                cluster_list: vec![],
+                cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
-                partial_attrs: vec![],
+                partial_attrs: ThinVec::new(),
             });
 
             let ctx = make_peer_export_ctx(
@@ -2493,22 +2494,22 @@ mod tests {
         for test_case in test_cases {
             let path = Path::new(PathAttrs {
                 origin: Origin::IGP,
-                as_path: vec![],
+                as_path: ThinVec::new(),
                 next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
                 source: RouteSource::Local,
                 local_pref: None,
                 med: None,
                 atomic_aggregate: false,
                 aggregator: None,
-                communities: vec![],
-                extended_communities: test_case.input_communities,
-                large_communities: vec![],
-                unknown_attrs: vec![],
+                communities: ThinVec::new(),
+                extended_communities: test_case.input_communities.into(),
+                large_communities: ThinVec::new(),
+                unknown_attrs: ThinVec::new(),
                 originator_id: None,
-                cluster_list: vec![],
+                cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
-                partial_attrs: vec![],
+                partial_attrs: ThinVec::new(),
             })
             .with_rpki_state(test_case.rpki_state);
 
@@ -2589,7 +2590,8 @@ mod tests {
                 NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
             );
             path.update_attrs(|attrs| {
-                attrs.unknown_attrs = vec![transitive_attr.clone(), non_transitive_attr.clone()]
+                attrs.unknown_attrs =
+                    thin_vec![transitive_attr.clone(), non_transitive_attr.clone()]
             });
 
             let ctx = make_peer_export_ctx(
@@ -2638,7 +2640,7 @@ mod tests {
             );
             path.update_attrs(|attrs| attrs.tunnel_encap = Some(Arc::new(tunnel.clone())));
             path.update_attrs(|attrs| {
-                attrs.extended_communities = vec![route_target, from_encapsulation(7)]
+                attrs.extended_communities = thin_vec![route_target, from_encapsulation(7)]
             });
 
             let mut ctx = make_peer_export_ctx(local_asn, peer_asn, rs_client, false, false);
@@ -2717,7 +2719,7 @@ mod tests {
         let existing_cluster = Ipv4Addr::new(4, 4, 4, 4);
         path.update_attrs(|attrs| {
             attrs.originator_id = Some(existing_originator);
-            attrs.cluster_list = vec![existing_cluster];
+            attrs.cluster_list = thin_vec![existing_cluster];
         });
         let (originator_id, cluster_list) = build_export_rr_attrs(&path, &ctx, true);
         assert_eq!(originator_id, Some(existing_originator));
@@ -2799,22 +2801,22 @@ mod tests {
         let make_path = |communities: Vec<u32>| {
             Path::new(PathAttrs {
                 origin: Origin::IGP,
-                as_path: vec![],
+                as_path: ThinVec::new(),
                 next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
                 source: RouteSource::Local,
                 local_pref: None,
                 med: None,
                 atomic_aggregate: false,
                 aggregator: None,
-                communities,
-                extended_communities: vec![],
-                large_communities: vec![],
-                unknown_attrs: vec![],
+                communities: communities.into(),
+                extended_communities: ThinVec::new(),
+                large_communities: ThinVec::new(),
+                unknown_attrs: ThinVec::new(),
                 originator_id: None,
-                cluster_list: vec![],
+                cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
-                partial_attrs: vec![],
+                partial_attrs: ThinVec::new(),
             })
         };
 

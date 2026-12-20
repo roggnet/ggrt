@@ -36,6 +36,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use thin_vec::ThinVec;
 
 const PEERS: u8 = 6;
 const LLGR_STALE: u32 = 0xffff_0006;
@@ -127,7 +128,7 @@ fn path(peer: u8, path_id: Option<u32>, attrs: &Attrs) -> Path {
         .take(4)
         .map(|asn| 65001 + u32::from(asn % 3))
         .collect();
-    let mut as_path = Vec::new();
+    let mut as_path = ThinVec::new();
     if !asns.is_empty() {
         let segment_type = if attrs.as_set {
             AsPathSegmentType::AsSet
@@ -139,7 +140,7 @@ fn path(peer: u8, path_id: Option<u32>, attrs: &Attrs) -> Path {
             asn_list: asns,
         });
     }
-    let mut communities = Vec::new();
+    let mut communities = ThinVec::new();
     if attrs.llgr_stale {
         communities.push(LLGR_STALE);
     }
@@ -160,16 +161,16 @@ fn path(peer: u8, path_id: Option<u32>, attrs: &Attrs) -> Path {
         atomic_aggregate: false,
         aggregator: None,
         communities,
-        extended_communities: vec![],
-        large_communities: vec![],
-        unknown_attrs: vec![],
+        extended_communities: ThinVec::new(),
+        large_communities: ThinVec::new(),
+        unknown_attrs: ThinVec::new(),
         originator_id: attrs.originator_id.map(|id| Ipv4Addr::new(2, 2, 2, id % 4)),
         cluster_list: (0..attrs.cluster_len % 3)
             .map(|i| Ipv4Addr::new(3, 3, 3, i))
             .collect(),
         ls_attr: None,
         tunnel_encap: None,
-        partial_attrs: vec![],
+        partial_attrs: ThinVec::new(),
     })
     .with_remote_path_id(path_id)
 }

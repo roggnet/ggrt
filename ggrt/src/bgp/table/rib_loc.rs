@@ -114,6 +114,7 @@ mod tests {
     use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use thin_vec::{thin_vec, ThinVec};
 
     impl<A: PathIdAllocator> Rib<A> {
         /// Announce `path` from its peer, accepted by import policy. Returns
@@ -268,7 +269,7 @@ mod tests {
         let path1 = create_test_path(peer_ip, test_bgp_id());
         let path2 = create_test_path_with(peer_ip, test_bgp_id(), |p| {
             p.update_attrs(|attrs| {
-                attrs.as_path = vec![AsPathSegment {
+                attrs.as_path = thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![300, 400],
                 }]
@@ -349,21 +350,21 @@ mod tests {
                 PathAttrs {
                     next_hop: NextHopAddr::Ipv4(next_hop),
                     origin: Origin::IGP,
-                    as_path: vec![],
+                    as_path: ThinVec::new(),
                     source: RouteSource::Local,
                     local_pref: None,
                     med: None,
                     atomic_aggregate: false,
                     aggregator: None,
-                    communities: vec![],
-                    extended_communities: vec![],
-                    large_communities: vec![],
-                    unknown_attrs: vec![],
+                    communities: ThinVec::new(),
+                    extended_communities: ThinVec::new(),
+                    large_communities: ThinVec::new(),
+                    unknown_attrs: ThinVec::new(),
                     originator_id: None,
-                    cluster_list: vec![],
+                    cluster_list: ThinVec::new(),
                     ls_attr: None,
                     tunnel_encap: None,
-                    partial_attrs: vec![],
+                    partial_attrs: ThinVec::new(),
                 },
             )
             .expect("add_local_route should succeed");
@@ -390,21 +391,21 @@ mod tests {
                 PathAttrs {
                     next_hop: NextHopAddr::Ipv4(next_hop),
                     origin: Origin::IGP,
-                    as_path: vec![],
+                    as_path: ThinVec::new(),
                     source: RouteSource::Local,
                     local_pref: Some(200),
                     med: None,
                     atomic_aggregate: false,
                     aggregator: None,
-                    communities: vec![],
-                    extended_communities: vec![],
-                    large_communities: vec![],
-                    unknown_attrs: vec![],
+                    communities: ThinVec::new(),
+                    extended_communities: ThinVec::new(),
+                    large_communities: ThinVec::new(),
+                    unknown_attrs: ThinVec::new(),
                     originator_id: None,
-                    cluster_list: vec![],
+                    cluster_list: ThinVec::new(),
                     ls_attr: None,
                     tunnel_encap: None,
-                    partial_attrs: vec![],
+                    partial_attrs: ThinVec::new(),
                 },
             )
             .expect("add_local_route should succeed");
@@ -717,21 +718,21 @@ mod tests {
                 PathAttrs {
                     next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
                     origin: Origin::IGP,
-                    as_path: vec![],
+                    as_path: ThinVec::new(),
                     source: RouteSource::Local,
                     local_pref: None,
                     med: None,
                     atomic_aggregate: false,
                     aggregator: None,
-                    communities: vec![],
-                    extended_communities: vec![],
-                    large_communities: vec![],
-                    unknown_attrs: vec![],
+                    communities: ThinVec::new(),
+                    extended_communities: ThinVec::new(),
+                    large_communities: ThinVec::new(),
+                    unknown_attrs: ThinVec::new(),
                     originator_id: None,
-                    cluster_list: vec![],
+                    cluster_list: ThinVec::new(),
                     ls_attr: None,
                     tunnel_encap: None,
-                    partial_attrs: vec![],
+                    partial_attrs: ThinVec::new(),
                 },
             )
             .expect("add_local_route should succeed");
@@ -808,7 +809,7 @@ mod tests {
         // Now announce from peer2 with a worse path (longer AS path)
         let worse_path = create_test_path_with(peer2, test_bgp_id2(), |p| {
             p.update_attrs(|attrs| {
-                attrs.as_path = vec![AsPathSegment {
+                attrs.as_path = thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![100, 200, 300],
                 }]
@@ -1227,7 +1228,7 @@ mod tests {
         let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, peer));
         create_test_path_with(peer_ip, Ipv4Addr::new(9, 9, 9, bgp_id), |path| {
             path.update_attrs(|attrs| {
-                attrs.as_path = vec![AsPathSegment {
+                attrs.as_path = thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![asn],
                 }];

@@ -414,15 +414,15 @@ impl OriginateRoute {
             aggregator: self
                 .aggregator
                 .map(|(asn, ip_addr)| Aggregator { asn, ip_addr }),
-            communities: self.communities.clone(),
-            extended_communities,
+            communities: self.communities.clone().into(),
+            extended_communities: extended_communities.into(),
             large_communities: self
                 .large_communities
                 .iter()
                 .map(|&(ga, ld1, ld2)| LargeCommunity::new(ga, ld1, ld2))
                 .collect(),
             originator_id: self.originator_id,
-            cluster_list: self.cluster_list.clone(),
+            cluster_list: self.cluster_list.clone().into(),
             ..PathAttrs::local(next_hop)
         };
         if let Some(name) = &self.tunnel_encap {
@@ -477,7 +477,7 @@ impl OriginateRoute {
             local_pref: attrs.local_pref,
             atomic_aggregate: attrs.atomic_aggregate,
             aggregator: attrs.aggregator.as_ref().map(|agg| (agg.asn, agg.ip_addr)),
-            communities: attrs.communities.clone(),
+            communities: attrs.communities.to_vec(),
             ext_communities: attrs
                 .extended_communities
                 .iter()
@@ -489,7 +489,7 @@ impl OriginateRoute {
                 .map(|lc| (lc.global_admin, lc.local_data_1, lc.local_data_2))
                 .collect(),
             originator_id: attrs.originator_id,
-            cluster_list: attrs.cluster_list.clone(),
+            cluster_list: attrs.cluster_list.to_vec(),
             tunnel_encap: None,
         })
     }
@@ -608,7 +608,7 @@ impl OriginateLsRoute {
             }
         };
         let attrs = PathAttrs {
-            ls_attr,
+            ls_attr: ls_attr.map(Box::new),
             ..PathAttrs::local(next_hop_addr(self.nexthop, self.link_local)?)
         };
         Ok((nlri, attrs))
@@ -845,6 +845,7 @@ mod tests {
     use crate::conf::bgp::TelemetryConfig;
     use crate::conf::language_bgp::ORIGINATE_LS_EXAMPLE;
     use std::net::Ipv4Addr;
+    use thin_vec::thin_vec;
     use AsPathSegmentType::{AsSequence, AsSet};
 
     fn seg(segment_type: AsPathSegmentType, asns: &[u32]) -> AsPathSegment {
@@ -888,7 +889,7 @@ mod tests {
         );
         let attrs = PathAttrs {
             origin: Origin::EGP,
-            as_path: vec![seg(AsSequence, &[65010, 65020]), seg(AsSet, &[65030])],
+            as_path: thin_vec![seg(AsSequence, &[65010, 65020]), seg(AsSet, &[65030])],
             local_pref: Some(200),
             med: Some(50),
             atomic_aggregate: true,
@@ -896,14 +897,14 @@ mod tests {
                 asn: 65001,
                 ip_addr: Ipv4Addr::new(1, 1, 1, 1),
             }),
-            communities: vec![65000 << 16 | 100, 0xFFFFFF01],
-            extended_communities: vec![
+            communities: thin_vec![65000 << 16 | 100, 0xFFFFFF01],
+            extended_communities: thin_vec![
                 parse_extended_community("rt:65000:1").unwrap(),
                 0x4304_0000_0000_0001,
             ],
-            large_communities: vec![LargeCommunity::new(65000, 1, 2)],
+            large_communities: thin_vec![LargeCommunity::new(65000, 1, 2)],
             originator_id: Some(Ipv4Addr::new(1, 1, 1, 1)),
-            cluster_list: vec![Ipv4Addr::new(2, 2, 2, 2), Ipv4Addr::new(3, 3, 3, 3)],
+            cluster_list: thin_vec![Ipv4Addr::new(2, 2, 2, 2), Ipv4Addr::new(3, 3, 3, 3)],
             ..PathAttrs::local(next_hop)
         };
         let local = PathAttrs::local(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)));
@@ -1027,9 +1028,9 @@ mod tests {
         // A name the config can't write is kept as a raw TLV.
         let name = "a\"b";
         let attrs = PathAttrs {
-            ls_attr: Some(build_ls_attr(vec![LsAttrTlv::Link(LinkAttrTlv::Name(
-                name.to_string(),
-            ))])),
+            ls_attr: Some(Box::new(build_ls_attr(vec![LsAttrTlv::Link(
+                LinkAttrTlv::Name(name.to_string()),
+            )]))),
             ..link_attrs.clone()
         };
         let entry = OriginateLsRoute::from_route(&link_nlri, &attrs).unwrap();
