@@ -59,19 +59,15 @@ impl Peer {
 
             let md5_key = self.config.read_md5_key();
             let ttl_min = self.config.ttl_min;
-            let if_index = match self
-                .config
-                .interface
-                .as_ref()
-                .map(|iface| crate::net::resolve_interface_index(iface))
-            {
-                Some(Ok(idx)) => Some(idx),
-                Some(Err(err)) => {
-                    error!(peer_ip = %self.addr, error = %err,
-                        "failed to resolve interface index");
-                    self.try_process_event(&FsmEvent::TcpConnectionFails).await;
-                    return false;
-                }
+            let if_index = match self.config.interface() {
+                Some(name) => match self.krib.interface(name).await {
+                    Some(interface) => Some(interface.index),
+                    None => {
+                        error!(peer_ip = %self.addr, interface = %name, "interface not found");
+                        self.try_process_event(&FsmEvent::TcpConnectionFails).await;
+                        return false;
+                    }
+                },
                 None => None,
             };
             let dial = create_and_bind_tcp_socket(
@@ -82,7 +78,7 @@ impl Peer {
                 if_index,
             );
             tokio::pin!(dial);
-            let connect_retry = sleep(Duration::from_secs(self.connect_retry_secs));
+            let connect_retry = sleep(Duration::from_secs(self.local_config.connect_retry_secs));
             tokio::pin!(connect_retry);
             loop {
                 tokio::select! {

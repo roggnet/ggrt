@@ -193,7 +193,7 @@ async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
         delta.extend(server.reapply_import_policy(*peer_ip, None));
     }
     if delta.has_changes() {
-        server.propagate_routes(delta).await;
+        server.apply_delta(delta).await;
     }
     for peer_ip in peer_ips {
         let families = server

@@ -16,7 +16,8 @@
 //! calls. No daemon or gRPC needed.
 //!
 //! Each protocol is a module behind a cargo feature of the same name. Today
-//! there is `bgp` (on by default). Shared by all protocols: `conf` (the
+//! there is `bgp` and `krib`, the layer between protocols and the kernel
+//! (both on by default). Shared by all protocols: `conf` (the
 //! `ggrt.conf` language and config model), `net` (address types, sockets) and
 //! `telemetry` (metric sinks).
 //!
@@ -40,6 +41,8 @@
 #[cfg(feature = "bgp")]
 pub mod bgp;
 pub mod conf;
+#[cfg(feature = "krib")]
+pub mod krib;
 pub mod net;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;

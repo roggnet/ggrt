@@ -25,8 +25,8 @@ use crate::bgp::wire::msg_update::{
 };
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
-    AddPathSend, AfiSafiConfig, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerConfig,
-    RpkiCacheConfig, TransportType,
+    AddPathSend, AfiSafiConfig, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerAddr,
+    PeerConfig, RpkiCacheConfig, TransportType,
 };
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -328,7 +328,7 @@ fn proto_to_peer_config(proto: Option<ProtoSessionConfig>) -> Result<PeerConfig,
 
     Ok(PeerConfig {
         name: String::new(),
-        addr: String::new(),
+        addr: None,
         port: cfg.port.map(|p| p as u16).unwrap_or(defaults.port),
         idle_hold_time_secs: cfg.idle_hold_time_secs.or(defaults.idle_hold_time_secs),
         damp_peer_oscillations: cfg
@@ -376,7 +376,6 @@ fn proto_to_peer_config(proto: Option<ProtoSessionConfig>) -> Result<PeerConfig,
             .unwrap_or(defaults.tunnel_encap_accept),
         tunnel_encap_send: cfg.tunnel_encap_send.unwrap_or(defaults.tunnel_encap_send),
         afi_safis: proto_to_afi_safis(&cfg.afi_safis)?,
-        interface: cfg.interface.or(defaults.interface.clone()),
         admin_down: defaults.admin_down,
     })
 }
@@ -508,7 +507,7 @@ fn peer_config_to_proto(config: &PeerConfig) -> ProtoSessionConfig {
         extended_next_hop: Some(config.extended_next_hop),
         tunnel_encap_accept: Some(config.tunnel_encap_accept),
         tunnel_encap_send: Some(config.tunnel_encap_send),
-        interface: config.interface.clone(),
+        interface: config.interface().map(String::from),
         afi_safis: config
             .afi_safis
             .iter()
@@ -734,9 +733,14 @@ impl BgpService for BgpGrpcService {
             }
         }
 
-        let addr = parse_peer_addr(&inner.addr).map_err(Status::invalid_argument)?;
+        let ip = parse_peer_addr(&inner.addr).map_err(Status::invalid_argument)?;
+        let interface = inner
+            .config
+            .as_ref()
+            .and_then(|config| config.interface.clone());
+        let addr = PeerAddr::new(ip, interface).map_err(Status::invalid_argument)?;
         let mut config = proto_to_peer_config(inner.config).map_err(Status::invalid_argument)?;
-        config.addr = addr.to_string();
+        config.addr = Some(addr.clone());
         config.name = inner.name;
         let (success, message) = reply(self.server.add_peer(config).await, || {
             format!("Peer {} added", addr)

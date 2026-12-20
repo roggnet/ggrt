@@ -132,13 +132,11 @@ impl Server {
         self.mgmt_tx.send(op).await.map_err(|_| Error::Stopped)
     }
 
-    /// Add a peer and start its session. `config.address` is the peer's IP.
+    /// Add a peer and start its session.
     pub async fn add_peer(&self, config: PeerConfig) -> Result<(), Error> {
         let addr = config
-            .addr
-            .parse::<IpAddr>()
-            .map_err(|_| Error::InvalidArgument(format!("invalid peer address {:?}", config.addr)))?
-            .to_canonical();
+            .ip()
+            .ok_or_else(|| Error::InvalidArgument("peer has no address".to_string()))?;
         self.call(|response| MgmtOp::AddPeer {
             addr,
             config,

@@ -39,7 +39,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-use crate::conf::bgp::{parse_peer_addr, Afi, Safi, TransportType};
+use crate::conf::bgp::{Afi, PeerAddr, Safi, TransportType};
 use crate::conf::language::{
     expect_open_brace, expect_word, finish_statement, lines, parse_err, parse_items, peek_kind,
     push_block, remove_stmts, set_stmt, skip_newlines, stmts, stmts_mut, take_word, write_block,
@@ -4199,7 +4199,7 @@ impl ValueKind {
             ValueKind::Asn => token.parse::<u32>().is_ok(),
             ValueKind::Ipv4 => token.parse::<std::net::Ipv4Addr>().is_ok(),
             ValueKind::IpAddr => token.parse::<std::net::IpAddr>().is_ok(),
-            ValueKind::PeerAddr => parse_peer_addr(token).is_ok(),
+            ValueKind::PeerAddr => token.parse::<PeerAddr>().is_ok(),
             ValueKind::AddrPort => token.parse::<std::net::SocketAddr>().is_ok(),
             ValueKind::Prefix => token.contains('/'),
             ValueKind::Afi => matches!(token, "ipv4" | "ipv6" | "ls"),

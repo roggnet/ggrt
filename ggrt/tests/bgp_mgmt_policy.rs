@@ -727,7 +727,7 @@ async fn test_set_policy_assignment() {
     let saved = conf
         .peers
         .iter()
-        .find(|peer| peer.addr == server2.addr.to_string())
+        .find(|peer| peer.ip() == Some(server2.addr))
         .expect("peer in saved config");
     let family = saved
         .afi_safis
@@ -832,7 +832,7 @@ async fn test_saved_names_load_back() {
     let peer = conf
         .peers
         .iter()
-        .find(|peer| peer.addr == server2.addr.to_string())
+        .find(|peer| peer.ip() == Some(server2.addr))
         .unwrap();
     assert_eq!(peer.afi_safis[0].import_policy, vec!["my policy"]);
 

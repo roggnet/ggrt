@@ -20,13 +20,16 @@ crates:
     - `server` - the server loop, config application, route propagation,
       management ops. `server/handle.rs` is the `Server` handle.
     - `policy`, `rpki` (RTR), `bmp`, `grpc`.
+  - `src/krib` - krib (`ggrt::krib`): routes from every protocol,
+    selection by admin distance, and kernel installs through a backend.
   - Shared by all protocols:
     - `src/conf` - the `ggrt.conf` config language: parser and BGP config
       model.
     - `src/net` - `IpNetwork`, the prefix trie (`prefix`) and per-OS
       socket code (`linux.rs` / `bsd.rs`).
     - `src/telemetry` - metric sinks (CloudWatch EMF, JSON, Prometheus).
-  - `src/bin/ggbgpd.rs` - the BGP daemon.
+  - `src/bin/ggrtd.rs` - the router: krib and every protocol.
+    `src/bin/ggbgpd.rs` - BGP and krib. Both run `src/bin/daemon`.
   - `tests/` - integration tests, one file per area, prefixed by protocol
     (`bgp_*.rs`). They run in-process servers and talk BGP to them. Shared
     helpers are in `tests/utils`.
@@ -36,7 +39,7 @@ crates:
 - `proto/bgp.proto` - the gRPC API, compiled by `ggrt/build.rs`.
 - `docker/` - Dockerfile and compose file.
 - `docs/` - user and developer docs, plain Markdown.
-- `design/` - designs for in-flight work, not published.
+- `spec/` - one design spec per feature, not published.
 - `systests/` - shell system tests against release binaries (`linux.sh`
   needs root).
 - `loadtests/` - load tests against a release `ggbgpd` (excluded from
@@ -48,25 +51,25 @@ no CLI flags. `ggsh` is the operator shell, e.g. `ggsh show bgp summary`.
 
 ## Direction
 
-- ggrt is a routing stack: several protocols and a rib in one repo.
+- ggrt is a routing stack: several protocols and krib in one repo.
 - BGP is the first protocol and the current focus.
-- More will follow: the rib (interfaces, selection, kernel installs),
+- More will follow: krib (interfaces, selection, kernel installs),
   OSPF, static and BFD.
 - `ggrt::conf`, `ggrt::net`, `ggrt::telemetry`, `ggsh` and `proto/` are
   shared by all protocols.
 - Each protocol is a module of the `ggrt` crate (`ggrt::bgp`, later
   `ggrt::ospf`). There is no crate per protocol.
-- One process: `ggrtd` runs the rib and every protocol with a `service`
-  block in `ggrt.conf`, as tasks. `ggbgpd` is BGP and the rib, for users
-  who run just BGP. See [design/rib.md](design/rib.md).
-- One release tarball and one Docker image (`roggnet/ggrt`) carry both
-  binaries.
+- One process: `ggrtd` runs krib and every protocol with a `service`
+  block in `ggrt.conf`, as tasks. `ggbgpd` is BGP and krib, for users
+  who run just BGP. See [spec/krib.md](spec/krib.md).
+- One release tarball carries both binaries. Two Docker images:
+  `roggnet/ggrt` runs `ggrtd`, `roggnet/ggbgpd` runs `ggbgpd`.
 
 ## Docs
 
 - [docs/architecture.md](docs/architecture.md) - BGP internals: server and
   peer tasks, FSM, collisions, RIB and ADD-PATH, BMP, telemetry, and the
-  rib.
+  krib.
 - [docs/testing.md](docs/testing.md) - how to write tests, test helpers,
   `FakePeer`.
 - [docs/contributing.md](docs/contributing.md) - dev setup, building and
@@ -74,9 +77,14 @@ no CLI flags. `ggsh` is the operator shell, e.g. `ggsh show bgp summary`.
 - User docs: [docs/configuration.md](docs/configuration.md),
   [docs/policy.md](docs/policy.md), [docs/cli-reference.md](docs/cli-reference.md),
   [docs/metrics.md](docs/metrics.md), [docs/library.md](docs/library.md).
+- Specs in `spec/`, one per feature: what it does today, then its future
+  work. [spec/krib.md](spec/krib.md) - krib: kernel installs, interfaces,
+  the rib, and the plan for next hop resolution and tracking.
 
 Read the relevant one before changing that area. Update it when you change
-behavior it describes. In `docs/`, write what a human would write: short,
+behavior it describes. Before working on a feature with a spec, read it;
+when you build something from its future work, move it up into what the
+feature does today. In `docs/`, write what a human would write: short,
 plain, and without every detail. Readers care about behavior, not code:
 don't name source files, functions or types, and don't describe how the
 code works or what a file contains. Pointing at examples and test helpers

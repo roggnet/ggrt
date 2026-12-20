@@ -45,6 +45,7 @@ use crate::conf::bgp::{
 use crate::conf::fs::read_service_block;
 use crate::conf::language::parse;
 use crate::conf::language_bgp::BgpServiceBody;
+use crate::krib::{self, InterfaceName, KribClient, RouteProtocol, RunMode, SystemKernel};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::apply_gtsm;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -53,7 +54,7 @@ use crate::net::apply_tcp_md5;
 use crate::net::remove_tcp_md5;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::set_ttl_max;
-use crate::net::{create_tcp_listener, resolve_interface_index, IpNetwork};
+use crate::net::{create_tcp_listener, IpNetwork};
 use crate::telemetry::Telemetry;
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
@@ -243,12 +244,20 @@ pub struct ConnectionInfo {
     pub local_addr: IpAddr,
     pub local_port: u16,
     pub remote_port: u16,
-    /// Our addresses for NEXT_HOP, one per family. The family the session
-    /// isn't in comes from the same interface.
-    pub local_ipv4: Option<Ipv4Addr>,
-    pub local_ipv6: Option<Ipv6Addr>,
-    /// Link-local IPv6 address of the local interface (for 32-byte next-hop encoding)
-    pub local_link_local: Option<Ipv6Addr>,
+    /// The interface the session runs on.
+    pub interface: Option<InterfaceName>,
+    pub next_hops: LocalNextHops,
+}
+
+/// Our addresses for NEXT_HOP on a session. The family the session isn't
+/// in comes from the session's interface.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LocalNextHops {
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+    /// Link-local address of the session's interface, for the 32-byte
+    /// IPv6 next hop. Only for a peer on a named interface.
+    pub link_local: Option<Ipv6Addr>,
 }
 
 /// Session state reported by the peer task.
@@ -570,6 +579,8 @@ pub struct BgpServer {
     pub telemetry: Telemetry,
     /// Prometheus scrape listener: bound address and its task.
     pub(crate) prometheus_listener: Option<(SocketAddr, JoinHandle<()>)>,
+    /// Interfaces come from krib, and best routes go to it.
+    krib: KribClient,
 }
 
 /// The `service` block this daemon owns in ggrt.conf.
@@ -645,12 +656,19 @@ impl BgpServer {
             config_path: None,
             telemetry,
             prometheus_listener: None,
+            krib: KribClient::disconnected(),
         })
     }
 
     /// A handle for managing this server once it runs.
     pub fn handle(&self) -> Server {
         Server::new(self.mgmt_tx.clone())
+    }
+
+    /// Uses this krib. Without one, the server starts its own, which
+    /// installs no routes.
+    pub fn set_krib(&mut self, krib: KribClient) {
+        self.krib = krib;
     }
 
     /// Resolve policies for a peer: user-configured first, then session-type fallback.
@@ -682,7 +700,7 @@ impl BgpServer {
 
     /// Check if a peer should be accepted (must be pre-configured). A
     /// link-local address names a peer only on the peer's interface.
-    fn should_accept_peer(&self, remote: SocketAddr) -> bool {
+    async fn should_accept_peer(&self, remote: SocketAddr) -> bool {
         if !self.peers.contains_key(&remote.ip()) {
             return false;
         }
@@ -692,17 +710,17 @@ impl BgpServer {
         if !remote_v6.ip().is_unicast_link_local() {
             return true;
         }
-        let Some(interface) = self
+        let Some(name) = self
             .config
             .find_peer(remote.ip())
-            .and_then(|cfg| cfg.interface.as_deref())
+            .and_then(|cfg| cfg.interface())
         else {
             return true;
         };
-        match resolve_interface_index(interface) {
-            Ok(if_index) => if_index == remote_v6.scope_id(),
-            Err(e) => {
-                warn!(peer = %remote, interface, error = %e, "failed to resolve peer interface");
+        match self.krib.interface(name).await {
+            Some(interface) => interface.index == remote_v6.scope_id(),
+            None => {
+                warn!(peer = %remote, interface = %name, "peer interface not found");
                 false
             }
         }
@@ -713,7 +731,7 @@ impl BgpServer {
         let fd = listener.as_raw_fd();
         self.listener_fd = Some(fd);
         for peer_cfg in &self.config.peers {
-            let Ok(addr) = peer_cfg.socket_addr() else {
+            let Some(addr) = peer_cfg.socket_addr() else {
                 continue;
             };
             if let Some(key) = peer_cfg.read_md5_key() {
@@ -768,6 +786,13 @@ impl BgpServer {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         self.setup_listener_tcp_md5(&listener);
 
+        if !self.krib.is_connected() {
+            let krib_error = |e: krib::KernelError| Error::Internal(format!("krib: {}", e));
+            let kernel = SystemKernel::new().map_err(krib_error)?;
+            self.krib = krib::start(kernel, RunMode::InterfacesOnly)
+                .await
+                .map_err(krib_error)?;
+        }
         self.init_configured_peers();
         self.init_configured_bmp_servers();
         self.init_configured_rpki_caches();
@@ -823,6 +848,7 @@ impl BgpServer {
     /// stop BMP, RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
+        self.krib.remove_protocol(RouteProtocol::Bgp);
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
         for peer_tx in &peer_txs {
             let _ = peer_tx.send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown));
@@ -852,8 +878,8 @@ impl BgpServer {
     fn init_configured_peers(&mut self) {
         let peer_specs: Vec<PeerConfig> = self.config.peers.clone();
         for peer_cfg in peer_specs {
-            let Ok(peer_addr) = peer_cfg.socket_addr() else {
-                error!(addr = %peer_cfg.addr, "invalid peer address in config");
+            let Some(peer_addr) = peer_cfg.socket_addr() else {
+                error!(peer = %peer_cfg.name, "peer has no address in config");
                 continue;
             };
             let peer_ip = peer_addr.ip();
@@ -1175,7 +1201,7 @@ impl BgpServer {
                 continue;
             }
             let delta = self.rib.remove_local_route(key);
-            self.propagate_routes(delta).await;
+            self.apply_delta(delta).await;
             info!(?key, "withdrew configured originate");
         }
 
@@ -1185,7 +1211,7 @@ impl BgpServer {
             }
             match self.rib.add_local_route(key.clone(), attrs) {
                 Ok(delta) => {
-                    self.propagate_routes(delta).await;
+                    self.apply_delta(delta).await;
                     info!(?key, "originated configured route");
                 }
                 Err(err) => warn!(?key, ?err, "loc-rib rejected configured originate"),
@@ -1220,6 +1246,7 @@ impl BgpServer {
             hold_time: self.config.hold_time_secs,
             cluster_id: self.config.cluster_id(),
             llgr,
+            connect_retry_secs: self.config.connect_retry_secs,
         };
         let peer = Peer::new(
             addr.ip(),
@@ -1228,7 +1255,7 @@ impl BgpServer {
             self.op_tx.clone(),
             local_config,
             config,
-            self.config.connect_retry_secs,
+            self.krib.clone(),
         );
 
         tokio::spawn(async move {
@@ -1303,7 +1330,7 @@ impl BgpServer {
         peer_info.rr_stale_timers.cancel_all();
         self.rib.clear_adj_out(peer_ip);
         let delta = self.rib.remove_peer(peer_ip);
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
 
         info!(%peer_ip, "peer removed");
     }
@@ -1326,7 +1353,7 @@ impl BgpServer {
 
         info!(peer = %remote, "new peer connection");
 
-        if !self.should_accept_peer(remote) {
+        if !self.should_accept_peer(remote).await {
             info!(peer = %remote, "rejecting unconfigured peer");
             Self::send_rejection(stream);
             return;
@@ -1404,14 +1431,11 @@ mod tests {
     use super::*;
     use crate::bgp::policy::{Policy, DEFAULT_DENY_ALL, DEFAULT_PERMIT_ALL};
     use crate::bgp::wire::multiprotocol::{Afi, Safi};
+    use crate::conf::bgp::PeerAddr;
     use crate::conf::testutil::TempDir;
+    use crate::krib::{InterfaceInfo, MemoryKernel};
     use std::fs;
     use std::net::{Ipv4Addr, SocketAddrV6};
-
-    #[cfg(target_os = "linux")]
-    const LOOPBACK: &str = "lo";
-    #[cfg(not(target_os = "linux"))]
-    const LOOPBACK: &str = "lo0";
 
     async fn add_local_route(server: &mut BgpServer, prefix: &str) {
         let prefix = IpNetwork::from_str(prefix).unwrap();
@@ -1420,7 +1444,7 @@ mod tests {
             .rib
             .add_local_route(RouteKey::Prefix(prefix), PathAttrs::local(next_hop))
             .unwrap();
-        server.propagate_routes(delta).await;
+        server.apply_delta(delta).await;
     }
 
     fn peer_info() -> PeerInfo {
@@ -1450,7 +1474,7 @@ mod tests {
 
         let mut bad_peer = valid.clone();
         bad_peer.peers.push(PeerConfig {
-            addr: "10.0.0.1".to_string(),
+            addr: Some(Ipv4Addr::new(10, 0, 0, 1).into()),
             rr_client: true,
             rs_client: true,
             ..Default::default()
@@ -1477,17 +1501,69 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_should_accept_peer() {
-        let lo_index = resolve_interface_index(LOOPBACK).unwrap();
+    #[tokio::test]
+    async fn test_session_next_hops_come_from_peer_interface() {
+        // eth0.10 and eth0.20 share eth0's MAC, so their link-local address.
+        let vlan = |index, name: &str, v4: &str| InterfaceInfo {
+            index,
+            name: name.to_string(),
+            addrs: vec!["fe80::1".parse().unwrap(), v4.parse().unwrap()],
+            up: true,
+        };
+        let kernel = MemoryKernel::new();
+        kernel.set_interfaces(vec![
+            vlan(3, "eth0.10", "10.0.10.1"),
+            vlan(4, "eth0.20", "10.0.20.1"),
+        ]);
+        let krib = krib::start(kernel, RunMode::InterfacesOnly).await.unwrap();
+
+        let cases = [
+            ("fe80::2%eth0.10", "10.0.10.1"),
+            ("fe80::2%eth0.20", "10.0.20.1"),
+        ];
+        for (peer, expected) in cases {
+            let (mut server, _dir) = make_server();
+            server.set_krib(krib.clone());
+            let addr: PeerAddr = peer.parse().unwrap();
+            let peer_ip = addr.ip();
+            server
+                .config
+                .insert_peer(PeerConfig::new(addr, 65001))
+                .unwrap();
+            let local_addr = "fe80::1".parse().unwrap();
+            let interface = server.find_session_interface(peer_ip, local_addr).await;
+            let next_hops = server.session_next_hops(peer_ip, local_addr, interface.as_ref());
+            assert_eq!(
+                next_hops,
+                LocalNextHops {
+                    ipv4: Some(expected.parse().unwrap()),
+                    ipv6: Some("fe80::1".parse().unwrap()),
+                    link_local: Some("fe80::1".parse().unwrap()),
+                },
+                "{}",
+                peer
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_should_accept_peer() {
+        let kernel = MemoryKernel::new();
+        kernel.set_interfaces(vec![InterfaceInfo {
+            index: 2,
+            name: "eth0".to_string(),
+            addrs: vec![],
+            up: true,
+        }]);
+        let krib = krib::start(kernel, RunMode::InterfacesOnly).await.unwrap();
+        let eth0_index = 2;
         let ll_v6: Ipv6Addr = "fe80::1".parse().unwrap();
-        let link_local = IpAddr::V6(ll_v6);
         let v4: IpAddr = "10.0.0.1".parse().unwrap();
         let ll_from = |scope_id| SocketAddr::V6(SocketAddrV6::new(ll_v6, 179, 0, scope_id));
 
         struct TestCase {
             desc: &'static str,
-            configured: Option<(IpAddr, Option<&'static str>)>,
+            configured: Option<&'static str>,
             remote: SocketAddr,
             expected: bool,
         }
@@ -1500,46 +1576,43 @@ mod tests {
             },
             TestCase {
                 desc: "configured peer",
-                configured: Some((v4, None)),
+                configured: Some("10.0.0.1"),
                 remote: SocketAddr::new(v4, 179),
                 expected: true,
             },
             TestCase {
                 desc: "link-local peer on its interface",
-                configured: Some((link_local, Some(LOOPBACK))),
-                remote: ll_from(lo_index),
+                configured: Some("fe80::1%eth0"),
+                remote: ll_from(eth0_index),
                 expected: true,
             },
             TestCase {
                 desc: "link-local peer address on another interface",
-                configured: Some((link_local, Some(LOOPBACK))),
-                remote: ll_from(lo_index + 1000),
+                configured: Some("fe80::1%eth0"),
+                remote: ll_from(eth0_index + 1),
                 expected: false,
             },
             TestCase {
                 desc: "link-local peer whose interface is gone",
-                configured: Some((link_local, Some("nonexistent_iface_xyz"))),
-                remote: ll_from(lo_index),
+                configured: Some("fe80::1%eth1"),
+                remote: ll_from(eth0_index),
                 expected: false,
-            },
-            TestCase {
-                desc: "link-local peer without an interface",
-                configured: Some((link_local, None)),
-                remote: ll_from(lo_index),
-                expected: true,
             },
         ];
 
         for tc in cases {
             let (mut server, _dir) = make_server();
-            if let Some((addr, interface)) = tc.configured {
-                let mut cfg = PeerConfig::new(addr, 65001);
-                cfg.interface = interface.map(String::from);
-                server.config.insert_peer(cfg).unwrap();
-                server.peers.insert(addr, peer_info());
+            server.set_krib(krib.clone());
+            if let Some(addr) = tc.configured {
+                let addr: PeerAddr = addr.parse().unwrap();
+                server.peers.insert(addr.ip(), peer_info());
+                server
+                    .config
+                    .insert_peer(PeerConfig::new(addr, 65001))
+                    .unwrap();
             }
             assert_eq!(
-                server.should_accept_peer(tc.remote),
+                server.should_accept_peer(tc.remote).await,
                 tc.expected,
                 "{}",
                 tc.desc
@@ -1607,7 +1680,7 @@ mod tests {
         let mut config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         config.peers.push(PeerConfig {
-            addr: peer_ip.to_string(),
+            addr: Some("10.0.0.1".parse().unwrap()),
             ..Default::default()
         });
         let mut server = BgpServer::from_config(config).unwrap();

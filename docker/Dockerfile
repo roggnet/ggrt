@@ -1,4 +1,4 @@
-FROM busybox:musl
+FROM busybox:musl AS base
 
 ARG TARGETPLATFORM
 ARG VERSION
@@ -25,6 +25,13 @@ RUN case "$TARGETPLATFORM" in \
 
 WORKDIR /root
 
+EXPOSE 179
+
+# roggnet/ggbgpd: BGP and krib.
+FROM base AS ggbgpd
+RUN rm /usr/bin/ggrtd
 CMD ["ggbgpd"]
 
-EXPOSE 179
+# roggnet/ggrt: krib and every protocol in ggrt.conf.
+FROM base AS ggrt
+CMD ["ggrtd"]

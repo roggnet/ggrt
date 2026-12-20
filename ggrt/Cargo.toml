@@ -4,8 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["bgp", "jemalloc"]
+default = ["bgp", "jemalloc", "krib"]
 bgp = [
+    "krib",
     "telemetry",
     "dep:clap",
     "dep:prost",
@@ -18,15 +19,21 @@ bgp = [
 ]
 # jemalloc as ggbgpd's allocator. It returns freed memory to the OS.
 jemalloc = ["dep:tikv-jemallocator"]
+krib = []
 telemetry = ["dep:chrono", "dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 
 [[bin]]
 name = "ggbgpd"
 path = "src/bin/ggbgpd.rs"
-required-features = ["bgp", "jemalloc"]
+required-features = ["bgp", "jemalloc", "krib"]
+
+[[bin]]
+name = "ggrtd"
+path = "src/bin/ggrtd.rs"
+required-features = ["bgp", "jemalloc", "krib"]
 
 [dependencies]
-libc = "0.2"
+libc = "0.2.191"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

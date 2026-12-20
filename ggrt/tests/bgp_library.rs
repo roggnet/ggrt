@@ -58,7 +58,7 @@ async fn test_peer_and_announce() {
         bgp.add_peer(PeerConfig {
             port,
             local_addr: Some(IpAddr::V4(local_ip)),
-            ..PeerConfig::new(IpAddr::V4(peer_ip), asn)
+            ..PeerConfig::new(peer_ip.into(), asn)
         })
         .await
         .unwrap();
