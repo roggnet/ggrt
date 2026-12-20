@@ -17,6 +17,7 @@ pub mod bgpls_attr;
 pub mod bgpls_nlri;
 pub mod byte_reader;
 pub mod community;
+pub mod evpn_nlri;
 pub mod ext_community;
 pub mod large_community;
 pub mod msg;
@@ -29,6 +30,7 @@ pub mod msg_update;
 mod msg_update_codec;
 pub mod msg_update_types;
 pub mod multiprotocol;
+pub mod route_distinguisher;
 pub mod tunnel_encap;
 pub mod utils;
 

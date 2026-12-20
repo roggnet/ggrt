@@ -13,7 +13,7 @@ crates:
   - `src/bgp` - BGP (`ggrt::bgp`). `mod.rs` re-exports the `Server` handle,
     configs and route types for library users.
     - `wire` - wire format: OPEN/UPDATE/NOTIFICATION/ROUTE-REFRESH codecs,
-      communities, multiprotocol, BGP-LS.
+      communities, multiprotocol, BGP-LS, EVPN.
     - `peer` - per-peer FSM, one file per state (`state_*.rs`).
     - `table` - BGP's route tables: Adj-RIB-In / Loc-RIB / Adj-RIB-Out,
       path IDs (ADD-PATH), stale paths (graceful restart / LLGR).
