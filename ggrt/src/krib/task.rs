@@ -226,12 +226,13 @@ impl<B: Kernel> KribTask<B> {
 
         let routes: Vec<KernelRoute> = adds.iter().map(|(route, _)| route.clone()).collect();
         let results = self.kernel.add_routes(metric, &routes).await;
+        let mut failed_installs = FailedInstalls::default();
         for ((route, replaces), result) in adds.into_iter().zip(results) {
             let prefix = route.prefix;
             match result {
                 Ok(()) => self.rib.set_fib_state(&prefix, FibState::Installed(route)),
                 Err(err) => {
-                    log_install_error(&route, &err);
+                    failed_installs.add(&route, &err);
                     // A failed replace leaves the old route in the kernel.
                     let failed = FibState::Failed(route, err);
                     if replaces {
@@ -242,6 +243,7 @@ impl<B: Kernel> KribTask<B> {
                 }
             }
         }
+        failed_installs.log();
         self.delete(deletes).await;
     }
 
@@ -296,17 +298,38 @@ fn resolve(route: &ProtocolRoute, interfaces: &[InterfaceInfo]) -> Option<Kernel
     })
 }
 
-fn log_install_error(route: &KernelRoute, err: &KernelError) {
-    match err {
-        KernelError::Unreachable | KernelError::Exists => {
-            debug!(prefix = %route.prefix, %err, "failed to install route")
+/// Failed installs of one write: per error, how many and the first route.
+#[derive(Debug, Default, PartialEq)]
+struct FailedInstalls(Vec<(KernelError, usize, KernelRoute)>);
+
+impl FailedInstalls {
+    fn add(&mut self, route: &KernelRoute, err: &KernelError) {
+        match self.0.iter_mut().find(|(seen, ..)| seen == err) {
+            Some((_, count, _)) => *count += 1,
+            None => self.0.push((err.clone(), 1, route.clone())),
         }
-        KernelError::Permission => error!(
-            prefix = %route.prefix,
-            %err,
-            "failed to install route; installing routes needs CAP_NET_ADMIN or root"
-        ),
-        _ => warn!(prefix = %route.prefix, %err, "failed to install route"),
+    }
+
+    /// One line per error, so a dead next hop under a full table doesn't
+    /// log every route.
+    fn log(&self) {
+        for (err, count, route) in &self.0 {
+            match err {
+                KernelError::Permission => error!(
+                    count,
+                    prefix = %route.prefix,
+                    %err,
+                    "failed to install routes; installing routes needs CAP_NET_ADMIN or root"
+                ),
+                _ => warn!(
+                    count,
+                    prefix = %route.prefix,
+                    gateway = %route.gateway,
+                    %err,
+                    "failed to install routes"
+                ),
+            }
+        }
     }
 }
 
@@ -368,6 +391,26 @@ mod tests {
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
             up: true,
         }
+    }
+
+    #[test]
+    fn test_failed_installs() {
+        let routes = [
+            installed("10.0.0.0/24", "192.0.2.1"),
+            installed("10.0.1.0/24", "192.0.2.1"),
+            installed("10.0.2.0/24", "192.0.2.2"),
+        ];
+        let mut failed = FailedInstalls::default();
+        failed.add(&routes[0], &KernelError::Unreachable);
+        failed.add(&routes[1], &KernelError::Exists);
+        failed.add(&routes[2], &KernelError::Unreachable);
+        assert_eq!(
+            failed,
+            FailedInstalls(vec![
+                (KernelError::Unreachable, 2, routes[0].clone()),
+                (KernelError::Exists, 1, routes[1].clone()),
+            ])
+        );
     }
 
     #[tokio::test]
