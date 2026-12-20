@@ -35,6 +35,7 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::conf::language_bgp::{self, BgpServiceBody};
+use crate::conf::language_krib::{self, KribServiceBody};
 
 /// Root of the parsed config file.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -46,6 +47,7 @@ pub struct Root {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Service {
     Bgp(BgpServiceBody),
+    Krib(KribServiceBody),
 }
 
 /// What a line of a block holds: statements, `#` comments and the ends of
@@ -60,18 +62,26 @@ pub enum Item<T> {
 impl Root {
     /// The `service bgp` block.
     pub fn bgp(&self) -> Option<&BgpServiceBody> {
-        stmts(&self.items).next().map(|service| match service {
-            Service::Bgp(body) => body,
+        stmts(&self.items).find_map(|service| match service {
+            Service::Bgp(body) => Some(body),
+            _ => None,
         })
     }
 
     /// The `service bgp` block, to change in place.
     pub fn bgp_mut(&mut self) -> Option<&mut BgpServiceBody> {
-        stmts_mut(&mut self.items)
-            .next()
-            .map(|service| match service {
-                Service::Bgp(body) => body,
-            })
+        stmts_mut(&mut self.items).find_map(|service| match service {
+            Service::Bgp(body) => Some(body),
+            _ => None,
+        })
+    }
+
+    /// The `service krib` block.
+    pub fn krib(&self) -> Option<&KribServiceBody> {
+        stmts(&self.items).find_map(|service| match service {
+            Service::Krib(body) => Some(body),
+            _ => None,
+        })
     }
 }
 
@@ -79,6 +89,7 @@ impl fmt::Display for Service {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Service::Bgp(body) => write!(f, "{}", body),
+            Service::Krib(body) => write!(f, "{}", body),
         }
     }
 }
@@ -667,6 +678,10 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
             "bgp" => {
                 let body = language_bgp::parse_bgp_body(tokens, pos)?;
                 root.items.push(Item::Stmt(Service::Bgp(body)));
+            }
+            "krib" => {
+                let body = language_krib::parse_krib_body(tokens, pos)?;
+                root.items.push(Item::Stmt(Service::Krib(body)));
             }
             other => {
                 return Err(parse_err(line, format!("unknown service '{}'", other)));

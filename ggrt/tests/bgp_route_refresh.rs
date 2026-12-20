@@ -71,7 +71,7 @@ async fn start_gr_server() -> TestServer {
     let mut config = test_config(65001, 1);
     config
         .insert_peer(ConfPeerConfig {
-            addr: "127.0.0.2".to_string(),
+            addr: Some("127.0.0.2".parse().unwrap()),
             passive_mode: true,
             idle_hold_time_secs: Some(0),
             ..Default::default()
@@ -315,7 +315,7 @@ async fn test_eorr_after_mrai_queued_updates() {
     let mut config = test_config(65001, 1);
     config
         .insert_peer(ConfPeerConfig {
-            addr: "127.0.0.2".to_string(),
+            addr: Some("127.0.0.2".parse().unwrap()),
             passive_mode: true,
             min_route_advertisement_interval_secs: Some(2),
             ..Default::default()

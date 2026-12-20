@@ -143,13 +143,24 @@ jobs:
           cp release/$VERSION/ggrt-$VERSION-armv7-linux.tar.gz /tmp/docker-build/
           cp release/$VERSION/ggrt-$VERSION-i686-linux.tar.gz /tmp/docker-build/
 
-      - name: Build and push Docker image
+      - name: Build and push roggnet/ggrt
         uses: docker/build-push-action@v6
         with:
           context: /tmp/docker-build
+          target: ggrt
           push: true
           platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386
           tags: ${{ env.IS_NIGHTLY == 'true' && format('roggnet/ggrt:{0}', env.VERSION) || format('roggnet/ggrt:{0},roggnet/ggrt:latest', env.VERSION) }}
+          build-args: VERSION=${{ env.VERSION }}
+
+      - name: Build and push roggnet/ggbgpd
+        uses: docker/build-push-action@v6
+        with:
+          context: /tmp/docker-build
+          target: ggbgpd
+          push: true
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386
+          tags: ${{ env.IS_NIGHTLY == 'true' && format('roggnet/ggbgpd:{0}', env.VERSION) || format('roggnet/ggbgpd:{0},roggnet/ggbgpd:latest', env.VERSION) }}
           build-args: VERSION=${{ env.VERSION }}
 
       - name: Delete previous nightly release

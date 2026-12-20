@@ -35,7 +35,7 @@ use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::{Error as ApiError, Table};
 use ggrt::conf::bgp::{
     AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
-    MaxPrefixSetting, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
+    MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
 };
 use ggrt::conf::fs::prev_path_for;
 use ggrt::conf::language::{lines, Root, Service};
@@ -128,10 +128,9 @@ async fn test_add_peer_success() {
     )
     .await;
 
-    let peer_addr = server2.addr.to_string();
     let conf = server1.read_conf();
     assert!(
-        conf.peers.iter().any(|p| p.addr == peer_addr),
+        conf.peers.iter().any(|p| p.ip() == Some(server2.addr)),
         "AddPeer saves the peer to ggrt.conf; got {:?}",
         conf.peers.iter().map(|p| &p.addr).collect::<Vec<_>>()
     );
@@ -165,7 +164,7 @@ async fn test_bgp_handle() {
     let peer_ip = server2.addr;
     let peer_config = ConfPeerConfig {
         port: server2.bgp_port,
-        ..ConfPeerConfig::new(peer_ip, 65002)
+        ..ConfPeerConfig::new(PeerAddr::new(peer_ip, None).unwrap(), 65002)
     };
 
     bgp.add_peer(peer_config.clone()).await.unwrap();
@@ -188,12 +187,12 @@ async fn test_bgp_handle() {
         ),
         (
             bgp.add_peer(ConfPeerConfig::default()).await.unwrap_err(),
-            ApiError::InvalidArgument("invalid peer address \"\"".into()),
+            ApiError::InvalidArgument("peer has no address".into()),
         ),
         (
             bgp.add_peer(ConfPeerConfig {
                 afi_safis: vec![AfiSafiConfig::new(Afi::Ipv4, Safi::Multicast)],
-                ..ConfPeerConfig::new(unknown, 65003)
+                ..ConfPeerConfig::new(PeerAddr::new(unknown, None).unwrap(), 65003)
             })
             .await
             .unwrap_err(),
@@ -202,7 +201,7 @@ async fn test_bgp_handle() {
         (
             bgp.add_peer(ConfPeerConfig {
                 name: peer_ip.to_string(),
-                ..ConfPeerConfig::new(unknown, 65003)
+                ..ConfPeerConfig::new(PeerAddr::new(unknown, None).unwrap(), 65003)
             })
             .await
             .unwrap_err(),
@@ -241,7 +240,7 @@ async fn test_start_and_shutdown() {
         let fake_ip: IpAddr = "127.0.0.2".parse().unwrap();
         bgp.add_peer(ConfPeerConfig {
             port: fake.port(),
-            ..ConfPeerConfig::new(fake_ip, 65002)
+            ..ConfPeerConfig::new(PeerAddr::new(fake_ip, None).unwrap(), 65002)
         })
         .await
         .unwrap();
@@ -302,13 +301,12 @@ async fn test_remove_peer_not_found() {
 #[tokio::test]
 async fn test_remove_peer_success() {
     let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
-    let peer_addr = server2.addr.to_string();
 
     let peers = server1.client.get_peers().await.unwrap();
     assert_eq!(peers.len(), 1);
     let conf = server1.read_conf();
     assert!(
-        conf.peers.iter().any(|p| p.addr == peer_addr),
+        conf.peers.iter().any(|p| p.ip() == Some(server2.addr)),
         "ggrt.conf contains the added peer"
     );
 
@@ -317,7 +315,7 @@ async fn test_remove_peer_success() {
     assert_eq!(peers.len(), 0);
     let conf = server1.read_conf();
     assert!(
-        !conf.peers.iter().any(|p| p.addr == peer_addr),
+        !conf.peers.iter().any(|p| p.ip() == Some(server2.addr)),
         "RemovePeer removes the peer from ggrt.conf"
     );
 }
@@ -643,7 +641,7 @@ async fn test_disable_enable_peer() {
     let saved = conf
         .peers
         .iter()
-        .find(|p| p.addr == server2.addr.to_string())
+        .find(|p| p.ip() == Some(server2.addr))
         .expect("peer in saved config");
     assert!(saved.admin_down, "ggrt.conf must record admin_down = true");
 
@@ -683,7 +681,7 @@ async fn test_disable_enable_peer() {
     let saved = conf
         .peers
         .iter()
-        .find(|p| p.addr == server2.addr.to_string())
+        .find(|p| p.ip() == Some(server2.addr))
         .expect("peer in saved config");
     assert!(
         !saved.admin_down,
@@ -1066,7 +1064,7 @@ async fn test_get_config() {
     assert_eq!(reparsed.hold_time_secs, 90);
     assert_eq!(reparsed.peers.len(), 1);
     let saved = reparsed.peers.first().unwrap();
-    assert_eq!(saved.addr, "10.0.0.5");
+    assert_eq!(saved.addr, Some(Ipv4Addr::new(10, 0, 0, 5).into()));
     assert_eq!(saved.asn, Some(65099));
 }
 
@@ -1300,24 +1298,38 @@ async fn test_peer_asn_api_fallback() {
 }
 
 #[tokio::test]
-async fn test_add_peer_invalid_ttl_min() {
+async fn test_add_peer_rejects_invalid_config() {
     let server = start_test_server(test_config(65001, 1)).await;
-    for ttl in [0u32, 256, 1000] {
-        let result = server
-            .client
-            .add_peer(
-                "127.0.0.2".to_string(),
-                Some(SessionConfig {
-                    ttl_min: Some(ttl),
-                    ..Default::default()
-                }),
-            )
-            .await;
-        assert!(result.is_err(), "ttl_min={ttl} should be rejected");
+    let ttl_min = |ttl| SessionConfig {
+        ttl_min: Some(ttl),
+        ..Default::default()
+    };
+    let interface = |name: &str| SessionConfig {
+        interface: Some(name.to_string()),
+        ..Default::default()
+    };
+    let cases = [
+        ("ttl_min 0", "127.0.0.2", ttl_min(0)),
+        ("ttl_min 256", "127.0.0.2", ttl_min(256)),
+        ("ttl_min 1000", "127.0.0.2", ttl_min(1000)),
+        (
+            "link-local without interface",
+            "fe80::2",
+            SessionConfig::default(),
+        ),
+        (
+            "interface on a global address",
+            "127.0.0.2",
+            interface("eth0"),
+        ),
+    ];
+    for (name, addr, config) in cases {
+        let result = server.client.add_peer(addr.to_string(), Some(config)).await;
         assert_eq!(
-            result.unwrap_err().code(),
-            tonic::Code::InvalidArgument,
-            "ttl_min={ttl}"
+            result.map_err(|status| status.code()),
+            Err(tonic::Code::InvalidArgument),
+            "{}",
+            name
         );
     }
 }
@@ -2338,7 +2350,7 @@ async fn test_ggsh_set_then_commit_persists() {
     assert_eq!(after.peers.len(), 1, "peer added");
     let added = after.peers.first().unwrap();
     assert_eq!(added.name, "peer1");
-    assert_eq!(added.addr, "10.0.0.1");
+    assert_eq!(added.addr, Some(Ipv4Addr::new(10, 0, 0, 1).into()));
     assert_eq!(added.asn, Some(65002));
     assert!(added.next_hop_self);
 

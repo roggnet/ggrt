@@ -3,14 +3,14 @@ title: Architecture
 weight: 13
 ---
 
-How ggrt works inside: BGP and the rib. For the repository layout, see
+How ggrt works inside: BGP and krib. For the repository layout, see
 [AGENTS.md](../AGENTS.md).
 
 ## The big picture
 
 A daemon is one process: a set of tasks that send each other messages
-over channels. `ggrtd` runs the rib and every protocol with a `service`
-block in `ggrt.conf`. `ggbgpd` runs BGP and the rib, for anyone running
+over channels. `ggrtd` runs krib and every protocol with a `service`
+block in `ggrt.conf`. `ggbgpd` runs BGP and krib, for anyone running
 just BGP. Both read the same `ggrt.conf` and serve the same gRPC API to
 ggsh.
 
@@ -19,7 +19,7 @@ ggsh.
           |
           v
    +-----------+  best routes   +-----------+
-   |    BGP    |--------------->|    rib    |---> kernel
+   |    BGP    |--------------->|   krib    |---> kernel
    |   tasks   |<---------------|   task    |<--- kernel events
    +-----------+  interfaces,   +-----------+
                   next hops
@@ -27,8 +27,8 @@ ggsh.
 
 - **BGP** runs sessions, applies policy and picks its best paths. It
   never touches the kernel.
-- **The rib** follows the kernel's links and addresses, picks a route per
-  prefix across protocols, and installs it. See [The rib](#the-rib).
+- **krib** follows the kernel's links and addresses, picks a route per
+  prefix across protocols, and installs it. See [krib](#krib).
 
 Inside BGP:
 
@@ -380,10 +380,10 @@ bgp.shutdown().await;
 - The server handle has one async method per operation, with typed errors.
   The gRPC service is a thin layer over the same handle, so the Rust API
   can't fall behind gRPC.
-- `ggbgpd` and `ggrtd` are thin wrappers: they start the rib and the
+- `ggbgpd` and `ggrtd` are thin wrappers: they start krib and the
   protocols, connect them, and serve gRPC.
-- A program can start the rib and connect BGP's best route stream to it,
-  or run BGP with the rib's installs off.
+- A program can start krib and connect BGP's best route stream to it,
+  or run BGP with krib's installs off.
 - Several servers can run in one process. The library never installs a
   logger or other global state.
 
@@ -395,7 +395,7 @@ together.
 - **Every protocol looks the same**: start it from its config, get a
   handle, call methods on it, shut it down. A shared trait covers what all
   protocols have in common (start, reload config, shut down).
-- **Protocols never talk to each other**, only to the rib. If the rib
+- **Protocols never talk to each other**, only to krib. If krib
   ever has to move to its own process, the same calls go over the wire.
 - **Policy hooks** in Rust may come later, run after config policies.
 
@@ -406,34 +406,37 @@ Remaining steps, each when something needs it:
    the second protocol.
 2. Rust policy hooks, when someone needs them.
 
-## The rib
+## krib
 
-The rib sits between the routing protocols and the kernel. Nothing else
-talks to the kernel.
+krib (stands for kernel and RIB) sits between the routing protocols and the
+kernel: it holds the kernel's interfaces and the routes from every
+protocol. Nothing else talks to the kernel.
 
 ```
-   bgp      ospf      static
-     |  routes    ^  interfaces, next hops
-     v            |
-   rib: interfaces, selection, next hop resolution, installs
+   bgp
+     |  best routes   ^  interfaces
+     v                |
+   krib: interfaces, installs
      |
    kernel (netlink on Linux, routing socket on FreeBSD)
 ```
 
-- **Interfaces** are always on. The rib follows links and addresses from
-  kernel events and hands them to the protocols.
-- **Installs** are on with a `service rib { }` block. When several
-  protocols offer the same prefix, the lowest admin distance wins. The
-  winner goes into the kernel.
-- **Shared next hops.** Every route points to a next hop group, shared by
-  all routes with the same next hops. A changed next hop updates one
-  group, not every route.
+- **Interfaces** are always on. krib follows links and addresses from
+  kernel events. BGP asks krib for an interface when it needs one, and
+  keeps no copy of its own.
+- **Installs** are on with a `service krib { }` block. BGP's best route
+  for each prefix goes into the kernel as a plain route with one next
+  hop. A next hop must be on a connected subnet, so single-hop eBGP
+  routes install; an iBGP route whose next hop is further away fails and
+  is not installed.
 - **Our routes in the kernel** all use protocol 210 and one metric (20 by
   default, configurable), in the main table. We never change or delete
-  routes others added.
-- **Restarts.** Our routes stay in the kernel when we stop, so forwarding
-  goes on. After a restart we keep them as stale until the protocols
-  converge, then remove what is left. BGP graceful restart then tells
-  peers to keep forwarding to us.
-- **Link down.** The kernel drops routes through a link that goes down.
-  We install them again when it comes back.
+  routes others added. When another route for the same prefix has a lower
+  metric, the kernel uses that one.
+- **Stop and start.** We delete our routes when we stop, and any left
+  from a crash when we start.
+- **Link down.** The kernel deletes routes through a link that goes down,
+  without telling anyone. When a link goes down or comes back up, we
+  check which of our routes the kernel still has and install the missing
+  ones again. A link that loses carrier keeps its routes in the kernel.
+  BGP isn't told about links: it notices when the session fails.

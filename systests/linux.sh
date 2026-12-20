@@ -18,6 +18,7 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 # Same dir cargo builds into, so a CARGO_TARGET_DIR outside the repo works.
 RELEASE_DIR="${CARGO_TARGET_DIR:-$PROJECT_DIR/target}/release"
 BGPD="${BGPD:-$RELEASE_DIR/ggbgpd}"
+RTD="${RTD:-$RELEASE_DIR/ggrtd}"
 GGSH="${GGSH:-$RELEASE_DIR/ggsh}"
 
 # Drive ggsh through configure mode inside a netns. Each `cmd` arg is one
@@ -343,6 +344,182 @@ CONF
     cleanup
 }
 
+# NS2 runs krib with `daemon`: the route from NS1 shows up in NS2's
+# kernel with our protocol and metric, and is gone after NS1 stops and after
+# NS2 stops.
+test_krib_install() {
+    local daemon=$1 metric=$2 krib_body=$3
+    echo "=== $(basename "$daemon") installs routes (metric $metric) ==="
+    local p1_grpc=unix:$TMPDIR/peer1.sock
+    local p2_grpc=unix:$TMPDIR/peer2.sock
+    mkdir -p "$TMPDIR"
+
+    ip netns add "$NS1"
+    ip netns add "$NS2"
+    ip link add "$VETH1" type veth peer name "$VETH2"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$VETH2" netns "$NS2"
+    ip netns exec "$NS1" ip addr add 10.200.0.1/24 dev "$VETH1"
+    ip netns exec "$NS2" ip addr add 10.200.0.2/24 dev "$VETH2"
+    for ns in "$NS1" "$NS2"; do
+        ip netns exec "$ns" ip link set lo up
+    done
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS2" ip link set "$VETH2" up
+
+    cat > "$TMPDIR/peer1.conf" <<CONF
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 0.0.0.0:13179
+  originate 10.99.0.0/24 nexthop 192.168.1.1
+  peer peer2 {
+    addr 10.200.0.2
+    remote-as 65001
+    port 13179
+    next-hop-self true
+  }
+}
+CONF
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service krib {$krib_body}
+
+service bgp {
+  asn 65001
+  router-id 2.2.2.2
+  listen-addr 0.0.0.0:13179
+  peer peer1 {
+    addr 10.200.0.1
+    remote-as 65001
+    port 13179
+  }
+}
+CONF
+
+    local installed="ip netns exec $NS2 ip route show proto 210 | grep -qE '^10\\.99\\.0\\.0/24 via 10\\.200\\.0\\.1 dev $VETH2 .*metric $metric( |\$)'"
+    local ours_empty="[ -z \"\$(ip netns exec $NS2 ip route show proto 210)\" ]"
+
+    # Leftovers from a crash, IPv4 and IPv6, and a static route that isn't ours.
+    ip netns exec "$NS2" ip route add 10.98.0.0/24 via 10.200.0.1 proto 210 metric 7
+    ip netns exec "$NS2" ip -6 route add 2001:db8:98::/48 dev "$VETH2" proto 210
+    ip netns exec "$NS2" ip route add 10.97.0.0/24 via 10.200.0.1 proto static
+
+    ip netns exec "$NS2" "$daemon" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+
+    poll_until "route not installed" 30 "$installed"
+    echo "  installed"
+    if ip netns exec "$NS2" ip route show proto 210 | grep -q 10.98.0.0/24 ||
+        ip netns exec "$NS2" ip -6 route show proto 210 | grep -q 2001:db8:98::/48; then
+        echo "Failed: leftover routes not deleted at startup"
+        exit 1
+    fi
+    if ! ip netns exec "$NS2" ip route show proto static | grep -q 10.97.0.0/24; then
+        echo "Failed: static route deleted at startup"
+        exit 1
+    fi
+    echo "  leftovers deleted, others kept"
+
+    # The kernel deletes our route when the link goes down, without a
+    # route message. krib installs it again once the link is back.
+    ip netns exec "$NS2" ip link set "$VETH2" down
+    poll_until "route not deleted on link down" 15 "$ours_empty"
+    ip netns exec "$NS2" ip link set "$VETH2" up
+    poll_until "route not installed again after link up" 30 "$installed"
+    echo "  installed again after link down and up"
+
+    kill "$PEER1_PID"
+    wait "$PEER1_PID" 2>/dev/null || true
+    PEER1_PID=
+    poll_until "route not removed after peer down" 15 "$ours_empty"
+    echo "  removed after peer down"
+
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+    poll_until "route not installed again" 30 "$installed"
+    kill "$PEER2_PID"
+    wait "$PEER2_PID" 2>/dev/null || true
+    PEER2_PID=
+    poll_until "route not removed after shutdown" 15 "$ours_empty"
+    echo "  removed after shutdown"
+
+    cleanup
+}
+
+# NS1 and NS2 peer over link-local addresses only. The IPv6 route from NS1
+# has NS1's link-local next hop, so NS2's krib installs it through the
+# session's interface.
+test_krib_link_local_next_hop() {
+    echo "=== krib installs a link-local next hop ==="
+    local p1_grpc=unix:$TMPDIR/peer1.sock
+    mkdir -p "$TMPDIR"
+
+    ip netns add "$NS1"
+    ip netns add "$NS2"
+    ip link add "$VETH1" type veth peer name "$VETH2"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$VETH2" netns "$NS2"
+    ip netns exec "$NS1" ip link set "$VETH1" addrgenmode none
+    ip netns exec "$NS2" ip link set "$VETH2" addrgenmode none
+    ip netns exec "$NS1" ip -6 addr add fe80::1/64 dev "$VETH1" nodad
+    ip netns exec "$NS2" ip -6 addr add fe80::2/64 dev "$VETH2" nodad
+    for ns in "$NS1" "$NS2"; do
+        ip netns exec "$ns" ip link set lo up
+    done
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS2" ip link set "$VETH2" up
+
+    cat > "$TMPDIR/peer1.conf" <<CONF
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr [::]:13179
+  originate 2001:db8:99::/48 nexthop 2001:db8:ffff::1
+  peer peer2 {
+    addr fe80::2%$VETH1
+    remote-as 65001
+    port 13179
+    next-hop-self true
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service krib {}
+
+service bgp {
+  asn 65001
+  router-id 2.2.2.2
+  listen-addr [::]:13179
+  peer peer1 {
+    addr fe80::1%$VETH2
+    remote-as 65001
+    port 13179
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    ip netns exec "$NS2" "$RTD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+
+    poll_until "session did not establish" 30 \
+        "ip netns exec $NS1 $GGSH --bgp-addr $p1_grpc show bgp summary | grep -q Established"
+    poll_until "route not installed via fe80::1 dev $VETH2" 15 \
+        "ip netns exec $NS2 ip -6 route show proto 210 | grep -q '^2001:db8:99::/48 via fe80::1 dev $VETH2 '"
+    echo "  installed via fe80::1 dev $VETH2"
+
+    cleanup
+}
+
 test_link_local_peering
 test_link_local_other_link
 test_local_next_hop "IPv6 route over IPv4 session" 0.0.0.0:13179 \
@@ -351,5 +528,10 @@ test_local_next_hop "IPv4 route over IPv6 session" "[::]:13179" \
     2001:db8:200::1 2001:db8:200::2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
 test_local_next_hop "IPv4 peers on a dual-stack listener" "[::]:13179" \
     ::ffff:10.200.0.1 ::ffff:10.200.0.2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
+test_krib_install "$RTD" 20 ""
+test_krib_install "$BGPD" 30 "
+  metric 30
+"
+test_krib_link_local_next_hop
 
 echo "All Linux system tests passed"

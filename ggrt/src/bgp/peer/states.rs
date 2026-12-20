@@ -403,6 +403,7 @@ pub(super) mod tests {
     };
     use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, UpdateMessageError};
     use crate::conf::bgp::PeerConfig;
+    use crate::krib::KribClient;
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::Duration;
@@ -438,6 +439,7 @@ pub(super) mod tests {
             hold_time: 180,
             cluster_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
             llgr: None,
+            connect_retry_secs: 120,
         };
         Peer {
             addr: addr.ip(),
@@ -456,7 +458,7 @@ pub(super) mod tests {
             peer_rx,
             server_tx,
             local_config,
-            connect_retry_secs: 120,
+            krib: KribClient::disconnected(),
             consecutive_down_count: 0,
             capabilities_suppressed: false,
             manually_stopped: false,

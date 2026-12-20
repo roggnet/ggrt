@@ -431,7 +431,6 @@ impl BgpServer {
             let _ = response.send(Err(Error::PeerExists(peer_ip)));
             return;
         }
-        config.addr = peer_ip.to_string();
         config.fill_name();
         let block = peer_block_from_config(&config);
         let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, BodyStmt::Peer(block));
@@ -701,7 +700,7 @@ impl BgpServer {
             return Ok(());
         }
         let delta = self.rib.remove_local_route(&key);
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
         Ok(())
     }
 
@@ -1166,7 +1165,7 @@ impl BgpServer {
         if let Some(peer) = assigned_to {
             let _ = response.send(Err(Error::FailedPrecondition(format!(
                 "cannot remove policy: assigned to peer {}",
-                peer.addr
+                peer.name
             ))));
             return;
         }

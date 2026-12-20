@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use super::metrics::MetricsSnapshot;
-use super::{AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, LastSession, PeerInfo};
+use super::{
+    AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, ConnectionInfo, LastSession,
+    LocalNextHops, PeerInfo,
+};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
@@ -34,12 +37,11 @@ use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
-use crate::net::{
-    get_interface_link_local, interface_ipv4_for_ipv6, interface_ipv6_for_ipv4, IpNetwork,
-};
+use crate::krib::InterfaceInfo;
+use crate::net::IpNetwork;
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
@@ -183,7 +185,8 @@ impl BgpServer {
                     sent_open,
                     received_open,
                     negotiated_capabilities,
-                );
+                )
+                .await;
             }
             ServerOp::PeerDisconnected {
                 peer_ip,
@@ -333,7 +336,7 @@ impl BgpServer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_peer_connection_info(
+    async fn handle_peer_connection_info(
         &mut self,
         peer_ip: IpAddr,
         local_addr: IpAddr,
@@ -343,29 +346,69 @@ impl BgpServer {
         received_open: OpenMessage,
         negotiated_capabilities: PeerCapabilities,
     ) {
-        let local_link_local = self
-            .config
-            .find_peer(peer_ip)
-            .and_then(|cfg| cfg.interface.as_ref())
-            .and_then(|iface| get_interface_link_local(iface).ok());
-        let (local_ipv4, local_ipv6) = match local_addr {
-            IpAddr::V4(local) => (Some(local), interface_ipv6_for_ipv4(local)),
-            IpAddr::V6(local) => (interface_ipv4_for_ipv6(local), Some(local)),
-        };
+        let interface = self.find_session_interface(peer_ip, local_addr).await;
+        let next_hops = self.session_next_hops(peer_ip, local_addr, interface.as_ref());
 
         if let Some(peer) = self.peers.get_mut(&peer_ip) {
             peer.conn.bgp_id = Some(received_open.bgp_identifier);
-            peer.conn.conn_info = Some(super::ConnectionInfo {
+            peer.conn.conn_info = Some(ConnectionInfo {
                 sent_open,
                 received_open,
                 local_addr,
                 local_port,
                 remote_port,
-                local_ipv4,
-                local_ipv6,
-                local_link_local,
+                interface: interface.map(|interface| interface.name),
+                next_hops,
             });
             peer.conn.capabilities = Some(negotiated_capabilities);
+        }
+    }
+
+    /// The interface a session to `peer_ip` from our `local_addr` runs on.
+    /// The peer's interface (`fe80::2%eth1`) comes first: our link-local
+    /// address can be on several links. Else the interface that has our
+    /// address.
+    pub(super) async fn find_session_interface(
+        &self,
+        peer_ip: IpAddr,
+        local_addr: IpAddr,
+    ) -> Option<InterfaceInfo> {
+        match self
+            .config
+            .find_peer(peer_ip)
+            .and_then(|cfg| cfg.interface())
+        {
+            Some(name) => self.krib.interface(name).await,
+            None => self.krib.interface_with_addr(local_addr).await,
+        }
+    }
+
+    /// Our next hops for a session to `peer_ip` from our `local_addr` over
+    /// `interface`.
+    pub(super) fn session_next_hops(
+        &self,
+        peer_ip: IpAddr,
+        local_addr: IpAddr,
+        interface: Option<&InterfaceInfo>,
+    ) -> LocalNextHops {
+        let on_named_interface = self
+            .config
+            .find_peer(peer_ip)
+            .is_some_and(|cfg| cfg.interface().is_some());
+        let link_local = interface
+            .filter(|_| on_named_interface)
+            .and_then(InterfaceInfo::link_local);
+        let addrs = interface
+            .map(|interface| interface.addrs.as_slice())
+            .unwrap_or_default();
+        let (ipv4, ipv6) = match local_addr {
+            IpAddr::V4(local) => (Some(local), ipv6_next_hop(addrs)),
+            IpAddr::V6(local) => (ipv4_next_hop(addrs), Some(local)),
+        };
+        LocalNextHops {
+            ipv4,
+            ipv6,
+            link_local,
         }
     }
 
@@ -386,7 +429,7 @@ impl BgpServer {
 
         // RFC 4724 Section 4.2: only families in the GR capability are retained
         let delta = self.rib.retain_families(peer_ip, &gr_afi_safis);
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
 
         // Delete routes still stale from the previous restart (RFC 4724
         // Section 4.2). Families in the LLGR phase keep theirs (RFC 9494).
@@ -410,7 +453,7 @@ impl BgpServer {
             })
             .unwrap_or_default();
         let delta = self.sweep_stale_routes(peer_ip, &previously_stale);
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
 
         for afi_safi in &gr_afi_safis {
             let count = self.rib.mark_stale(peer_ip, *afi_safi);
@@ -547,7 +590,7 @@ impl BgpServer {
             peer_info.gr_stale_afi_safis.clear();
         }
         let delta = self.rib.remove_peer(peer_ip);
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
     }
 
     /// Remove the peer's stale paths of the AFI/SAFIs.
@@ -611,7 +654,7 @@ impl BgpServer {
                 );
             }
         }
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
     }
 
     /// Cancel LLGR timer (if any) and sweep remaining stale routes for this AFI/SAFI.
@@ -621,14 +664,14 @@ impl BgpServer {
         }
 
         let delta = self.sweep_stale_routes(peer_ip, &[afi_safi]);
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
     }
 
     /// Sweep stale routes on reconnect (GR + LLGR) and propagate.
     async fn sweep_stale(&mut self, peer_ip: IpAddr, capabilities: &PeerCapabilities) {
         let mut delta = self.sweep_gr_stale(peer_ip, capabilities);
         delta.extend(self.sweep_llgr_stale(peer_ip, capabilities));
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
     }
 
     /// RFC 4724 Section 4.2: Sweep stale routes where F-bit=0,
@@ -696,7 +739,7 @@ impl BgpServer {
             peer_info.gr_stale_afi_safis.clear();
         }
         let delta = self.rib.remove_peer(peer_ip);
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
 
         // BMP PeerDown
         if let Some((peer_as, peer_bgp_id, use_4byte_asn)) = bmp_info {
@@ -816,14 +859,14 @@ impl BgpServer {
         } else {
             info!(%peer_ip, ?afi, ?safi, "EoRR: no stale routes to purge (RFC 7313)");
         }
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
     }
 
     /// RFC 7313: Stale TTL expired without receiving EoRR. Sweep remaining stale routes.
     async fn handle_enhanced_rr_stale_expired(&mut self, peer_ip: IpAddr, afi_safi: AfiSafi) {
         info!(%peer_ip, %afi_safi, "enhanced RR stale TTL expired (RFC 7313)");
         let delta = self.sweep_stale_routes(peer_ip, &[afi_safi]);
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
     }
 
     /// Process a peer UPDATE on the server: validate AFI/SAFIs, treat-as-withdraw
@@ -894,7 +937,7 @@ impl BgpServer {
         }
 
         info!(%peer_ip, "UPDATE processing complete");
-        self.propagate_routes(delta).await;
+        self.apply_delta(delta).await;
 
         // BMP route monitoring (uses validated routes, not pre-validation snapshot)
         if let (Some(asn), Some(bgp_id)) = bmp_peer {
@@ -933,7 +976,7 @@ impl BgpServer {
         let keys: Vec<RouteKey> = affected.into_iter().map(RouteKey::Prefix).collect();
         let delta = self.reevaluate_routes(Some(&keys));
         if delta.has_changes() {
-            self.propagate_routes(delta).await;
+            self.apply_delta(delta).await;
         }
     }
 
@@ -1197,4 +1240,85 @@ fn apply_import(
         path.update_attrs(|attrs| attrs.local_pref = Some(DEFAULT_LOCAL_PREF));
     }
     accepted
+}
+
+/// The first address in `addrs` usable as an IPv6 next hop.
+fn ipv6_next_hop(addrs: &[IpAddr]) -> Option<Ipv6Addr> {
+    addrs.iter().find_map(|addr| match addr {
+        IpAddr::V6(v6)
+            if !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some()) =>
+        {
+            Some(*v6)
+        }
+        _ => None,
+    })
+}
+
+/// The first address in `addrs` usable as an IPv4 next hop.
+fn ipv4_next_hop(addrs: &[IpAddr]) -> Option<Ipv4Addr> {
+    addrs.iter().find_map(|addr| match addr {
+        IpAddr::V4(v4)
+            if !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_link_local()) =>
+        {
+            Some(*v4)
+        }
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addrs(list: &[&str]) -> Vec<IpAddr> {
+        list.iter().map(|addr| addr.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn test_ipv4_next_hop() {
+        let cases = [
+            (
+                vec!["2001:db8::1", "169.254.0.1", "10.0.0.1", "10.0.0.2"],
+                Some("10.0.0.1"),
+            ),
+            (vec!["2001:db8:1::1", "fe80::1"], None),
+            (vec!["::1", "127.0.0.1"], None),
+            (vec![], None),
+        ];
+        for (list, expected) in cases {
+            let expected = expected.map(|addr| addr.parse::<Ipv4Addr>().unwrap());
+            assert_eq!(ipv4_next_hop(&addrs(&list)), expected, "{:?}", list);
+        }
+    }
+
+    #[test]
+    fn test_ipv6_next_hop() {
+        let cases = [
+            (
+                vec![
+                    "10.0.0.1",
+                    "fe80::1",
+                    "::ffff:10.0.0.1",
+                    "2001:db8::1",
+                    "2001:db8::2",
+                ],
+                Some("2001:db8::1"),
+            ),
+            (vec!["10.0.2.1", "fe80::2"], None),
+            (vec!["127.0.0.1", "::1"], None),
+            (vec![], None),
+        ];
+        for (list, expected) in cases {
+            let expected = expected.map(|addr| addr.parse::<Ipv6Addr>().unwrap());
+            assert_eq!(ipv6_next_hop(&addrs(&list)), expected, "{:?}", list);
+        }
+    }
 }

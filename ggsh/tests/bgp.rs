@@ -305,7 +305,7 @@ commit
     assert!(
         cfg.peers
             .iter()
-            .any(|p| p.name == "edge10" && p.addr == "192.0.2.10"),
+            .any(|p| p.name == "edge10" && p.ip() == Some("192.0.2.10".parse().unwrap())),
         "peer not in ggrt.conf: {:?}",
         cfg.peers
     );
@@ -327,7 +327,7 @@ commit
     let peer = cfg
         .peers
         .iter()
-        .find(|p| p.addr == "192.0.2.10")
+        .find(|p| p.ip() == Some("192.0.2.10".parse().unwrap()))
         .expect("peer present");
     assert_eq!(peer.asn, Some(65100));
 
@@ -411,7 +411,9 @@ async fn imperative_call_saves() {
 
     let cfg = ggrt.read_ggrt_conf();
     assert!(
-        cfg.peers.iter().any(|p| p.addr == "192.0.2.40"),
+        cfg.peers
+            .iter()
+            .any(|p| p.ip() == Some("192.0.2.40".parse().unwrap())),
         "peer not persisted: {:?}",
         cfg.peers
     );
@@ -490,7 +492,7 @@ async fn apply_config_hashes() {
         .read_ggrt_conf()
         .peers
         .into_iter()
-        .map(|p| p.addr)
+        .filter_map(|p| p.addr.map(String::from))
         .collect();
     assert_eq!(addrs, vec!["192.0.2.50"]);
 
@@ -559,7 +561,7 @@ show candidate
         .read_ggrt_conf()
         .peers
         .into_iter()
-        .map(|p| p.addr)
+        .filter_map(|p| p.addr.map(String::from))
         .collect();
     addrs.sort();
     assert_eq!(addrs, vec!["192.0.2.60", "192.0.2.70"]);

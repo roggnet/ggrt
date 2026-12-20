@@ -1059,7 +1059,7 @@ async fn test_extended_next_hop() {
         let mut config = bgp_config(65001, "[::1]:0", Ipv4Addr::new(1, 1, 1, 1), 300);
         config
             .insert_peer(ConfPeerConfig {
-                addr: "::1".to_string(),
+                addr: Some("::1".parse().unwrap()),
                 passive_mode: true,
                 extended_next_hop: server_enhe,
                 ..Default::default()

@@ -34,7 +34,7 @@ impl Peer {
             // DelayOpen or transition to OpenSent
             self.connection_ready().await;
         } else {
-            let retry_time = Duration::from_secs(self.connect_retry_secs);
+            let retry_time = Duration::from_secs(self.local_config.connect_retry_secs);
 
             tokio::select! {
                 _ = tokio::time::sleep(retry_time) => {

@@ -153,7 +153,7 @@ async fn test_send_notification_without_open() {
         let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
         config
             .insert_peer(ggrt::conf::bgp::PeerConfig {
-                addr: "127.0.0.1".to_string(),
+                addr: Some("127.0.0.1".parse().unwrap()),
                 passive_mode: true,
                 send_notification_without_open: flag,
                 delay_open_time_secs: Some(60),

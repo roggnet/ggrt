@@ -2102,7 +2102,7 @@ async fn test_gr_reconnection_accepts_new_connection() {
     let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 90);
     config
         .insert_peer(ggrt::conf::bgp::PeerConfig {
-            addr: "127.0.0.2".to_string(),
+            addr: Some("127.0.0.2".parse().unwrap()),
             port: peer_port,
             graceful_restart: ggrt::conf::bgp::GracefulRestartConfig {
                 enabled: true,
@@ -2198,7 +2198,7 @@ async fn test_reject_incoming_when_established_no_gr() {
     let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 90);
     config
         .insert_peer(ggrt::conf::bgp::PeerConfig {
-            addr: "127.0.0.2".to_string(),
+            addr: Some("127.0.0.2".parse().unwrap()),
             port: peer_port,
             graceful_restart: ggrt::conf::bgp::GracefulRestartConfig {
                 enabled: false,

@@ -31,10 +31,10 @@ lint: setup
 
 test: lint
 	command -v cargo-nextest >/dev/null || cargo install cargo-nextest --locked
-	cargo build --bin ggbgpd --bin ggsh
+	cargo build --bin ggbgpd --bin ggrtd --bin ggsh
 	cargo nextest run --workspace --exclude loadtests --no-fail-fast
 	cargo test --manifest-path fuzz/Cargo.toml --target-dir target --lib
-	cargo build --release --bin ggbgpd --bin ggsh
+	cargo build --release --bin ggbgpd --bin ggrtd --bin ggsh
 	./systests/basic.sh
 	./systests/ggsh.sh
 
@@ -64,13 +64,13 @@ loadtest: setup
 	cargo test -p loadtests --release -- --nocapture --test-threads=1
 
 systest: setup
-	cargo build --release --bin ggbgpd --bin ggsh
+	cargo build --release --bin ggbgpd --bin ggrtd --bin ggsh
 	./systests/basic.sh
 
 systest-ggsh: setup
-	cargo build --release --bin ggbgpd --bin ggsh
+	cargo build --release --bin ggbgpd --bin ggrtd --bin ggsh
 	./systests/ggsh.sh
 
 systest-linux: setup
-	cargo build --release --bin ggbgpd --bin ggsh
+	cargo build --release --bin ggbgpd --bin ggrtd --bin ggsh
 	sudo CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" ./systests/linux.sh

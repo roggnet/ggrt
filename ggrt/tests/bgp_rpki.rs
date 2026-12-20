@@ -568,7 +568,7 @@ async fn test_rpki_vrp_update_keeps_update_checks_on_stale_route() {
     }];
     config
         .insert_peer(ConfPeerConfig {
-            addr: "127.0.0.2".to_string(),
+            addr: Some(Ipv4Addr::new(127, 0, 0, 2).into()),
             passive_mode: true,
             graceful_restart: GracefulRestartConfig {
                 enabled: true,
