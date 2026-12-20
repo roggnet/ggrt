@@ -16,24 +16,29 @@
 //!
 //! What we do when the peer connects to us, by our state:
 //!
-//! | Our state                                       | New connection                                     |
-//! |-------------------------------------------------|----------------------------------------------------|
-//! | Idle                                            | start the session on it                            |
-//! | Idle, auto-restart off or manually stopped      | close it                                           |
-//! | Connect or Active, no connection yet            | run the session on it                              |
-//! | Connect, Active or OpenSent, using our own dial | wait: both sides dialed, the peer's OPEN picks one |
-//! | OpenConfirm, or a connection already waiting    | close it                                           |
-//! | Established, no graceful restart                | close it with a Cease                              |
-//! | Established, graceful restart                   | send our OPEN, wait: the peer may have restarted   |
+//! | Our state                                               | New connection                                        |
+//! |---------------------------------------------------------|-------------------------------------------------------|
+//! | Idle                                                    | start the session on it                               |
+//! | Idle, auto-restart off or manually stopped              | close it                                              |
+//! | Connect or Active, no connection yet                    | run the session on it                                 |
+//! | Connect, Active or OpenSent, on our outbound connection | wait: both sides connected, the peer's OPEN picks one |
+//! | OpenSent or OpenConfirm, on an inbound connection       | wait: the peer may have reconnected                   |
+//! | Anything else before Established                        | close it                                              |
+//! | Established, no graceful restart                        | close it with a Cease                                 |
+//! | Established, graceful restart                           | send our OPEN, wait: the peer may have restarted      |
 //!
 //! A held connection ends with the first of:
 //! - Collision: the peer's OPEN on either connection. The connection dialed by
 //!   the side with the higher BGP ID wins (RFC 4271 Section 6.8, RFC 6286).
+//! - Reconnect: the peer's OPEN on it before Established. The peer gave up
+//!   its earlier connection, so we close that one and continue on the new one
+//!   (RFC 4271 Section 8.2.2 tracks it until its OPEN). A newer reconnect
+//!   replaces a held one.
 //! - GR restart: the peer's OPEN, then KEEPALIVE, on it. It replaces the
 //!   session without NOTIFICATION, so routes are kept (RFC 4724). The losing
 //!   side of a simultaneous dial closes its connection before that.
-//! - `conn` closes or the dial ends: a held collision takes over. A GR restart
-//!   is dropped with the session.
+//! - `conn` closes or the dial ends: a held collision or reconnect takes over. A
+//!   GR restart is dropped with the session.
 //! - Anything else on the held connection: it is dropped.
 
 use super::fsm::{BgpState, FsmEvent};
@@ -55,6 +60,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 pub(super) enum PendingConn {
     /// Accepted while `conn` is dialed and before OpenConfirm.
     Collision(PeerConn),
+    /// Accepted in OpenSent or OpenConfirm while `conn` is also inbound.
+    Reconnect(PeerConn),
     /// Accepted while Established with GR. `open` is the peer's OPEN on it.
     GrRestart {
         conn: PeerConn,
@@ -65,7 +72,9 @@ pub(super) enum PendingConn {
 impl PendingConn {
     pub(super) fn conn_mut(&mut self) -> &mut PeerConn {
         match self {
-            PendingConn::Collision(conn) | PendingConn::GrRestart { conn, .. } => conn,
+            PendingConn::Collision(conn)
+            | PendingConn::Reconnect(conn)
+            | PendingConn::GrRestart { conn, .. } => conn,
         }
     }
 }
@@ -114,6 +123,10 @@ impl Peer {
                 self.hold_collision(tcp_tx, tcp_rx);
                 false
             }
+            BgpState::OpenSent | BgpState::OpenConfirm if !self.conn_dialed => {
+                self.hold_reconnect(tcp_tx, tcp_rx);
+                false
+            }
             BgpState::Connect | BgpState::Active | BgpState::OpenSent | BgpState::OpenConfirm => {
                 debug!(peer_ip = %self.addr, "dropping accepted connection");
                 false
@@ -142,6 +155,12 @@ impl Peer {
         self.conn_pending = Some(PendingConn::Collision(PeerConn::new(tcp_tx, tcp_rx)));
     }
 
+    /// Hold a second connection from the peer. It replaces one already held.
+    fn hold_reconnect(&mut self, tcp_tx: OwnedWriteHalf, tcp_rx: OwnedReadHalf) {
+        info!(peer_ip = %self.addr, "new connection from the peer: holding it until its OPEN");
+        self.conn_pending = Some(PendingConn::Reconnect(PeerConn::new(tcp_tx, tcp_rx)));
+    }
+
     /// Hold an accepted connection as a possible GR restart and send our OPEN
     /// on it. It replaces one already held.
     fn hold_gr_restart(&mut self, tcp_tx: OwnedWriteHalf, tcp_rx: OwnedReadHalf) {
@@ -160,6 +179,14 @@ impl Peer {
     /// True if a collision is held.
     pub(super) fn collision_held(&self) -> bool {
         matches!(self.conn_pending, Some(PendingConn::Collision(_)))
+    }
+
+    /// True if a held connection takes over when `conn` closes.
+    pub(super) fn takeover_held(&self) -> bool {
+        matches!(
+            self.conn_pending,
+            Some(PendingConn::Collision(_) | PendingConn::Reconnect(_))
+        )
     }
 
     /// The peer's OPEN arrived on `conn` while a collision is held. Returns
@@ -197,6 +224,10 @@ impl Peer {
                     }
                     return false;
                 }
+                Some(PendingConn::Reconnect(_)) if self.fsm.state() != BgpState::Established => {
+                    self.continue_on_reconnect(Some(open)).await;
+                    return false;
+                }
                 Some(PendingConn::GrRestart {
                     open: ref mut held @ None,
                     ..
@@ -226,8 +257,13 @@ impl Peer {
     }
 
     /// `conn` closed or failed. Returns true if we continue on a held
-    /// collision.
+    /// collision or reconnect.
     pub(super) async fn on_conn_lost(&mut self) -> bool {
+        if matches!(self.conn_pending, Some(PendingConn::Reconnect(_))) {
+            self.conn = None;
+            self.continue_on_reconnect(None).await;
+            return true;
+        }
         let Some(PendingConn::Collision(conn)) = self.conn_pending.take() else {
             return false;
         };
@@ -285,6 +321,37 @@ impl Peer {
                 vec![],
             );
             let _ = self.send_notification(notif);
+        }
+        let received = open.map(BgpMessage::Open).into_iter().collect();
+        self.continue_on(conn, received).await;
+    }
+
+    /// Drop `conn` for the held reconnect and restart the handshake on it. `open`
+    /// is the peer's OPEN on it. The server isn't told the session ended, so
+    /// routes kept for a graceful restart stay.
+    async fn continue_on_reconnect(&mut self, open: Option<OpenMessage>) {
+        let Some(PendingConn::Reconnect(conn)) = self.conn_pending.take() else {
+            return;
+        };
+        info!(peer_ip = %self.addr, "peer reconnected: closing its earlier connection");
+        if self.conn.is_some() {
+            let notif = NotificationMessage::new(
+                BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution),
+                vec![],
+            );
+            let _ = self.send_notification(notif);
+            self.conn = None;
+        }
+        // RFC 4271 Event 18 on the earlier connection: OpenSent -> Active,
+        // OpenConfirm -> Idle.
+        self.try_process_event(&FsmEvent::TcpConnectionFails).await;
+        if self.fsm.state() == BgpState::Idle {
+            let event = if self.config.passive_mode {
+                FsmEvent::AutomaticStartPassive
+            } else {
+                FsmEvent::AutomaticStart
+            };
+            self.try_process_event(&event).await;
         }
         let received = open.map(BgpMessage::Open).into_iter().collect();
         self.continue_on(conn, received).await;

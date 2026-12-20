@@ -62,7 +62,7 @@ impl Peer {
                                     if let BgpMessage::Notification(_) = &message {
                                         // The peer closed `conn`, e.g. its side
                                         // of the collision.
-                                        if self.collision_held() {
+                                        if self.takeover_held() {
                                             self.track_received_message(&message);
                                             self.on_conn_lost().await;
                                             continue;
@@ -87,7 +87,7 @@ impl Peer {
                                 }
                             }
                         }
-                        Some(Err(_)) | None if self.collision_held() => {
+                        Some(Err(_)) | None if self.takeover_held() => {
                             self.on_conn_lost().await;
                         }
                         Some(Err(e)) => {
