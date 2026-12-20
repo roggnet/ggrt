@@ -426,7 +426,7 @@ mod tests {
                 .as_deref(),
             Some("service bgp {\n  asn 1\n}\n")
         );
-        assert_eq!(read_service_block(&dir.conf_path(), "rib").unwrap(), None);
+        assert_eq!(read_service_block(&dir.conf_path(), "krib").unwrap(), None);
     }
 
     #[test]

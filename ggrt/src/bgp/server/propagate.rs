@@ -17,11 +17,11 @@ use crate::bgp::log::{info, warn};
 use crate::bgp::peer::outgoing::{
     batch_announcements, propagate_routes_to_peer, PeerExportContext,
 };
-use crate::bgp::table::RouteDelta;
-use crate::bgp::table::{split_withdrawals, RouteKey, RoutePath, Withdrawal};
-use crate::bgp::wire::msg_update::UpdateMessage;
+use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath, Withdrawal};
+use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, PeerConfig};
+use crate::krib::{InterfaceName, KribChange, ProtocolNextHop, ProtocolRoute, RouteProtocol};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -33,6 +33,41 @@ impl BgpServer {
         for task_info in self.bmp_tasks.values() {
             let _ = task_info.task_tx.send(Arc::clone(&op));
         }
+    }
+
+    /// Installs best route changes and propagates them to peers.
+    pub(crate) async fn apply_delta(&mut self, delta: RouteDelta) {
+        let loc = self.rib.loc();
+        let changes: Vec<KribChange> = delta
+            .best_changed
+            .iter()
+            .filter_map(|key| {
+                let best = loc.get_best_path(key);
+                let interface = best
+                    .and_then(|path| path.source().peer_ip())
+                    .and_then(|peer_ip| self.session_interface(peer_ip));
+                krib_change(key, best, interface)
+            })
+            .collect();
+        if !changes.is_empty() {
+            self.krib.update(changes);
+        }
+        self.propagate_routes(delta).await;
+    }
+
+    /// The interface a peer's session runs on. While the session is down,
+    /// the peer's configured interface.
+    fn session_interface(&self, peer_ip: IpAddr) -> Option<InterfaceName> {
+        self.peers
+            .get(&peer_ip)
+            .and_then(|peer| peer.conn.conn_info.as_ref())
+            .and_then(|conn_info| conn_info.interface.clone())
+            .or_else(|| {
+                self.config
+                    .find_peer(peer_ip)
+                    .and_then(|cfg| cfg.interface())
+                    .map(String::from)
+            })
     }
 
     /// Propagate route changes to all established peers.
@@ -76,7 +111,7 @@ impl BgpServer {
             let peer_asn = conn.asn.unwrap_or(local_asn);
             let conn_info = conn.conn_info.as_ref();
             let (local_ipv4, local_ipv6) = local_next_hops(conn_info, local_addr);
-            let local_link_local = conn_info.and_then(|ci| ci.local_link_local);
+            let local_link_local = conn_info.and_then(|ci| ci.next_hops.link_local);
             let send_format = conn.send_format();
             let negotiated_afi_safis = conn.negotiated_afi_safis();
 
@@ -141,7 +176,7 @@ impl BgpServer {
             let send_format = conn.send_format();
             let conn_info = conn.conn_info.as_ref();
             let (local_ipv4, local_ipv6) = local_next_hops(conn_info, self.local_addr);
-            let local_link_local = conn_info.and_then(|ci| ci.local_link_local);
+            let local_link_local = conn_info.and_then(|ci| ci.next_hops.link_local);
             let negotiated_afi_safis = conn.negotiated_afi_safis();
             (
                 peer_asn,
@@ -253,8 +288,149 @@ fn local_next_hops(
     listen_addr: IpAddr,
 ) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
     match (conn_info, listen_addr) {
-        (Some(info), _) => (info.local_ipv4, info.local_ipv6),
+        (Some(info), _) => (info.next_hops.ipv4, info.next_hops.ipv6),
         (None, IpAddr::V4(addr)) => (Some(addr), None),
         (None, IpAddr::V6(addr)) => (None, Some(addr)),
+    }
+}
+
+/// The krib change for a prefix's best path in BGP's Loc-RIB. No best path,
+/// or a locally originated one, is a remove. Keys other than prefixes are
+/// skipped. A link-local next hop goes through `interface`, the source
+/// session's. Without one we use the global next hop, or remove the route
+/// if there is none.
+fn krib_change(
+    key: &RouteKey,
+    best: Option<&Arc<Path>>,
+    interface: Option<InterfaceName>,
+) -> Option<KribChange> {
+    let RouteKey::Prefix(prefix) = *key else {
+        return None;
+    };
+    let Some(path) = best.filter(|path| !path.source().is_local()) else {
+        return Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
+    };
+    let link_local = |link_local: Ipv6Addr, global: Option<Ipv6Addr>| match (interface, global) {
+        (Some(interface), _) => Some(ProtocolNextHop::LinkLocal(link_local, interface)),
+        (None, Some(global)) => Some(ProtocolNextHop::Global(IpAddr::V6(global))),
+        (None, None) => None,
+    };
+    let next_hop = match *path.next_hop() {
+        NextHopAddr::Ipv4(addr) => Some(ProtocolNextHop::Global(IpAddr::V4(addr))),
+        NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => link_local(addr, None),
+        NextHopAddr::Ipv6(addr) => Some(ProtocolNextHop::Global(IpAddr::V6(addr))),
+        NextHopAddr::Ipv6WithLinkLocal(global, addr) => {
+            link_local(addr, Some(global).filter(|global| !global.is_unspecified()))
+        }
+    };
+    let Some(next_hop) = next_hop else {
+        return Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
+    };
+    Some(KribChange::Set(ProtocolRoute {
+        protocol: RouteProtocol::Bgp,
+        prefix,
+        next_hop,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bgp::table::PathAttrs;
+    use crate::bgp::test_helpers::create_test_path_with;
+    use crate::net::IpNetwork;
+
+    #[test]
+    fn test_krib_change() {
+        let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
+        let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
+        let eth1 = || Some("eth1".to_string());
+        let on_eth1 = ProtocolNextHop::LinkLocal(link_local, "eth1".to_string());
+        let path = |next_hop| {
+            Some(create_test_path_with(
+                "192.0.2.9".parse().unwrap(),
+                Ipv4Addr::new(192, 0, 2, 9),
+                |path| path.update_attrs(|attrs| attrs.next_hop = next_hop),
+            ))
+        };
+        let set = |next_hop| {
+            Some(KribChange::Set(ProtocolRoute {
+                protocol: RouteProtocol::Bgp,
+                prefix,
+                next_hop,
+            }))
+        };
+        let remove = Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
+        let local = Arc::new(Path::new(PathAttrs::local(NextHopAddr::Ipv4(
+            Ipv4Addr::new(192, 0, 2, 1),
+        ))));
+
+        let cases = vec![
+            ("no best path", None, None, remove.clone()),
+            ("local", Some(local), None, remove.clone()),
+            (
+                "ipv4",
+                path(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1))),
+                None,
+                set(ProtocolNextHop::Global("192.0.2.1".parse().unwrap())),
+            ),
+            (
+                "ipv6",
+                path(NextHopAddr::Ipv6(global)),
+                eth1(),
+                set(ProtocolNextHop::Global(IpAddr::V6(global))),
+            ),
+            (
+                "link-local on the session's interface",
+                path(NextHopAddr::Ipv6WithLinkLocal(global, link_local)),
+                eth1(),
+                set(on_eth1.clone()),
+            ),
+            (
+                "link-local without an interface uses the global",
+                path(NextHopAddr::Ipv6WithLinkLocal(global, link_local)),
+                None,
+                set(ProtocolNextHop::Global(IpAddr::V6(global))),
+            ),
+            (
+                "link-local with an unspecified global",
+                path(NextHopAddr::Ipv6WithLinkLocal(
+                    Ipv6Addr::UNSPECIFIED,
+                    link_local,
+                )),
+                eth1(),
+                set(on_eth1.clone()),
+            ),
+            (
+                "link-local and unspecified global without an interface",
+                path(NextHopAddr::Ipv6WithLinkLocal(
+                    Ipv6Addr::UNSPECIFIED,
+                    link_local,
+                )),
+                None,
+                remove.clone(),
+            ),
+            (
+                "only link-local",
+                path(NextHopAddr::Ipv6(link_local)),
+                eth1(),
+                set(on_eth1.clone()),
+            ),
+            (
+                "only link-local without an interface",
+                path(NextHopAddr::Ipv6(link_local)),
+                None,
+                remove,
+            ),
+        ];
+        for (name, best, interface, expected) in cases {
+            assert_eq!(
+                krib_change(&RouteKey::Prefix(prefix), best.as_ref(), interface),
+                expected,
+                "{}",
+                name
+            );
+        }
     }
 }

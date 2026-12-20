@@ -55,6 +55,7 @@ use ggrt::bgp::Server;
 use ggrt::conf::bgp::BgpConfig;
 use ggrt::conf::fs::{bind_socket, prev_path_for};
 use ggrt::conf::testutil::TempDir;
+use ggrt::krib::{self, MemoryKernel, RunMode};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ggrt::net::apply_gtsm;
 use ggrt::telemetry::CaptureSink;
@@ -553,16 +554,26 @@ pub fn test_config(asn: u32, ip_last_octet: u8) -> BgpConfig {
 
 /// Starts a single BGP server with gRPC interface for testing
 pub async fn start_test_server(config: BgpConfig) -> TestServer {
-    start_test_server_with(config, true).await
+    start_test_server_with(config, true, None).await
 }
 
 /// Like `start_test_server`, but the server is built from the config value
 /// with no ggrt.conf: changes stay in memory.
 pub async fn start_test_server_in_memory(config: BgpConfig) -> TestServer {
-    start_test_server_with(config, false).await
+    start_test_server_with(config, false, None).await
 }
 
-async fn start_test_server_with(mut config: BgpConfig, with_file: bool) -> TestServer {
+/// Like `start_test_server`, with krib, which installs BGP's best routes in
+/// `kernel` with kernel metric 20.
+pub async fn start_test_server_with_krib(config: BgpConfig, kernel: MemoryKernel) -> TestServer {
+    start_test_server_with(config, true, Some(kernel)).await
+}
+
+async fn start_test_server_with(
+    mut config: BgpConfig,
+    with_file: bool,
+    krib: Option<MemoryKernel>,
+) -> TestServer {
     init_test_logging();
 
     // Use fast connect retry for tests (default 30s is too slow).
@@ -598,7 +609,7 @@ async fn start_test_server_with(mut config: BgpConfig, with_file: bool) -> TestS
     let grpc_listener = bind_socket(&socket).expect("bind gRPC socket");
     grpc_listener.set_nonblocking(true).unwrap();
     let config_path = config_dir.path().join("ggrt.conf");
-    let server = if with_file {
+    let mut server = if with_file {
         fs::write(&config_path, config.to_conf_str().unwrap()).expect("write initial ggrt.conf");
         BgpServer::new(config_path).expect("valid server config")
     } else {
@@ -623,8 +634,16 @@ async fn start_test_server_with(mut config: BgpConfig, with_file: bool) -> TestS
         .build()
         .unwrap();
 
-    // Spawn BGP server
-    runtime.spawn(async move { server.run().await });
+    // Spawn BGP server, with krib on the same runtime
+    runtime.spawn(async move {
+        if let Some(kernel) = krib {
+            let krib = krib::start(kernel, RunMode::InstallRoutes { metric: 20 })
+                .await
+                .expect("start krib");
+            server.set_krib(krib);
+        }
+        server.run().await
+    });
 
     // Spawn gRPC server
     runtime.spawn(async move {
@@ -689,7 +708,7 @@ async fn start_test_server_with(mut config: BgpConfig, with_file: bool) -> TestS
 pub fn add_passive_peer(config: &mut BgpConfig, addr: &str) {
     config
         .insert_peer(ggrt::conf::bgp::PeerConfig {
-            addr: addr.to_string(),
+            addr: Some(addr.parse().unwrap()),
             passive_mode: true,
             ..Default::default()
         })

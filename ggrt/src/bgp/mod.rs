@@ -30,7 +30,7 @@ pub mod wire;
 
 pub use crate::conf::bgp::{
     ActionsConfig, AfiSafiConfig, BgpConfig as Config, ConditionsConfig, DefinedSetConfig,
-    PeerConfig, RpkiCacheConfig, StatementConfig,
+    PeerAddr, PeerConfig, RpkiCacheConfig, StatementConfig,
 };
 pub use peer::{BgpState, PeerStatistics};
 pub use policy::set::DefinedSetType;

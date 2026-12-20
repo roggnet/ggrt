@@ -17,8 +17,8 @@
 //! cargo run -p ggrt --example add_peer -- <peer-ip> <peer-asn>
 
 use ggrt::bgp::{
-    ActionsConfig, Afi, AfiSafi, Config, NextHopAddr, PathAttrs, PeerConfig, PolicyDirection,
-    RouteKey, Safi, Server, StatementConfig,
+    ActionsConfig, Afi, AfiSafi, Config, NextHopAddr, PathAttrs, PeerAddr, PeerConfig,
+    PolicyDirection, RouteKey, Safi, Server, StatementConfig,
 };
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -34,7 +34,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::new(65001, Ipv4Addr::new(1, 1, 1, 1)).with_listen_addr(listen);
     let bgp = Server::start(config).await?;
 
-    bgp.add_peer(PeerConfig::new(peer_ip, peer_asn)).await?;
+    bgp.add_peer(PeerConfig::new(PeerAddr::new(peer_ip, None)?, peer_asn))
+        .await?;
     let peer = bgp.peer(peer_ip).await?;
     println!("peer {} AS{} is {:?}", peer_ip, peer_asn, peer.state);
 

@@ -29,6 +29,7 @@ use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::utils::ParserError;
 use crate::conf::bgp::{LlgrConfig, PeerConfig};
+use crate::krib::KribClient;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Error, ErrorKind};
@@ -286,6 +287,8 @@ pub struct LocalConfig {
     pub cluster_id: std::net::Ipv4Addr,
     /// Resolved LLGR config (server + peer merged). None = disabled.
     pub llgr: Option<LlgrConfig>,
+    /// ConnectRetryTime (RFC 4271 Section 8.1.2)
+    pub connect_retry_secs: u64,
 }
 
 /// Route updates a peer can have at the server, not yet processed, before it
@@ -626,8 +629,7 @@ pub struct Peer {
     server_tx: mpsc::UnboundedSender<ServerOp>,
     /// Local router configuration
     local_config: LocalConfig,
-    /// ConnectRetryTime from global config (RFC 4271 8.1.2)
-    connect_retry_secs: u64,
+    krib: KribClient,
     /// Consecutive disconnect count for DampPeerOscillations backoff (RFC 4271 8.1.1)
     consecutive_down_count: u32,
     /// RFC 5492: peer rejected capabilities (NOTIFICATION code 2 subcode 4).
@@ -678,7 +680,7 @@ impl Peer {
         server_tx: mpsc::UnboundedSender<ServerOp>,
         local_config: LocalConfig,
         config: PeerConfig,
-        connect_retry_secs: u64,
+        krib: KribClient,
     ) -> Self {
         Peer {
             addr,
@@ -699,7 +701,7 @@ impl Peer {
             peer_rx,
             server_tx,
             local_config,
-            connect_retry_secs,
+            krib,
             consecutive_down_count: 0,
             capabilities_suppressed: false,
             // Admin-down peers must not auto-start or accept connections
@@ -1244,6 +1246,7 @@ pub mod test_helpers {
             hold_time: 180,
             cluster_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
             llgr: None,
+            connect_retry_secs: 120,
         };
         Peer {
             addr: addr.ip(),
@@ -1260,7 +1263,7 @@ pub mod test_helpers {
             peer_rx,
             server_tx,
             local_config,
-            connect_retry_secs: 120,
+            krib: KribClient::disconnected(),
             consecutive_down_count: 0,
             capabilities_suppressed: false,
             manually_stopped: false,

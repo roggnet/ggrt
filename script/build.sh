@@ -15,7 +15,7 @@ if ! command -v cross &> /dev/null; then
 fi
 
 VERSION=$1
-BINS="ggbgpd ggsh"
+BINS="ggbgpd ggrtd ggsh"
 RELEASE_DIR="release/$VERSION"
 mkdir -p "$RELEASE_DIR"
 
@@ -27,7 +27,7 @@ build_and_package() {
     local TARGET_DIR="target/cross/$TARGET"
 
     echo "Building ggrt $VERSION for $PLATFORM..."
-    CARGO_TARGET_DIR="$TARGET_DIR" cross build --release --target "$TARGET" --bin ggbgpd --bin ggsh
+    CARGO_TARGET_DIR="$TARGET_DIR" cross build --release --target "$TARGET" --bin ggbgpd --bin ggrtd --bin ggsh
 
     # Strip binaries (skip for FreeBSD)
     if [[ "$TARGET" != *"freebsd"* ]]; then

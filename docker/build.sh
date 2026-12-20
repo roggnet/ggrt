@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Docker image for ggrt
+# Build the roggnet/ggrt and roggnet/ggbgpd Docker images
 #
 # Usage:
 # # builds for host platform (auto-detected)
@@ -91,12 +91,15 @@ if [[ "$PLATFORM" == *","* ]]; then
   fi
   echo ""
 
-  docker buildx build \
-    --platform "$PLATFORM" \
-    -t roggnet/ggrt:"$VERSION" \
-    -t roggnet/ggrt:latest \
-    --build-arg VERSION="$VERSION" \
-    "$BUILD_CONTEXT"
+  for image in ggrt ggbgpd; do
+    docker buildx build \
+      --platform "$PLATFORM" \
+      --target "$image" \
+      -t roggnet/"$image":"$VERSION" \
+      -t roggnet/"$image":latest \
+      --build-arg VERSION="$VERSION" \
+      "$BUILD_CONTEXT"
+  done
 
   # Switch back to default builder
   docker buildx use default
@@ -104,17 +107,20 @@ else
   echo "Building for single platform: $PLATFORM"
   echo "Image will be loaded to local Docker daemon"
 
-  docker buildx build \
-    --platform "$PLATFORM" \
-    -t roggnet/ggrt:"$VERSION" \
-    -t roggnet/ggrt:latest \
-    --build-arg VERSION="$VERSION" \
-    --load \
-    "$BUILD_CONTEXT"
+  for image in ggrt ggbgpd; do
+    docker buildx build \
+      --platform "$PLATFORM" \
+      --target "$image" \
+      -t roggnet/"$image":"$VERSION" \
+      -t roggnet/"$image":latest \
+      --build-arg VERSION="$VERSION" \
+      --load \
+      "$BUILD_CONTEXT"
+  done
 fi
 
 echo ""
 echo "Build complete!"
 if [[ "$PLATFORM" != *","* ]]; then
-  echo "Test with: docker run --rm roggnet/ggrt:$VERSION ggbgpd --version"
+  echo "Test with: docker run --rm roggnet/ggrt:$VERSION ggrtd --version"
 fi

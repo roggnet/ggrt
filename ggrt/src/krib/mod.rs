@@ -1,0 +1,161 @@
+// Copyright 2026 ggrt Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! krib: the kernel's interfaces, routes from every protocol, selection
+//! between them, and route installs in the kernel.
+
+mod interface;
+mod kernel;
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+mod kernel_bsd;
+#[cfg(target_os = "linux")]
+mod kernel_linux;
+mod kernel_memory;
+mod rib;
+mod task;
+
+use std::net::{IpAddr, Ipv6Addr};
+
+use tokio::sync::{mpsc, oneshot};
+
+pub use interface::{InterfaceInfo, InterfaceName};
+pub use kernel::{Kernel, KernelError, KernelEvent};
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+pub use kernel_bsd::BsdKernel;
+#[cfg(target_os = "linux")]
+pub use kernel_linux::LinuxKernel;
+pub use kernel_memory::MemoryKernel;
+pub use rib::{FibState, KribChange, Rib};
+pub use task::start;
+
+use crate::net::IpNetwork;
+
+/// Source of a route. Earlier variants win full ties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RouteProtocol {
+    Bgp,
+}
+
+/// A next hop as a protocol gives it: a gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ProtocolNextHop {
+    /// Not link-local, e.g. `192.0.2.1`. The kernel finds the interface.
+    Global(IpAddr),
+    /// `fe80::2` on `eth1`. A link-local address names a neighbor only on
+    /// its link.
+    LinkLocal(Ipv6Addr, InterfaceName),
+}
+
+/// A protocol's route, as it gives it and as the rib keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolRoute {
+    pub protocol: RouteProtocol,
+    pub prefix: IpNetwork,
+    pub next_hop: ProtocolNextHop,
+}
+
+/// A route as we write it to the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelRoute {
+    pub prefix: IpNetwork,
+    pub gateway: IpAddr,
+    /// Kernel index of a link-local gateway's interface.
+    pub ifindex: Option<u32>,
+}
+
+/// What krib does besides keeping interfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMode {
+    /// Interfaces only. Routes from protocols are dropped, and the
+    /// kernel's routes are left alone.
+    InterfacesOnly,
+    /// Also selects routes and installs them with this kernel metric.
+    InstallRoutes { metric: u32 },
+}
+
+/// An operation on krib.
+#[derive(Debug)]
+pub enum KribOp {
+    /// Changes to a protocol's best routes.
+    BestRouteChange(Vec<KribChange>),
+    /// Removes all routes of a protocol.
+    RemoveProtocol(RouteProtocol),
+    /// The interface with this name, if any.
+    InterfaceByName(InterfaceName, oneshot::Sender<Option<InterfaceInfo>>),
+    /// The interface that has this address of ours, if any.
+    InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
+    /// Deletes every installed route and stops krib.
+    Shutdown(oneshot::Sender<()>),
+}
+
+/// The kernel for this OS.
+#[cfg(target_os = "linux")]
+pub type SystemKernel = LinuxKernel;
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+pub type SystemKernel = BsdKernel;
+
+/// Handle to krib. Cheap to clone.
+#[derive(Clone)]
+pub struct KribClient {
+    tx: mpsc::UnboundedSender<KribOp>,
+}
+
+impl KribClient {
+    /// A client with no krib behind it: it finds no interfaces.
+    pub fn disconnected() -> Self {
+        let (tx, _) = mpsc::unbounded_channel();
+        KribClient { tx }
+    }
+
+    /// Applies changes to protocols' best routes. Does nothing if krib has stopped.
+    pub fn update(&self, changes: Vec<KribChange>) {
+        let _ = self.tx.send(KribOp::BestRouteChange(changes));
+    }
+
+    /// Removes all routes of a protocol. Does nothing if krib has stopped.
+    pub fn remove_protocol(&self, protocol: RouteProtocol) {
+        let _ = self.tx.send(KribOp::RemoveProtocol(protocol));
+    }
+
+    pub fn is_connected(&self) -> bool {
+        !self.tx.is_closed()
+    }
+
+    /// The interface with this name. None if there is none or krib has
+    /// stopped.
+    pub async fn interface(&self, name: &str) -> Option<InterfaceInfo> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let op = KribOp::InterfaceByName(name.to_string(), reply_tx);
+        self.tx.send(op).ok()?;
+        reply_rx.await.ok()?
+    }
+
+    /// The interface that has this address of ours. None if there is none
+    /// or krib has stopped.
+    pub async fn interface_with_addr(&self, addr: IpAddr) -> Option<InterfaceInfo> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(KribOp::InterfaceWithAddr(addr, reply_tx))
+            .ok()?;
+        reply_rx.await.ok()?
+    }
+
+    /// Deletes every installed route and stops krib.
+    pub async fn shutdown(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.tx.send(KribOp::Shutdown(reply_tx)).is_ok() {
+            let _ = reply_rx.await;
+        }
+    }
+}

@@ -11,7 +11,7 @@ ggrt uses a custom configuration language stored in `ggrt.conf`. The default pat
 ggrtd --config /path/to/ggrt.conf
 ```
 
-`ggrtd` runs every `service` block in the file. If you only run BGP, `ggbgpd` takes the same file and runs `service bgp` and `service rib`; other services are an error.
+`ggrtd` runs every `service` block in the file. If you only run BGP, `ggbgpd` takes the same file and runs `service bgp` and `service krib`; other services are an error.
 
 The daemon rewrites the file on every config change: a `ggsh` [configure mode](cli-reference.md#configure-mode) commit, and gRPC calls that change config such as `AddPeer`, `DisablePeer` or `AddPolicy`. Each write keeps the file it replaced as `ggrt.conf.prev`.
 
@@ -43,7 +43,7 @@ service <kind> {
 - Strings containing spaces or special characters must be double-quoted: `sys-descr "ggrt edge router"`.
 - A quoted string ends on the same line. There is no escape for `"`, so a value can't contain one. Control characters other than whitespace are rejected.
 - Boolean settings take the literal `true` or `false`.
-- Services: `service bgp { ... }` and `service rib { ... }`.
+- Services: `service bgp { ... }` and `service krib { ... }`.
 
 ## Server Settings
 
@@ -319,27 +319,30 @@ Use `telemetry { json {} }` for plain JSON lines, or `prometheus {}` to default
 the listener to `127.0.0.1:9273`. See [Metrics](metrics.md) for the sink
 formats and the full metric reference.
 
-## Rib
+## krib
 
-A `service rib` block installs the best routes in the kernel. Without it,
+A `service krib` block installs the best routes in the kernel. Without it,
 BGP still works, for route servers and reflectors, and installs nothing.
 
 ```
-service rib {
+service krib {
   metric 20
 }
 ```
 
 - `metric`: the kernel metric for all our routes. Default `20`. Set
-  another if a different routing daemon on the host uses 20. A change
-  reinstalls every route with the new metric.
+  another if a different routing daemon on the host uses 20. It can't be
+  0, the metric of routes added by hand. A change
+  takes effect when the daemon restarts.
 
 Our routes use kernel protocol 210 and the main table. `ip route show
 proto 210` lists them. We never change or delete routes others added.
-When several protocols offer the same prefix, the lowest admin distance
-wins: eBGP 20, iBGP 200.
 
-Installing routes needs root, or `CAP_NET_ADMIN`.
+Installing routes needs root, or `CAP_NET_ADMIN`, and works on Linux
+only for now. The daemon exits at startup if it can't install routes.
+We delete our routes when we stop, and any left from a crash when we
+start. When a link goes down, the kernel deletes our routes through it;
+we install them again when it comes back up.
 
 ## Policy and Sets
 
