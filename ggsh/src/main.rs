@@ -22,6 +22,7 @@ mod shell;
 mod util;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process;
 
 use ggrt::conf::fs::{default_socket_path, system_socket_path};
@@ -60,12 +61,7 @@ fn parse_args() -> (HashMap<Service, String>, Option<Vec<String>>) {
     }
 
     let bgp_addr = bgp_addr.unwrap_or_else(|| {
-        // The user's own daemon first, then the system one.
-        let mut sockets = vec![default_socket_path("ggbgpd")];
-        let system = system_socket_path("ggbgpd");
-        if !sockets.contains(&system) {
-            sockets.push(system);
-        }
+        let sockets = daemon_sockets(default_socket_path, system_socket_path);
         match sockets.iter().find(|socket| socket.exists()) {
             Some(socket) => format!("unix:{}", socket.display()),
             None => {
@@ -74,7 +70,7 @@ fn parse_args() -> (HashMap<Service, String>, Option<Vec<String>>) {
                     .map(|socket| socket.display().to_string())
                     .collect();
                 eprintln!(
-                    "no ggbgpd socket at {}; is it running? Or pass --bgp-addr <addr>",
+                    "no daemon socket at {}; is ggrtd or ggbgpd running? Or pass --bgp-addr <addr>",
                     tried.join(" or ")
                 );
                 process::exit(1);
@@ -92,4 +88,56 @@ fn parse_args() -> (HashMap<Service, String>, Option<Vec<String>>) {
     };
 
     (grpc_addrs, command)
+}
+
+/// A daemon's socket path, by daemon name.
+type SocketPath = fn(&str) -> PathBuf;
+
+/// Daemon sockets to try, in order: the user's own daemons, then the
+/// system's. `ggrtd` before `ggbgpd` in each.
+fn daemon_sockets(user: SocketPath, system: SocketPath) -> Vec<PathBuf> {
+    let mut sockets = Vec::new();
+    for socket_path in [user, system] {
+        for daemon in ["ggrtd", "ggbgpd"] {
+            let socket = socket_path(daemon);
+            if !sockets.contains(&socket) {
+                sockets.push(socket);
+            }
+        }
+    }
+    sockets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(daemon: &str) -> PathBuf {
+        PathBuf::from(format!("/run/user/1000/ggrt/{}.sock", daemon))
+    }
+
+    fn system(daemon: &str) -> PathBuf {
+        PathBuf::from(format!("/run/ggrt/{}.sock", daemon))
+    }
+
+    #[test]
+    fn test_daemon_sockets() {
+        let cases: [(SocketPath, &[&str]); 2] = [
+            (
+                user,
+                &[
+                    "/run/user/1000/ggrt/ggrtd.sock",
+                    "/run/user/1000/ggrt/ggbgpd.sock",
+                    "/run/ggrt/ggrtd.sock",
+                    "/run/ggrt/ggbgpd.sock",
+                ],
+            ),
+            // Root: the user's sockets are the system's.
+            (system, &["/run/ggrt/ggrtd.sock", "/run/ggrt/ggbgpd.sock"]),
+        ];
+        for (user_path, expected) in cases {
+            let expected: Vec<PathBuf> = expected.iter().map(PathBuf::from).collect();
+            assert_eq!(daemon_sockets(user_path, system), expected);
+        }
+    }
 }

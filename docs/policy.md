@@ -181,3 +181,25 @@ peer customer1 {
 Each family takes one `import` and one `export` policy. Setting it again through `ggsh configure` replaces the previous binding.
 
 The Tunnel Encapsulation attribute is removed before the import policy runs and after the export policy runs, unless the peer has `tunnel-encap-accept` or `tunnel-encap-send` (see [Tunnel Encapsulation](tunnel-encapsulation.md#filtering)). An export policy can't send tunnels to a peer without `tunnel-encap-send true`.
+
+### Without a Policy
+
+An eBGP peer with no policy for a family accepts and advertises nothing (RFC 8212). An iBGP peer accepts and advertises everything. A route that a policy neither accepts nor rejects gets the same treatment.
+
+To exchange every route with an eBGP peer, attach a policy that accepts all:
+
+```
+policy accept-all {
+  default accept
+}
+
+peer upstream1 {
+  addr 192.168.1.1
+  remote-as 65001
+
+  family ipv4 unicast {
+    import policy accept-all
+    export policy accept-all
+  }
+}
+```
