@@ -20,6 +20,7 @@ use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use thin_vec::ThinVec;
 
 /// Configuration for route generation
 #[derive(Debug, Clone)]
@@ -138,22 +139,22 @@ impl PeerRoute {
         };
         Path::new(PathAttrs {
             origin: self.origin,
-            as_path: as_path_segments,
+            as_path: as_path_segments.into(),
             next_hop: NextHopAddr::Ipv4(next_hop),
             source: RouteSource::Ebgp { peer_ip, bgp_id },
             local_pref: Some(100), // eBGP routes get LOCAL_PREF 100 in loc-rib
             med: self.med,
             atomic_aggregate: false,
             aggregator: None,
-            communities: self.communities.clone(),
-            extended_communities: vec![],
-            large_communities: vec![],
-            unknown_attrs: vec![],
+            communities: self.communities.clone().into(),
+            extended_communities: ThinVec::new(),
+            large_communities: ThinVec::new(),
+            unknown_attrs: ThinVec::new(),
             originator_id: None,
-            cluster_list: vec![],
+            cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
-            partial_attrs: vec![],
+            partial_attrs: ThinVec::new(),
         })
     }
 }

@@ -41,6 +41,7 @@ use ggrt::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType, Origin
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
+use thin_vec::{thin_vec, ThinVec};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -171,22 +172,22 @@ pub fn create_update_message(
 
     let path = Path::new(PathAttrs {
         origin,
-        as_path: as_path_segments,
+        as_path: as_path_segments.into(),
         next_hop: NextHopAddr::Ipv4(next_hop),
         source: RouteSource::Local,
         local_pref,
         med,
         atomic_aggregate: false,
         aggregator: None,
-        communities,
-        extended_communities: vec![],
-        large_communities: vec![],
-        unknown_attrs: vec![],
+        communities: communities.into(),
+        extended_communities: ThinVec::new(),
+        large_communities: ThinVec::new(),
+        unknown_attrs: ThinVec::new(),
         originator_id: None,
-        cluster_list: vec![],
+        cluster_list: ThinVec::new(),
         ls_attr: None,
         tunnel_encap: None,
-        partial_attrs: vec![],
+        partial_attrs: ThinVec::new(),
     });
 
     let update = UpdateMessage::new(
@@ -231,11 +232,11 @@ pub fn transform_path_for_ebgp_export(
                     asn_list: vec![local_asn as u32],
                 }];
                 new_segments.extend_from_slice(&attrs.as_path);
-                attrs.as_path = new_segments;
+                attrs.as_path = new_segments.into();
             }
         } else {
             // Empty AS_PATH, create new segment
-            attrs.as_path = vec![AsPathSegment {
+            attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
                 asn_list: vec![local_asn as u32],
             }];
@@ -305,21 +306,21 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
 
     Ok(Path::new(PathAttrs {
         origin,
-        as_path,
+        as_path: as_path.into(),
         next_hop: NextHopAddr::Ipv4(next_hop),
         source,
         local_pref: proto_path.local_pref,
         med: proto_path.med,
         atomic_aggregate: proto_path.atomic_aggregate,
         aggregator: None,
-        communities,
-        extended_communities: vec![],
-        large_communities: vec![],
-        unknown_attrs: vec![],
+        communities: communities.into(),
+        extended_communities: ThinVec::new(),
+        large_communities: ThinVec::new(),
+        unknown_attrs: ThinVec::new(),
         originator_id: None,
-        cluster_list: vec![],
+        cluster_list: ThinVec::new(),
         ls_attr: None,
         tunnel_encap: None,
-        partial_attrs: vec![],
+        partial_attrs: ThinVec::new(),
     }))
 }

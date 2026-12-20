@@ -722,7 +722,7 @@ mod tests {
             key: key(octet),
             path: create_test_path_with(test_peer_ip(), Ipv4Addr::new(192, 0, 2, 1), |p| {
                 p.remote_path_id = remote_path_id;
-                p.update_attrs(|attrs| attrs.communities = communities);
+                p.update_attrs(|attrs| attrs.communities = communities.into());
             }),
         })
     }
