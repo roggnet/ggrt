@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["bgp"]
+default = ["bgp", "jemalloc"]
 bgp = [
     "telemetry",
     "dep:clap",
@@ -16,12 +16,14 @@ bgp = [
     "dep:tower",
     "dep:tracing-subscriber",
 ]
+# jemalloc as ggbgpd's allocator. It returns freed memory to the OS.
+jemalloc = ["dep:tikv-jemallocator"]
 telemetry = ["dep:chrono", "dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 
 [[bin]]
 name = "ggbgpd"
 path = "src/bin/ggbgpd.rs"
-required-features = ["bgp"]
+required-features = ["bgp", "jemalloc"]
 
 [dependencies]
 libc = "0.2"
@@ -41,6 +43,7 @@ tokio-stream = { version = "0.1", optional = true }
 tonic = { workspace = true, optional = true }
 tower = { version = "0.4", features = ["util"], optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+tikv-jemallocator = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
