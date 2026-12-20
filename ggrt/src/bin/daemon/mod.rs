@@ -29,17 +29,21 @@ use ggrt::krib::{self, KribClient, RunMode};
 use std::error::Error;
 use std::ffi::c_char;
 use std::fs;
+use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process;
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 use tikv_jemallocator::Jemalloc;
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Builder;
 use tokio::signal::unix::{signal, Signal, SignalKind};
-use tokio::time::timeout;
-use tokio_stream::wrappers::UnixListenerStream;
+use tokio::time::{sleep, timeout, Sleep};
+use tokio_stream::Stream;
 use tonic::transport::Server;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::FmtSpan;
 
@@ -124,10 +128,15 @@ async fn serve(
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
 
+    let mut result = Ok(());
     let bgp = match server {
         Some(mut server) => {
             server.set_krib(krib.clone());
-            let bgp = serve_bgp(&grpc_socket, server, &mut sigterm, &mut sigint).await?;
+            let (bgp, grpc_ended) =
+                serve_bgp(&grpc_socket, server, &mut sigterm, &mut sigint).await?;
+            if let Some(reason) = grpc_ended {
+                result = Err(format!("gRPC server ended: {reason}").into());
+            }
             Some(bgp)
         }
         None => {
@@ -150,16 +159,17 @@ async fn serve(
     {
         error!("krib shutdown timed out");
     }
-    Ok(())
+    result
 }
 
-/// Starts BGP and its gRPC service, and serves until a signal.
+/// Starts BGP and its gRPC service, and serves until a signal or the gRPC
+/// server ends. Returns why the gRPC server ended, if it did.
 async fn serve_bgp(
     grpc_socket: &Path,
     server: BgpServer,
     sigterm: &mut Signal,
     sigint: &mut Signal,
-) -> Result<Bgp, Box<dyn Error>> {
+) -> Result<(Bgp, Option<String>), Box<dyn Error>> {
     let socket = conf_fs::bind_socket(grpc_socket).map_err(|e| {
         format!(
             "gRPC socket {}: {}; pick another path with --grpc-socket <path>",
@@ -181,17 +191,73 @@ async fn serve_bgp(
     let bgp = server.start().await?;
     let grpc_service = BgpGrpcService::new(bgp.clone());
 
+    let mut grpc_ended = None;
     tokio::select! {
-        result = Server::builder()
+        served = Server::builder()
             .add_service(BgpServiceServer::new(grpc_service))
             .serve_with_incoming(UnixListenerStream::new(socket)) => {
-            if let Err(e) = result {
-                error!(error = %e, "gRPC server error");
-            }
+            let reason = match served {
+                Ok(()) => "stopped".to_string(),
+                Err(e) => e.to_string(),
+            };
+            error!(error = %reason, "gRPC server ended; shutting down");
+            grpc_ended = Some(reason);
         },
         _ = wait_for_signal(sigterm, sigint) => {},
     }
-    Ok(bgp)
+    Ok((bgp, grpc_ended))
+}
+
+/// Pause before accepting again after a failed accept.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// gRPC clients accepted on a Unix socket, for `serve_with_incoming`.
+/// Accept errors such as running out of file descriptors are logged and
+/// retried, never passed on: tonic stops serving on most of them.
+struct UnixListenerStream {
+    listener: UnixListener,
+    retry: Option<Pin<Box<Sleep>>>,
+    failing: bool,
+}
+
+impl UnixListenerStream {
+    fn new(listener: UnixListener) -> Self {
+        Self {
+            listener,
+            retry: None,
+            failing: false,
+        }
+    }
+}
+
+impl Stream for UnixListenerStream {
+    type Item = io::Result<UnixStream>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(retry) = this.retry.as_mut() {
+                ready!(retry.as_mut().poll(cx));
+                this.retry = None;
+            }
+            match ready!(this.listener.poll_accept(cx)) {
+                Ok((stream, _)) => {
+                    if this.failing {
+                        this.failing = false;
+                        info!("accepting gRPC clients again");
+                    }
+                    return Poll::Ready(Some(Ok(stream)));
+                }
+                Err(e) => {
+                    if !this.failing {
+                        this.failing = true;
+                        warn!(error = %e, "failed to accept gRPC client; retrying");
+                    }
+                    this.retry = Some(Box::pin(sleep(ACCEPT_RETRY)));
+                }
+            }
+        }
+    }
 }
 
 async fn wait_for_signal(sigterm: &mut Signal, sigint: &mut Signal) {
