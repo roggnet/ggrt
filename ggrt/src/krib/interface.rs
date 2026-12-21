@@ -17,6 +17,7 @@
 use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU32;
 use std::ptr;
 
 use libc::{
@@ -24,14 +25,28 @@ use libc::{
     IFF_RUNNING, IFF_UP,
 };
 
+/// An interface's index in the kernel, never 0. A rename keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InterfaceIndex(NonZeroU32);
+
+impl InterfaceIndex {
+    /// None if `index` is 0: the kernel's "no interface".
+    pub fn new(index: u32) -> Option<Self> {
+        NonZeroU32::new(index).map(InterfaceIndex)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
 /// An interface's name, e.g. `eth1`.
 pub type InterfaceName = String;
 
 /// A network interface and its addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceInfo {
-    /// Kernel interface index.
-    pub index: u32,
+    pub index: InterfaceIndex,
     pub name: InterfaceName,
     pub addrs: Vec<IpAddr>,
     /// Admin up, with carrier.
@@ -72,9 +87,9 @@ pub(super) fn read_interfaces() -> io::Result<Vec<InterfaceInfo>> {
             None => {
                 // SAFETY: `name` is a NUL-terminated string.
                 let index = unsafe { if_nametoindex(name.as_ptr()) };
-                if index == 0 {
+                let Some(index) = InterfaceIndex::new(index) else {
                     continue;
-                }
+                };
                 let up_flags = (IFF_UP | IFF_RUNNING) as c_uint;
                 interfaces.push(InterfaceInfo {
                     index,
@@ -119,6 +134,12 @@ unsafe fn ip_addr(entry: &ifaddrs) -> Option<IpAddr> {
     }
 }
 
+/// The index, which must be valid.
+#[cfg(test)]
+pub(super) fn interface_index(index: u32) -> InterfaceIndex {
+    InterfaceIndex::new(index).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,14 +151,21 @@ mod tests {
             .iter()
             .find(|iface| iface.addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)))
             .expect("loopback interface");
-        assert!(loopback.index > 0);
         assert!(loopback.up);
+    }
+
+    #[test]
+    fn test_interface_index() {
+        assert_eq!(InterfaceIndex::new(0), None);
+        for index in [1, u32::MAX] {
+            assert_eq!(InterfaceIndex::new(index).unwrap().get(), index);
+        }
     }
 
     #[test]
     fn test_link_local() {
         let interface = |addrs: &[&str]| InterfaceInfo {
-            index: 2,
+            index: interface_index(2),
             name: "eth0".to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
             up: true,

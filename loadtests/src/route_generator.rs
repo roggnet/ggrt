@@ -141,7 +141,11 @@ impl PeerRoute {
             origin: self.origin,
             as_path: as_path_segments.into(),
             next_hop: NextHopAddr::Ipv4(next_hop),
-            source: RouteSource::Ebgp { peer_ip, bgp_id },
+            source: RouteSource::Ebgp {
+                peer_ip,
+                bgp_id,
+                multihop: false,
+            },
             local_pref: Some(100), // eBGP routes get LOCAL_PREF 100 in loc-rib
             med: self.med,
             atomic_aggregate: false,

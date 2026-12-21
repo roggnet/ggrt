@@ -17,7 +17,7 @@ use crate::bgp::table::{Path, RouteKey, RoutePath, RouteSource};
 use crate::bgp::wire::msg_update::{NlriField, UpdateMessage};
 use std::sync::Arc;
 
-use super::{Peer, RouteChanges, SessionType, Withdrawal};
+use super::{is_multihop, Peer, RouteChanges, SessionType, Withdrawal};
 
 impl Peer {
     /// Parse a BGP UPDATE message into structured route changes.
@@ -68,8 +68,13 @@ impl Peer {
             return vec![];
         };
         let session_type = self.session_type.unwrap_or(SessionType::Ebgp);
-        let source =
-            RouteSource::from_session(session_type, self.addr, peer_bgp_id, self.config.rr_client);
+        let source = RouteSource::from_session(
+            session_type,
+            self.addr,
+            peer_bgp_id,
+            self.config.rr_client,
+            is_multihop(&self.config, session_type),
+        );
 
         [NlriField::Classic, NlriField::MpReach]
             .into_iter()

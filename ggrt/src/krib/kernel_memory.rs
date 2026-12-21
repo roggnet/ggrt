@@ -17,10 +17,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::mpsc::UnboundedSender;
-
 use super::interface::InterfaceInfo;
-use super::kernel::{fib_route, FibRoute, Kernel, KernelError, KernelEvent};
+use super::kernel::{fib_route, FibRoute, Kernel, KernelError, KernelEvent, KernelEventSender};
 use super::KernelRoute;
 use crate::net::IpNetwork;
 
@@ -28,11 +26,11 @@ use crate::net::IpNetwork;
 struct MemoryState {
     /// Our routes and their metrics.
     routes: HashMap<IpNetwork, (KernelRoute, u32)>,
-    /// Others' routes, by prefix and metric.
+    /// Other programs' routes, by prefix and metric.
     others: HashMap<(IpNetwork, u32), FibRoute>,
     errors: HashMap<IpNetwork, KernelError>,
     interfaces: Vec<InterfaceInfo>,
-    subscribers: Vec<UnboundedSender<KernelEvent>>,
+    subscribers: Vec<KernelEventSender>,
 }
 
 /// Kernel routes kept in memory. Clones share the same state.
@@ -78,11 +76,14 @@ impl MemoryKernel {
     /// Adds or replaces another program's route, with an event if `notify`.
     pub fn add_other_route(&self, route: FibRoute, notify: bool) {
         let mut state = self.lock();
-        state
+        let replaced = state
             .others
             .insert((route.prefix, route.metric), route.clone());
         if notify {
-            state.notify(KernelEvent::RouteAdded(route));
+            state.notify(match replaced {
+                Some(_) => KernelEvent::RouteReplaced(route),
+                None => KernelEvent::RouteAdded(route),
+            });
         }
     }
 
@@ -126,7 +127,7 @@ impl MemoryKernel {
 impl MemoryState {
     fn notify(&mut self, event: KernelEvent) {
         self.subscribers
-            .retain(|events_tx| events_tx.send(event.clone()).is_ok());
+            .retain(|events_tx| events_tx.send(event.clone()));
     }
 }
 
@@ -196,7 +197,7 @@ impl Kernel for MemoryKernel {
         Ok(self.lock().interfaces.clone())
     }
 
-    fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
+    fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
         self.lock().subscribers.push(events_tx);
         Ok(())
     }

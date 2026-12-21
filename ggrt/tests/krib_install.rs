@@ -17,14 +17,35 @@
 mod utils;
 pub use utils::*;
 
-use ggrt::bgp::grpc::proto::SessionConfig;
-use ggrt::krib::{InterfaceInfo, KernelNextHop, KernelRoute, MemoryKernel};
+use ggrt::bgp::grpc::proto::{ListRoutesRequest, SessionConfig};
+use ggrt::krib::{
+    self, FibNextHop, FibRoute, FibRouteKind, InterfaceIndex, InterfaceInfo, KernelNextHop,
+    KernelRoute, KribChange, MemoryKernel, Neighbor, NextHop, ProtocolRoute, RouteProtocol,
+    RunMode, Via, Weight,
+};
 use ggrt::net::IpNetwork;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-async fn setup() -> (TestServer, FakePeer, MemoryKernel) {
+fn lo_index() -> InterfaceIndex {
+    InterfaceIndex::new(1).unwrap()
+}
+
+/// A kernel with lo up, on 127.0.0.0/8.
+fn kernel_with_lo() -> MemoryKernel {
     let kernel = MemoryKernel::new();
+    kernel.set_interfaces(vec![InterfaceInfo {
+        index: lo_index(),
+        name: "lo".to_string(),
+        addrs: vec!["127.0.0.1".parse().unwrap()],
+        up: true,
+    }]);
+    kernel.add_other_route(other_route("127.0.0.0/8", None), false);
+    kernel
+}
+
+async fn setup() -> (TestServer, FakePeer, MemoryKernel) {
+    let kernel = kernel_with_lo();
     let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
     add_passive_peer(&mut config, "127.0.0.2");
     let server = start_test_server_with_krib(config, kernel.clone()).await;
@@ -48,10 +69,13 @@ fn installed(prefixes: &[&str], gateway: &str) -> HashMap<IpNetwork, KernelRoute
             let prefix: IpNetwork = prefix.parse().unwrap();
             let route = KernelRoute {
                 prefix,
-                next_hops: vec![KernelNextHop {
-                    gateway: gateway.parse().unwrap(),
-                    ifindex: None,
-                    weight: 1,
+                nhs: vec![KernelNextHop {
+                    neighbor: Neighbor {
+                        addr: gateway.parse().unwrap(),
+                        ifindex: lo_index(),
+                        onlink: false,
+                    },
+                    weight: Weight::ONE,
                 }],
             };
             (prefix, route)
@@ -102,14 +126,26 @@ async fn test_bgp_shutdown_removes_routes() {
 }
 
 #[tokio::test]
+async fn test_routes_deleted_once_every_client_is_gone() {
+    let kernel = kernel_with_lo();
+    let krib = krib::start(kernel.clone(), RunMode::InstallRoutes { metric: 20 })
+        .await
+        .unwrap();
+    krib.update(vec![KribChange::Set(ProtocolRoute {
+        protocol: RouteProtocol::Bgp,
+        prefix: "10.0.0.0/24".parse().unwrap(),
+        nhs: BTreeMap::from([(NextHop::Direct("127.0.0.2".parse().unwrap()), Weight::ONE)]),
+    })]);
+    poll_kernel(&kernel, installed(&["10.0.0.0/24"], "127.0.0.2")).await;
+
+    // The kernel still has its event sender.
+    drop(krib);
+    poll_kernel(&kernel, HashMap::new()).await;
+}
+
+#[tokio::test]
 async fn test_link_local_next_hop_goes_through_session_interface() {
-    let kernel = MemoryKernel::new();
-    kernel.set_interfaces(vec![InterfaceInfo {
-        index: 1,
-        name: "lo".to_string(),
-        addrs: vec!["127.0.0.1".parse().unwrap()],
-        up: true,
-    }]);
+    let kernel = kernel_with_lo();
     let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
     let server = start_test_server_with_krib(config, kernel.clone()).await;
     server
@@ -155,11 +191,114 @@ async fn test_link_local_next_hop_goes_through_session_interface() {
     let prefix: IpNetwork = "2001:db9::/32".parse().unwrap();
     let route = KernelRoute {
         prefix,
-        next_hops: vec![KernelNextHop {
-            gateway: IpAddr::V6(link_local),
-            ifindex: Some(1),
-            weight: 1,
+        nhs: vec![KernelNextHop {
+            neighbor: Neighbor {
+                addr: IpAddr::V6(link_local),
+                ifindex: lo_index(),
+                onlink: false,
+            },
+            weight: Weight::ONE,
         }],
     };
     poll_kernel(&kernel, HashMap::from([(prefix, route)])).await;
+}
+
+/// Another program's route out of interface 1, through `gateway` if any.
+fn other_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
+    FibRoute {
+        prefix: prefix.parse().unwrap(),
+        metric: 0,
+        ours: false,
+        kind: FibRouteKind::Unicast,
+        nhs: vec![FibNextHop {
+            via: gateway.map_or(Via::Interface(lo_index()), |gateway| {
+                Via::Gateway(Neighbor {
+                    addr: gateway.parse().unwrap(),
+                    ifindex: lo_index(),
+                    onlink: false,
+                })
+            }),
+            weight: Weight::ONE,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn test_ibgp_next_hop_resolves_through_kernel_routes() {
+    let kernel = kernel_with_lo();
+    kernel.add_other_route(other_route("0.0.0.0/0", Some("127.0.0.9")), false);
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    add_passive_peer(&mut config, "127.0.0.2");
+    let server = start_test_server_with_krib(config, kernel.clone()).await;
+    let mut peer = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+        None,
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_import_accept_all(&server, "127.0.0.2").await;
+
+    // Next hop 10.255.0.1, a loopback reached through the IGP.
+    peer.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_empty(),
+            &attr_next_hop(Ipv4Addr::new(10, 255, 0, 1)),
+            &attr_local_pref(100),
+        ],
+        &[24, 10, 0, 0],
+        None,
+    ))
+    .await;
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| {
+                    routes
+                        .iter()
+                        .any(|route| route_has_prefix(route, "10.0.0.0/24"))
+                })
+        },
+        "route 10.0.0.0/24 in the Loc-RIB",
+    )
+    .await;
+    poll_while(
+        || async { kernel.routes().is_empty() },
+        Duration::from_secs(1),
+        "installed through the default route",
+    )
+    .await;
+
+    let installed_via = |gateway: &str| {
+        let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
+        let route = KernelRoute {
+            prefix,
+            nhs: vec![KernelNextHop {
+                neighbor: Neighbor {
+                    addr: gateway.parse().unwrap(),
+                    ifindex: lo_index(),
+                    onlink: false,
+                },
+                weight: Weight::ONE,
+            }],
+        };
+        HashMap::from([(prefix, route)])
+    };
+    kernel.add_other_route(other_route("10.255.0.0/16", Some("127.0.0.3")), true);
+    poll_kernel(&kernel, installed_via("127.0.0.3")).await;
+
+    // The IGP moves the next hop: our route follows.
+    kernel.add_other_route(other_route("10.255.0.1/32", Some("127.0.0.4")), true);
+    poll_kernel(&kernel, installed_via("127.0.0.4")).await;
+
+    kernel.delete_other_route("10.255.0.1/32".parse().unwrap(), 0, true);
+    kernel.delete_other_route("10.255.0.0/16".parse().unwrap(), 0, true);
+    poll_kernel(&kernel, HashMap::new()).await;
 }

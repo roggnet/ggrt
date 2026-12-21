@@ -80,7 +80,7 @@ peer upstream1 {
   damp-peer-oscillations true
   md5-key-file /etc/ggrt/peer1.key
   ttl-min 255
-  hops direct
+  multihop false
   local-addr 10.0.0.1
   next-hop-self false
   graceful-shutdown false
@@ -116,7 +116,7 @@ peer upstream1 {
 
 The block header is the peer's name, which ggsh uses to refer to it. Names and addresses must be unique.
 
-An eBGP peer that isn't directly connected, such as one peered over loopbacks or a route collector, needs `hops multiple`.
+An eBGP peer that isn't directly connected, such as one peered over loopbacks or a route collector, needs `multihop true`.
 
 To peer with an IPv6 link-local address, add the interface it is on after a `%`, as in `fe80::1%eth0`. We dial out of that interface and accept connections from that address only on it.
 
@@ -127,7 +127,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `port` | u16 | TCP port (default 179). |
 | `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. |
 | `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. |
-| `hops` | `direct` or `multiple` | How far away the peer is. `direct`: on a subnet of one of our interfaces, and we send with TTL 1. `multiple`: several hops away, TTL 255. Unset: `direct` for eBGP, `multiple` for iBGP. With `ttl-min`, we always send with TTL 255. |
+| `multihop` | bool | Whether the peer may be several hops away. `false`: it must be on a subnet of one of our interfaces, and we send with TTL 1. `true`: we send with TTL 255. Unset: `false` for eBGP, `true` for iBGP. With `ttl-min`, we always send with TTL 255. |
 | `local-addr` | IP | Source IP of our connections to the peer. Unset, the OS picks it. |
 | `passive` | bool | Do not initiate connections. |
 | `next-hop-self` | bool | Rewrite NEXT_HOP to self when advertising. |
@@ -355,11 +355,25 @@ route at it in the main table. We never change routes at other metrics.
 
 Installing routes needs root, or `CAP_NET_ADMIN`, and works on Linux
 only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
-5.2 or later. The daemon exits at startup if it can't install routes.
+5.2 or later. On FreeBSD the daemon exits at startup if there is a
+`service krib` block. On Linux without the permission, it logs an error
+for the routes it can't install and keeps running, unless it finds
+routes left from a crash that it can't delete: then it exits.
+
 We delete our routes when we stop, and any left from a crash when we
 start. When a link goes down, the kernel deletes our routes through it;
 we install them again when it comes back up. If someone else deletes or
 changes one of our routes, we install it again.
+
+Next hops from a peer with `multihop false` (eBGP by default) must be on a
+connected subnet. Next hops from a peer with `multihop true` (iBGP by
+default) are looked up in the kernel's routing table, the IGP's routes
+and our own included, and we install the gateway they are reached
+through. The default route doesn't count. If the route to a next hop
+changes, for example the IGP moves it to another gateway, we rewrite
+our routes through it to match. A route whose next hop can't be reached
+isn't installed, but BGP still selects and advertises it. A future
+release will fix this: BGP will skip such routes and pick another path.
 
 When a link loses carrier but stays up, the kernel keeps routes through
 it and still forwards with them, until the BGP session fails. To make

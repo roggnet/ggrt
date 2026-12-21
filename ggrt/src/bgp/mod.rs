@@ -93,6 +93,25 @@ pub(crate) mod test_helpers {
         }
     }
 
+    /// An eBGP peer's route source, single-hop.
+    pub fn ebgp_source(peer_ip: IpAddr, bgp_id: Ipv4Addr) -> RouteSource {
+        RouteSource::Ebgp {
+            peer_ip,
+            bgp_id,
+            multihop: false,
+        }
+    }
+
+    /// An iBGP peer's route source, multihop and not an RR client.
+    pub fn ibgp_source(peer_ip: IpAddr, bgp_id: Ipv4Addr) -> RouteSource {
+        RouteSource::Ibgp {
+            peer_ip,
+            bgp_id,
+            rr_client: false,
+            multihop: true,
+        }
+    }
+
     pub fn create_test_path(peer_ip: IpAddr, bgp_id: Ipv4Addr) -> Arc<Path> {
         Arc::new(Path::new(PathAttrs {
             origin: Origin::IGP,
@@ -101,7 +120,7 @@ pub(crate) mod test_helpers {
                 asn_list: vec![100, 200],
             }],
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-            source: RouteSource::Ebgp { peer_ip, bgp_id },
+            source: ebgp_source(peer_ip, bgp_id),
             local_pref: Some(100),
             med: Some(0),
             atomic_aggregate: false,
@@ -130,7 +149,7 @@ pub(crate) mod test_helpers {
                 asn_list: vec![100, 200],
             }],
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-            source: RouteSource::Ebgp { peer_ip, bgp_id },
+            source: ebgp_source(peer_ip, bgp_id),
             local_pref: Some(100),
             med: Some(0),
             atomic_aggregate: false,

@@ -61,6 +61,20 @@ pub enum IpNetwork {
 }
 
 impl IpNetwork {
+    /// The /32 or /128 of an address.
+    pub fn host(addr: IpAddr) -> Self {
+        match addr {
+            IpAddr::V4(addr) => IpNetwork::V4(Ipv4Net {
+                addr,
+                prefix_length: 32,
+            }),
+            IpAddr::V6(addr) => IpNetwork::V6(Ipv6Net {
+                addr,
+                prefix_length: 128,
+            }),
+        }
+    }
+
     /// Get the prefix length of this network
     pub fn prefix_len(&self) -> u8 {
         match self {

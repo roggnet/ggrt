@@ -21,10 +21,10 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::WeakUnboundedSender;
 
-use super::interface::InterfaceInfo;
-use super::KernelRoute;
+use super::interface::{InterfaceIndex, InterfaceInfo};
+use super::{KernelRoute, KribOp, Weight};
 use crate::net::IpNetwork;
 
 /// Wait before opening a new watch socket after an error.
@@ -38,21 +38,70 @@ pub enum KernelEvent {
     /// Another process added or replaced a route in the main table. Our
     /// writes are filtered out.
     RouteAdded(FibRoute),
+    /// It took the place of a route with its prefix and metric.
+    RouteReplaced(FibRoute),
     /// Another process deleted a route in the main table, or the kernel did.
     RouteDeleted(FibRoute),
     /// Route events were lost. Read routes again.
     RoutesLost,
 }
 
+/// Sends kernel events to krib, in the same queue as its clients' ops. Doesn't
+/// keep krib running once every client is gone.
+#[derive(Debug, Clone)]
+pub struct KernelEventSender(WeakUnboundedSender<KribOp>);
+
+impl KernelEventSender {
+    pub(super) fn new(ops_tx: WeakUnboundedSender<KribOp>) -> Self {
+        KernelEventSender(ops_tx)
+    }
+
+    /// Returns false if krib has stopped.
+    pub fn send(&self, event: KernelEvent) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|ops_tx| ops_tx.send(KribOp::KernelEvent(event)).is_ok())
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.0.upgrade().is_none_or(|ops_tx| ops_tx.is_closed())
+    }
+}
+
+/// A neighbor on an interface, e.g. `192.0.2.1 dev eth0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Neighbor {
+    pub addr: IpAddr,
+    pub ifindex: InterfaceIndex,
+    /// On the link even if no connected subnet covers it.
+    pub onlink: bool,
+}
+
+/// How a route in the kernel's table sends traffic, and out of which
+/// interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Via {
+    /// To a router, e.g. `via 192.0.2.1 dev eth0`.
+    Gateway(Neighbor),
+    /// Straight out of the interface, e.g. a connected subnet.
+    Interface(InterfaceIndex),
+}
+
+impl Via {
+    pub fn ifindex(self) -> InterfaceIndex {
+        match self {
+            Via::Gateway(neighbor) => neighbor.ifindex,
+            Via::Interface(ifindex) => ifindex,
+        }
+    }
+}
+
 /// A next hop of a route in the kernel's table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FibNextHop {
-    /// None for a route straight out of an interface, e.g. a connected
-    /// subnet.
-    pub gateway: Option<IpAddr>,
-    pub ifindex: Option<u32>,
+    pub via: Via,
     /// Share of the route's traffic: 1 unless multipath.
-    pub weight: u16,
+    pub weight: Weight,
 }
 
 /// What a route in the kernel's table does with traffic.
@@ -77,7 +126,7 @@ pub struct FibRoute {
     pub ours: bool,
     pub kind: FibRouteKind,
     /// Several with ECMP. None unless unicast.
-    pub next_hops: Vec<FibNextHop>,
+    pub nhs: Vec<FibNextHop>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,12 +152,11 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
         metric,
         ours: true,
         kind: FibRouteKind::Unicast,
-        next_hops: route
-            .next_hops
+        nhs: route
+            .nhs
             .iter()
             .map(|next_hop| FibNextHop {
-                gateway: Some(next_hop.gateway),
-                ifindex: next_hop.ifindex,
+                via: Via::Gateway(next_hop.neighbor),
                 weight: next_hop.weight,
             })
             .collect(),
@@ -177,5 +225,5 @@ pub trait Kernel: Send + 'static {
 
     /// Sends `events` each change in the kernel, until krib is gone: to
     /// interfaces, and to routes others make.
-    fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError>;
+    fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError>;
 }

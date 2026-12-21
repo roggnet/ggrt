@@ -101,6 +101,7 @@ fn update_checks(fmt: MessageFormat, body: &[u8], first: &UpdateMessage, second:
     let source = RouteSource::Ebgp {
         peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         bgp_id: Ipv4Addr::new(192, 0, 2, 1),
+        multihop: false,
     };
     for field in [NlriField::Classic, NlriField::MpReach] {
         let _ = Path::from_update_msg(first, field, source, fmt.use_4byte_asn);

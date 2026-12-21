@@ -21,7 +21,7 @@ crates:
       management ops. `server/handle.rs` is the `Server` handle.
     - `policy`, `rpki` (RTR), `bmp`, `grpc`.
   - `src/krib` - krib (`ggrt::krib`): routes from every protocol,
-    selection by admin distance, and kernel installs through a backend.
+    selection, next hop resolution, and kernel installs.
   - Shared by all protocols:
     - `src/conf` - the `ggrt.conf` config language: parser and BGP config
       model.
@@ -39,7 +39,7 @@ crates:
 - `proto/bgp.proto` - the gRPC API, compiled by `ggrt/build.rs`.
 - `docker/` - Dockerfile and compose file.
 - `docs/` - user and developer docs, plain Markdown.
-- `spec/` - one design spec per feature, not published.
+- `docs/spec/` - design specs, one or two pages per feature.
 - `systests/` - shell system tests against release binaries (`linux.sh`
   needs root).
 - `loadtests/` - load tests against a release `ggbgpd` (excluded from
@@ -53,15 +53,15 @@ no CLI flags. `ggsh` is the operator shell, e.g. `ggsh show bgp summary`.
 
 - ggrt is a routing stack: several protocols and krib in one repo.
 - BGP is the first protocol and the current focus.
-- More will follow: krib (interfaces, selection, kernel installs),
-  OSPF, static and BFD.
+- krib does interfaces, next hop resolution and kernel installs. More
+  protocols will follow: OSPF, static and BFD.
 - `ggrt::conf`, `ggrt::net`, `ggrt::telemetry`, `ggsh` and `proto/` are
   shared by all protocols.
 - Each protocol is a module of the `ggrt` crate (`ggrt::bgp`, later
   `ggrt::ospf`). There is no crate per protocol.
 - One process: `ggrtd` runs krib and every protocol with a `service`
   block in `ggrt.conf`, as tasks. `ggbgpd` is BGP and krib, for users
-  who run just BGP. See [spec/krib.md](spec/krib.md).
+  who run just BGP. See [docs/spec/krib.md](docs/spec/krib.md).
 - One release tarball carries both binaries. Two Docker images:
   `roggnet/ggrt` runs `ggrtd`, `roggnet/ggbgpd` runs `ggbgpd`.
 
@@ -77,9 +77,11 @@ no CLI flags. `ggsh` is the operator shell, e.g. `ggsh show bgp summary`.
 - User docs: [docs/configuration.md](docs/configuration.md),
   [docs/policy.md](docs/policy.md), [docs/cli-reference.md](docs/cli-reference.md),
   [docs/metrics.md](docs/metrics.md), [docs/library.md](docs/library.md).
-- Specs in `spec/`, one per feature: what it does today, then its future
-  work. [spec/krib.md](spec/krib.md) - krib: kernel installs, interfaces,
-  the rib, and the plan for next hop resolution and tracking.
+- Specs in `docs/spec/`: one page per feature for what it does today, and
+  one for future work if it needs it. [docs/spec/krib.md](docs/spec/krib.md) -
+  krib: kernel installs, interfaces, the rib, next hop groups and
+  resolution. [docs/spec/krib-future.md](docs/spec/krib-future.md) - what's
+  next for krib.
 
 Read the relevant one before changing that area. Update it when you change
 behavior it describes. Before working on a feature with a spec, read it;
@@ -89,6 +91,8 @@ plain, and without every detail. Readers care about behavior, not code:
 don't name source files, functions or types, and don't describe how the
 code works or what a file contains. Pointing at examples and test helpers
 is fine.
+Specs in `docs/spec/` may also name types. Don't split a feature into
+many small pages. Use tables and bullets, no walls of text.
 
 ## Commands
 

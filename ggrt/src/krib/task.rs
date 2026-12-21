@@ -15,23 +15,20 @@
 //! The krib task: applies ops to the rib and writes selected routes to
 //! the kernel.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::IpAddr;
+use std::collections::{BTreeMap, HashSet};
 
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{error, warn};
 
-use super::fib::Fib;
-use super::interface::InterfaceInfo;
-use super::kernel::{fib_route, Kernel, KernelError, KernelEvent};
-use super::rib::{FibState, Rib, RibRoute};
-use super::{
-    KernelNextHop, KernelRoute, KribClient, KribOp, KribStats, ProtocolNextHop, RunMode,
-    WeightedNextHop,
-};
+use super::interface::{InterfaceIndex, InterfaceInfo};
+use super::kernel::{Kernel, KernelError, KernelEvent, KernelEventSender};
+use super::rib::Rib;
+use super::table_route::FibState;
+use super::{KernelRoute, KribClient, KribOp, KribStats, RunMode};
 use crate::net::IpNetwork;
 
-/// Most pending prefixes written to the kernel between channel drains.
+/// Most prefixes written to the kernel at once. Ops are handled between
+/// chunks.
 const WRITE_CHUNK: usize = 1000;
 
 /// Starts the krib task. To install routes, krib first deletes our routes
@@ -41,66 +38,51 @@ pub async fn start<B: Kernel>(mut kernel: B, run_mode: RunMode) -> Result<KribCl
     if let RunMode::InstallRoutes { .. } = run_mode {
         kernel.delete_all_routes().await?;
     }
-    let (tx, rx) = mpsc::unbounded_channel();
-    let (events_tx, events) = mpsc::unbounded_channel();
-    kernel.subscribe(events_tx)?;
+    let (tx, ops) = mpsc::unbounded_channel();
+    kernel.subscribe(KernelEventSender::new(tx.downgrade()))?;
     let interfaces = kernel.interfaces().await?;
 
-    let task = KribTask {
-        rib: Rib::new(),
-        fib: Fib::default(),
+    let mut task = KribTask {
+        rib: Rib::new(run_mode.metric()),
         kernel,
         run_mode,
-        events,
+        ops,
         interfaces,
         install_failures: BTreeMap::new(),
     };
-    tokio::spawn(task.run(rx));
+    task.rib.set_up_interfaces(up_interfaces(&task.interfaces));
+    tokio::spawn(task.run());
     Ok(KribClient { tx })
 }
 
 struct KribTask<B: Kernel> {
-    /// Our routing table: the routes our daemons want.
     rib: Rib,
-    /// The kernel's routing table: the routes in its main table.
-    fib: Fib,
     kernel: B,
     run_mode: RunMode,
-    events: mpsc::UnboundedReceiver<KernelEvent>,
+    /// From clients, and the kernel's events.
+    ops: mpsc::UnboundedReceiver<KribOp>,
     interfaces: Vec<InterfaceInfo>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
 }
 
 impl<B: Kernel> KribTask<B> {
-    async fn run(mut self, mut ops: mpsc::UnboundedReceiver<KribOp>) {
-        self.resync_fib().await;
+    /// Handles every op in the queue before each write, so a burst costs one
+    /// write.
+    async fn run(mut self) {
+        self.read_routes().await;
         loop {
-            // Nothing to write: wait for an op or a kernel event.
-            if !self.rib.has_pending() {
-                tokio::select! {
-                    op = ops.recv() => {
-                        let Some(op) = op else {
-                            break;
-                        };
-                        if self.handle_op(op).await {
-                            return;
-                        }
-                    }
-                    Some(event) = self.events.recv() => self.handle_kernel_event(event).await,
-                }
+            if self.rib.has_work() && self.ops.is_empty() {
+                self.write_routes().await;
+                continue;
             }
-            // Handle everything queued, so a burst costs one write, then
-            // write one chunk.
-            self.handle_queued_kernel_events().await;
-            while let Ok(op) = ops.try_recv() {
-                if self.handle_op(op).await {
-                    return;
-                }
+            let Some(op) = self.ops.recv().await else {
+                break;
+            };
+            if self.handle_op(op).await {
+                break;
             }
-            self.write_pending().await;
         }
-        // Every client is gone.
         self.delete_installed().await;
     }
 
@@ -109,24 +91,22 @@ impl<B: Kernel> KribTask<B> {
         match op {
             KribOp::InterfaceByName(name, reply) => {
                 let found = self
-                    .current_interfaces()
-                    .await
+                    .interfaces
                     .iter()
                     .find(|interface| interface.name == name);
                 let _ = reply.send(found.cloned());
             }
             KribOp::InterfaceWithAddr(addr, reply) => {
                 let found = self
-                    .current_interfaces()
-                    .await
+                    .interfaces
                     .iter()
                     .find(|interface| interface.addrs.contains(&addr));
                 let _ = reply.send(found.cloned());
             }
             KribOp::FibLookup(addr, reply) => {
-                self.handle_queued_kernel_events().await;
-                let _ = reply.send(self.fib.lookup(addr).cloned());
+                let _ = reply.send(self.rib.kernel_lookup(addr));
             }
+            KribOp::KernelEvent(event) => self.handle_kernel_event(event).await,
             KribOp::Stats(reply) => {
                 let stats = match self.run_mode {
                     RunMode::InterfacesOnly => None,
@@ -156,177 +136,79 @@ impl<B: Kernel> KribTask<B> {
     }
 
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
-        match event {
-            KernelEvent::InterfacesChanged => self.read_interfaces().await,
-            KernelEvent::RouteAdded(route) => {
-                let prefix = route.prefix;
-                self.fib.add(route);
-                self.repair_route(&prefix);
-            }
-            KernelEvent::RouteDeleted(route) => {
-                self.fib.delete(&route.prefix, route.metric);
-                self.repair_route(&route.prefix);
-            }
-            KernelEvent::RoutesLost => {
-                if self.resync_fib().await {
-                    self.repair_routes();
+        let known_routes = match event {
+            KernelEvent::InterfacesChanged => {
+                match self.read_interfaces().await {
+                    // A link going down, or its last address going away,
+                    // deletes its routes without an event.
+                    Ok(true) => self.read_routes().await,
+                    Ok(false) => {}
+                    Err(err) => warn!(%err, "failed to read interfaces"),
                 }
-            }
-        }
-    }
-
-    /// Handles the kernel events waiting in the channel.
-    async fn handle_queued_kernel_events(&mut self) {
-        while let Ok(event) = self.events.try_recv() {
-            self.handle_kernel_event(event).await;
-        }
-    }
-
-    /// The interfaces, with every kernel event that has arrived applied.
-    async fn current_interfaces(&mut self) -> &[InterfaceInfo] {
-        self.handle_queued_kernel_events().await;
-        &self.interfaces
-    }
-
-    /// Reads the kernel's interfaces again, and rewrites routes through
-    /// links that came, went, or went up or down. When anything changed,
-    /// also resyncs the fib. On failure, keeps the old interfaces.
-    async fn read_interfaces(&mut self) {
-        let interfaces = match self.kernel.interfaces().await {
-            Ok(interfaces) => interfaces,
-            Err(err) => {
-                warn!(%err, "failed to read interfaces");
-                return;
-            }
-        };
-        if self.interfaces == interfaces {
-            return;
-        }
-        let links = changed_links(&self.interfaces, &interfaces);
-        self.interfaces = interfaces;
-        for prefix in self.rib.prefixes_via_link_local(&links) {
-            self.rib.mark_pending(prefix);
-        }
-        if self.resync_fib().await {
-            self.repair_routes();
-        }
-    }
-
-    /// Replaces the fib with the kernel's routes. A link going down, or its
-    /// last address going away, deletes routes through it without a route
-    /// message. False if the read failed.
-    async fn resync_fib(&mut self) -> bool {
-        match self.kernel.routes().await {
-            Ok(routes) => {
-                self.fib.replace_all(routes);
                 true
             }
-            Err(KernelError::Unsupported) => false,
-            Err(err) => {
-                warn!(%err, "failed to read kernel routes");
-                false
-            }
+            KernelEvent::RouteAdded(route) => self.rib.kernel_route_added(route),
+            KernelEvent::RouteReplaced(route) => self.rib.kernel_route_replaced(route),
+            KernelEvent::RouteDeleted(route) => self.rib.kernel_route_deleted(&route),
+            KernelEvent::RoutesLost => false,
+        };
+        if !known_routes {
+            self.read_routes().await;
         }
     }
 
-    /// Marks pending our routes missing from the fib and those that failed,
-    /// so the next write installs them again.
-    fn repair_routes(&mut self) {
-        for prefix in self.rib.written_prefixes() {
-            let lost = match self.rib.fib_state(&prefix) {
-                FibState::Installed(installed) => !self.in_fib(installed),
-                FibState::Failed(..) => true,
-                FibState::NotInstalled => false,
-            };
-            if lost {
-                self.rib.set_fib_state(&prefix, FibState::NotInstalled);
-                self.rib.mark_pending(prefix);
-            }
+    /// Reads the kernel's interfaces again. Returns true if they changed. On
+    /// failure, keeps the old ones.
+    async fn read_interfaces(&mut self) -> Result<bool, KernelError> {
+        let interfaces = self.kernel.interfaces().await?;
+        if self.interfaces == interfaces {
+            return Ok(false);
+        }
+        self.interfaces = interfaces;
+        self.rib.set_up_interfaces(up_interfaces(&self.interfaces));
+        Ok(true)
+    }
+
+    /// Reads all the kernel's routes.
+    async fn read_routes(&mut self) {
+        match self.kernel.routes().await {
+            Ok(routes) => self.rib.replace_kernel_routes(routes),
+            Err(KernelError::Unsupported) => {}
+            Err(err) => warn!(%err, "failed to read kernel routes"),
         }
     }
 
-    /// If the fib no longer has the route we installed for `prefix`, e.g.
-    /// another process deleted or changed it, marks ours pending.
-    fn repair_route(&mut self, prefix: &IpNetwork) {
-        let FibState::Installed(installed) = self.rib.fib_state(prefix) else {
-            return;
-        };
-        if self.in_fib(installed) {
-            return;
-        }
-        info!(%prefix, "our route is gone from the kernel, writing it again");
-        self.rib.set_fib_state(prefix, FibState::NotInstalled);
-        self.rib.mark_pending(*prefix);
-    }
-
-    /// Whether the fib has `route` as we wrote it: our marking and metric,
-    /// and exactly our next hops, in any order.
-    fn in_fib(&self, route: &KernelRoute) -> bool {
-        let RunMode::InstallRoutes { metric } = self.run_mode else {
-            return false;
-        };
-        let Some(in_kernel) = self.fib.get(&route.prefix, metric) else {
-            return false;
-        };
-        in_kernel.ours
-            && in_kernel.next_hops.len() == route.next_hops.len()
-            && route.next_hops.iter().all(|ours| {
-                in_kernel
-                    .next_hops
-                    .iter()
-                    .any(|theirs| ours.matches(theirs))
-            })
-    }
-
-    /// Writes up to `WRITE_CHUNK` pending prefixes to the kernel.
-    async fn write_pending(&mut self) {
+    /// Resolves next hops, then writes up to `WRITE_CHUNK` prefixes to
+    /// the kernel.
+    async fn write_routes(&mut self) {
+        self.rib.resolve_next_hops();
         let RunMode::InstallRoutes { metric } = self.run_mode else {
             return;
         };
-        // Each add, and whether it replaces a route of ours.
         let mut adds = Vec::new();
         let mut deletes = Vec::new();
-        for prefix in self.rib.take_pending(WRITE_CHUNK) {
-            let fib = self.rib.fib_state(&prefix);
-            let resolved = self
-                .rib
-                .selected_route(&prefix)
-                .and_then(|selected| resolve(selected, &self.interfaces));
-            match resolved {
-                Some(route) => {
-                    let unchanged = match fib {
-                        FibState::Installed(installed) => *installed == route,
-                        FibState::Failed(failed, _) => *failed == route,
-                        FibState::NotInstalled => false,
-                    };
-                    if !unchanged {
-                        let replaces = matches!(fib, FibState::Installed(_));
-                        adds.push((route, replaces));
-                    }
+        for prefix in self.rib.take_to_write(WRITE_CHUNK) {
+            match self.rib.kernel_route(&prefix) {
+                Some(route) => adds.push(route),
+                None if self.rib.fib_state(&prefix) == &FibState::Installed => {
+                    deletes.push((prefix, FibState::NotInstalled));
                 }
-                None => match fib {
-                    FibState::Installed(_) => deletes.push((prefix, FibState::NotInstalled)),
-                    _ => self.rib.set_fib_state(&prefix, FibState::NotInstalled),
-                },
+                None => self.rib.set_fib_state(&prefix, FibState::NotInstalled),
             }
         }
 
-        let routes: Vec<KernelRoute> = adds.iter().map(|(route, _)| route.clone()).collect();
-        let results = self.kernel.add_routes(metric, &routes).await;
+        let results = self.kernel.add_routes(metric, &adds).await;
         let mut failed_installs = FailedInstalls::default();
-        for ((route, replaces), result) in adds.into_iter().zip(results) {
+        for (route, result) in adds.iter().zip(results) {
             let prefix = route.prefix;
             match result {
-                Ok(()) => {
-                    self.fib.add(fib_route(&route, metric));
-                    self.rib.set_fib_state(&prefix, FibState::Installed(route));
-                }
+                Ok(()) => self.rib.set_fib_state(&prefix, FibState::Installed),
                 Err(err) => {
-                    failed_installs.add(&route, &err);
+                    failed_installs.add(route, &err);
                     *self.install_failures.entry(err.reason()).or_default() += 1;
                     // A failed replace leaves the old route in the kernel.
-                    let failed = FibState::Failed(route, err);
-                    if replaces {
+                    let failed = FibState::Failed(err);
+                    if self.rib.fib_state(&prefix) == &FibState::Installed {
                         deletes.push((prefix, failed));
                     } else {
                         self.rib.set_fib_state(&prefix, failed);
@@ -349,7 +231,6 @@ impl<B: Kernel> KribTask<B> {
         for ((prefix, state), result) in deletes.into_iter().zip(results) {
             match result {
                 Ok(()) | Err(KernelError::NotFound) => {
-                    self.fib.delete(&prefix, metric);
                     self.rib.set_fib_state(&prefix, state);
                 }
                 Err(err) => warn!(%prefix, %err, "failed to delete route"),
@@ -366,69 +247,6 @@ impl<B: Kernel> KribTask<B> {
             .map(|prefix| (prefix, FibState::NotInstalled))
             .collect();
         self.delete(installed).await;
-    }
-}
-
-/// Indexes of the links that came, went, or went up or down.
-fn changed_links(old: &[InterfaceInfo], new: &[InterfaceInfo]) -> HashSet<u32> {
-    let up = |interfaces: &[InterfaceInfo]| -> HashMap<u32, bool> {
-        interfaces
-            .iter()
-            .map(|interface| (interface.index, interface.up))
-            .collect()
-    };
-    let (old, new) = (up(old), up(new));
-    old.keys()
-        .chain(new.keys())
-        .filter(|index| old.get(index) != new.get(index))
-        .copied()
-        .collect()
-}
-
-/// What to write to the kernel for `route`: its next hops, without the
-/// link-local ones whose interface is gone or down. None if none is left.
-fn resolve(route: &RibRoute, interfaces: &[InterfaceInfo]) -> Option<KernelRoute> {
-    let next_hops: Vec<KernelNextHop> = route
-        .next_hop_group
-        .next_hops
-        .iter()
-        .filter_map(|weighted| resolve_next_hop(weighted, interfaces))
-        .collect();
-    if next_hops.is_empty() {
-        return None;
-    }
-    Some(KernelRoute {
-        prefix: route.prefix,
-        next_hops,
-    })
-}
-
-/// None if a link-local next hop's interface is gone or down.
-fn resolve_next_hop(
-    weighted: &WeightedNextHop,
-    interfaces: &[InterfaceInfo],
-) -> Option<KernelNextHop> {
-    let weight = weighted.weight;
-    match &weighted.next_hop {
-        ProtocolNextHop::Global(addr) => Some(KernelNextHop {
-            gateway: *addr,
-            ifindex: None,
-            weight,
-        }),
-        ProtocolNextHop::LinkLocal(addr, ifindex) => {
-            let up = interfaces
-                .iter()
-                .any(|interface| interface.index == *ifindex && interface.up);
-            if !up {
-                debug!(gateway = %addr, ifindex, "interface of next hop not found or down");
-                return None;
-            }
-            Some(KernelNextHop {
-                gateway: IpAddr::V6(*addr),
-                ifindex: Some(*ifindex),
-                weight,
-            })
-        }
     }
 }
 
@@ -459,9 +277,9 @@ impl FailedInstalls {
                     count,
                     prefix = %route.prefix,
                     gateways = ?route
-                        .next_hops
+                        .nhs
                         .iter()
-                        .map(|next_hop| next_hop.gateway)
+                        .map(|next_hop| next_hop.neighbor.addr)
                         .collect::<Vec<_>>(),
                     %err,
                     "failed to install routes"
@@ -471,16 +289,28 @@ impl FailedInstalls {
     }
 }
 
+/// Indexes of the interfaces that are up.
+fn up_interfaces(interfaces: &[InterfaceInfo]) -> HashSet<InterfaceIndex> {
+    interfaces
+        .iter()
+        .filter(|interface| interface.up)
+        .map(|interface| interface.index)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::net::IpAddr;
     use std::slice;
 
     use tokio::sync::oneshot;
 
+    use crate::krib::interface::interface_index;
     use crate::krib::{
-        FibNextHop, FibRoute, FibRouteKind, KribChange, MemoryKernel, ProtocolRoute, RouteProtocol,
+        FibNextHop, FibRoute, FibRouteKind, KernelNextHop, KribChange, MemoryKernel, Neighbor,
+        NextHop, ProtocolRoute, RouteProtocol, Via, Weight,
     };
 
     fn net(s: &str) -> IpNetwork {
@@ -491,9 +321,7 @@ mod tests {
         ProtocolRoute {
             protocol: RouteProtocol::Bgp,
             prefix: net(prefix),
-            next_hops: vec![WeightedNextHop::new(ProtocolNextHop::Global(
-                gateway.parse().unwrap(),
-            ))],
+            nhs: BTreeMap::from([(NextHop::Direct(gateway.parse().unwrap()), Weight::ONE)]),
         }
     }
 
@@ -501,16 +329,19 @@ mod tests {
         installed_ecmp(prefix, &[gateway])
     }
 
-    /// A route through each of `gateways`.
+    /// A route through each of `gateways` on eth0.
     fn installed_ecmp(prefix: &str, gateways: &[&str]) -> KernelRoute {
         KernelRoute {
             prefix: net(prefix),
-            next_hops: gateways
+            nhs: gateways
                 .iter()
                 .map(|gateway| KernelNextHop {
-                    gateway: gateway.parse().unwrap(),
-                    ifindex: None,
-                    weight: 1,
+                    neighbor: Neighbor {
+                        addr: gateway.parse().unwrap(),
+                        ifindex: interface_index(2),
+                        onlink: false,
+                    },
+                    weight: Weight::ONE,
                 })
                 .collect(),
         }
@@ -520,10 +351,13 @@ mod tests {
     fn installed_on(prefix: &str, gateway: &str, ifindex: u32) -> KernelRoute {
         KernelRoute {
             prefix: net(prefix),
-            next_hops: vec![KernelNextHop {
-                gateway: gateway.parse().unwrap(),
-                ifindex: Some(ifindex),
-                weight: 1,
+            nhs: vec![KernelNextHop {
+                neighbor: Neighbor {
+                    addr: gateway.parse().unwrap(),
+                    ifindex: interface_index(ifindex),
+                    onlink: false,
+                },
+                weight: Weight::ONE,
             }],
         }
     }
@@ -533,95 +367,89 @@ mod tests {
     }
 
     /// A link-local next hop on the interface with index `ifindex`.
-    fn link_local(ifindex: u32) -> WeightedNextHop {
-        WeightedNextHop::new(ProtocolNextHop::LinkLocal(
-            "fe80::2".parse().unwrap(),
-            ifindex,
-        ))
+    fn link_local(ifindex: u32) -> NextHop {
+        NextHop::LinkLocal("fe80::2".parse().unwrap(), interface_index(ifindex))
     }
 
     fn remove(prefix: &str) -> KribChange {
         KribChange::Remove(RouteProtocol::Bgp, net(prefix))
     }
 
-    fn new_task(kernel: &MemoryKernel) -> KribTask<MemoryKernel> {
-        let (events_tx, events) = mpsc::unbounded_channel();
-        kernel.clone().subscribe(events_tx).unwrap();
-        KribTask {
-            rib: Rib::new(),
-            fib: Fib::default(),
-            kernel: kernel.clone(),
-            run_mode: RunMode::InstallRoutes { metric: 20 },
-            events,
-            interfaces: Vec::new(),
-            install_failures: BTreeMap::new(),
+    /// A kernel with eth0 up, on 192.0.2.0/24 and 198.51.100.0/24.
+    fn connected_kernel() -> MemoryKernel {
+        let kernel = MemoryKernel::new();
+        kernel.set_interfaces(vec![interface(2, "eth0", &["192.0.2.10"])]);
+        kernel.add_other_route(connected_route("192.0.2.0/24", 2), false);
+        kernel.add_other_route(connected_route("198.51.100.0/24", 2), false);
+        kernel
+    }
+
+    async fn new_task(kernel: &MemoryKernel) -> KribTask<MemoryKernel> {
+        new_task_with_client(kernel).await.0
+    }
+
+    async fn handle_queued_ops(task: &mut KribTask<MemoryKernel>) {
+        while let Ok(op) = task.ops.try_recv() {
+            task.handle_op(op).await;
         }
     }
 
-    /// Another program's route through `gateway`.
-    fn other(prefix: &str, metric: u32, gateway: &str) -> FibRoute {
+    /// Kernel events reach the task only while the client is kept.
+    async fn new_task_with_client(kernel: &MemoryKernel) -> (KribTask<MemoryKernel>, KribClient) {
+        let (tx, ops) = mpsc::unbounded_channel();
+        let events_tx = KernelEventSender::new(tx.downgrade());
+        kernel.clone().subscribe(events_tx).unwrap();
+        let mut task = KribTask {
+            rib: Rib::new(20),
+            kernel: kernel.clone(),
+            run_mode: RunMode::InstallRoutes { metric: 20 },
+            ops,
+            interfaces: Vec::new(),
+            install_failures: BTreeMap::new(),
+        };
+        task.read_interfaces().await.unwrap();
+        task.read_routes().await;
+        (task, KribClient { tx })
+    }
+
+    /// Another program's route through `gateway` on eth0.
+    fn other_route(prefix: &str, metric: u32, gateway: &str) -> FibRoute {
         FibRoute {
             prefix: net(prefix),
             metric,
             ours: false,
             kind: FibRouteKind::Unicast,
-            next_hops: vec![FibNextHop {
-                gateway: Some(gateway.parse().unwrap()),
-                ifindex: None,
-                weight: 1,
+            nhs: vec![FibNextHop {
+                via: Via::Gateway(Neighbor {
+                    addr: gateway.parse().unwrap(),
+                    ifindex: interface_index(2),
+                    onlink: false,
+                }),
+                weight: Weight::ONE,
+            }],
+        }
+    }
+
+    /// The kernel's route for a subnet of the interface with index `ifindex`.
+    fn connected_route(prefix: &str, ifindex: u32) -> FibRoute {
+        FibRoute {
+            prefix: net(prefix),
+            metric: 0,
+            ours: false,
+            kind: FibRouteKind::Unicast,
+            nhs: vec![FibNextHop {
+                via: Via::Interface(interface_index(ifindex)),
+                weight: Weight::ONE,
             }],
         }
     }
 
     fn interface(index: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
         InterfaceInfo {
-            index,
+            index: interface_index(index),
             name: name.to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
             up: true,
-        }
-    }
-
-    #[test]
-    fn test_changed_links() {
-        let eth0 = interface(2, "eth0", &["192.0.2.10"]);
-        let eth1 = interface(3, "eth1", &[]);
-        let eth1_down = InterfaceInfo {
-            up: false,
-            ..eth1.clone()
-        };
-        let renamed = interface(3, "lnkb", &["fe80::1"]);
-        // (name, old, new, changed links)
-        let cases = [
-            ("same", vec![eth0.clone()], vec![eth0.clone()], vec![]),
-            (
-                "link appears",
-                vec![eth0.clone()],
-                vec![eth0.clone(), eth1.clone()],
-                vec![3],
-            ),
-            (
-                "link goes away",
-                vec![eth0.clone(), eth1.clone()],
-                vec![eth0.clone()],
-                vec![3],
-            ),
-            (
-                "link goes down",
-                vec![eth1.clone()],
-                vec![eth1_down],
-                vec![3],
-            ),
-            (
-                "rename and address",
-                vec![eth1.clone()],
-                vec![renamed],
-                vec![],
-            ),
-        ];
-        for (name, old, new, expected) in cases {
-            let expected: HashSet<u32> = expected.into_iter().collect();
-            assert_eq!(changed_links(&old, &new), expected, "{}", name);
         }
     }
 
@@ -663,10 +491,7 @@ mod tests {
                 errors: vec![],
                 batches: vec![vec![set("10.0.0.0/24", "192.0.2.1")]],
                 kernel: vec![("10.0.0.0/24", "192.0.2.1")],
-                fib: vec![(
-                    "10.0.0.0/24",
-                    FibState::Installed(installed("10.0.0.0/24", "192.0.2.1")),
-                )],
+                fib: vec![("10.0.0.0/24", FibState::Installed)],
             },
             Case {
                 name: "replace next hop",
@@ -676,10 +501,7 @@ mod tests {
                     vec![set("10.0.0.0/24", "192.0.2.2")],
                 ],
                 kernel: vec![("10.0.0.0/24", "192.0.2.2")],
-                fib: vec![(
-                    "10.0.0.0/24",
-                    FibState::Installed(installed("10.0.0.0/24", "192.0.2.2")),
-                )],
+                fib: vec![("10.0.0.0/24", FibState::Installed)],
             },
             Case {
                 name: "remove",
@@ -700,17 +522,8 @@ mod tests {
                 ]],
                 kernel: vec![("10.0.0.0/24", "192.0.2.1")],
                 fib: vec![
-                    (
-                        "10.0.0.0/24",
-                        FibState::Installed(installed("10.0.0.0/24", "192.0.2.1")),
-                    ),
-                    (
-                        "10.0.1.0/24",
-                        FibState::Failed(
-                            installed("10.0.1.0/24", "198.51.100.1"),
-                            KernelError::Unreachable,
-                        ),
-                    ),
+                    ("10.0.0.0/24", FibState::Installed),
+                    ("10.0.1.0/24", FibState::Failed(KernelError::Unreachable)),
                 ],
             },
             Case {
@@ -718,10 +531,7 @@ mod tests {
                 errors: vec![("10.0.0.0/24", KernelError::Exists)],
                 batches: vec![vec![set("10.0.0.0/24", "192.0.2.1")]],
                 kernel: vec![],
-                fib: vec![(
-                    "10.0.0.0/24",
-                    FibState::Failed(installed("10.0.0.0/24", "192.0.2.1"), KernelError::Exists),
-                )],
+                fib: vec![("10.0.0.0/24", FibState::Failed(KernelError::Exists))],
             },
             Case {
                 name: "removing a failed route clears it",
@@ -736,14 +546,14 @@ mod tests {
         ];
 
         for case in cases {
-            let kernel = MemoryKernel::new();
+            let kernel = connected_kernel();
             for (prefix, error) in case.errors {
                 kernel.set_error(net(prefix), Some(error));
             }
-            let mut task = new_task(&kernel);
+            let mut task = new_task(&kernel).await;
             for batch in case.batches {
                 task.handle_op(KribOp::BestRouteChange(batch)).await;
-                task.write_pending().await;
+                task.write_routes().await;
             }
             let expected: HashMap<IpNetwork, KernelRoute> = case
                 .kernel
@@ -772,15 +582,16 @@ mod tests {
                 interface(2, "eth0", &["fe80::1"]),
                 interface(3, "eth1", &["fe80::1", "2001:db8:1::1"]),
             ]);
-            let mut task = new_task(&kernel);
-            task.read_interfaces().await;
+            let mut task = new_task(&kernel).await;
+            task.handle_kernel_event(KernelEvent::InterfacesChanged)
+                .await;
             let change = KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
                 prefix: net("2001:db8:100::/48"),
-                next_hops: vec![link_local(key)],
+                nhs: BTreeMap::from([(link_local(key), Weight::ONE)]),
             });
             task.handle_op(KribOp::BestRouteChange(vec![change])).await;
-            task.write_pending().await;
+            task.write_routes().await;
             assert_eq!(
                 kernel.routes().remove(&net("2001:db8:100::/48")),
                 expected.map(|ifindex| installed_on("2001:db8:100::/48", "fe80::2", ifindex)),
@@ -794,15 +605,16 @@ mod tests {
     async fn test_link_local_route_follows_its_interface() {
         let prefix = net("2001:db8:100::/48");
         let kernel = MemoryKernel::new();
-        let mut task = new_task(&kernel);
-        task.read_interfaces().await;
+        let mut task = new_task(&kernel).await;
+        task.handle_kernel_event(KernelEvent::InterfacesChanged)
+            .await;
         let change = KribChange::Set(ProtocolRoute {
             protocol: RouteProtocol::Bgp,
             prefix,
-            next_hops: vec![link_local(3)],
+            nhs: BTreeMap::from([(link_local(3), Weight::ONE)]),
         });
         task.handle_op(KribOp::BestRouteChange(vec![change])).await;
-        task.write_pending().await;
+        task.write_routes().await;
         assert_eq!(kernel.routes().get(&prefix), None);
 
         // (name, the interface: index, name and whether it is up, whether
@@ -824,8 +636,9 @@ mod tests {
                 .into_iter()
                 .collect();
             kernel.set_interfaces(interfaces);
-            task.read_interfaces().await;
-            task.write_pending().await;
+            task.handle_kernel_event(KernelEvent::InterfacesChanged)
+                .await;
+            task.write_routes().await;
             let installed_route = installed_on("2001:db8:100::/48", "fe80::2", 3);
             assert_eq!(
                 kernel.routes().remove(&prefix),
@@ -841,6 +654,8 @@ mod tests {
         let lost = net("10.0.0.0/24");
         let kept = net("10.0.1.0/24");
         let eth0 = interface(2, "eth0", &["192.0.2.10"]);
+        let eth1 = interface(3, "eth1", &["198.51.100.10"]);
+        let subnet = connected_route("192.0.2.0/24", 2);
         let cases = [
             (
                 "link down and up",
@@ -852,44 +667,42 @@ mod tests {
             ("last address removed and added", interface(2, "eth0", &[])),
         ];
         for (name, broken) in cases {
-            let kernel = MemoryKernel::new();
-            kernel.set_interfaces(vec![eth0.clone()]);
-            let mut task = new_task(&kernel);
-            task.read_interfaces().await;
+            let kernel = connected_kernel();
+            kernel.set_interfaces(vec![eth0.clone(), eth1.clone()]);
+            kernel.add_other_route(connected_route("198.51.100.0/24", 3), false);
+            let mut task = new_task(&kernel).await;
             task.handle_op(KribOp::BestRouteChange(vec![
                 set("10.0.0.0/24", "192.0.2.1"),
                 set("10.0.1.0/24", "198.51.100.1"),
             ]))
             .await;
-            task.write_pending().await;
+            task.write_routes().await;
 
-            // The kernel deletes the route through eth0 and refuses it
-            // until eth0 is back.
+            // The kernel deletes the routes through eth0.
             kernel.remove_route(&lost);
-            kernel.set_error(lost, Some(KernelError::Unreachable));
-            kernel.set_interfaces(vec![broken]);
-            task.read_interfaces().await;
-            task.write_pending().await;
-            assert!(
-                matches!(task.rib.fib_state(&lost), FibState::Failed(..)),
-                "{}",
-                name
-            );
-            assert!(
-                matches!(task.rib.fib_state(&kept), FibState::Installed(_)),
+            kernel.delete_other_route(subnet.prefix, subnet.metric, false);
+            kernel.set_interfaces(vec![broken, eth1.clone()]);
+            task.handle_kernel_event(KernelEvent::InterfacesChanged)
+                .await;
+            task.write_routes().await;
+            let kept_route = installed_on("10.0.1.0/24", "198.51.100.1", 3);
+            assert_eq!(
+                kernel.routes(),
+                HashMap::from([(kept, kept_route.clone())]),
                 "{}",
                 name
             );
 
-            kernel.set_error(lost, None);
-            kernel.set_interfaces(vec![eth0.clone()]);
-            task.read_interfaces().await;
-            task.write_pending().await;
+            kernel.add_other_route(subnet.clone(), false);
+            kernel.set_interfaces(vec![eth0.clone(), eth1.clone()]);
+            task.handle_kernel_event(KernelEvent::InterfacesChanged)
+                .await;
+            task.write_routes().await;
             assert_eq!(
                 kernel.routes(),
                 HashMap::from([
                     (lost, installed("10.0.0.0/24", "192.0.2.1")),
-                    (kept, installed("10.0.1.0/24", "198.51.100.1")),
+                    (kept, kept_route),
                 ]),
                 "{}",
                 name
@@ -898,21 +711,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_recursive_route_follows_its_next_hop() {
+        let kernel = connected_kernel();
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        task.handle_op(KribOp::BestRouteChange(vec![KribChange::Set(
+            ProtocolRoute {
+                protocol: RouteProtocol::Bgp,
+                prefix: net("10.0.0.0/24"),
+                nhs: BTreeMap::from([(
+                    NextHop::Recursive("10.255.0.1".parse().unwrap()),
+                    Weight::ONE,
+                )]),
+            },
+        )]))
+        .await;
+        task.write_routes().await;
+        assert!(kernel.routes().is_empty(), "no route to the next hop");
+
+        // (name, another's route added, or deleted with None, gateway we install)
+        let steps = [
+            (
+                "IGP route appears",
+                other_route("10.255.0.0/16", 0, "192.0.2.254"),
+                true,
+                Some("192.0.2.254"),
+            ),
+            (
+                "more specific IGP route",
+                other_route("10.255.0.1/32", 0, "192.0.2.253"),
+                true,
+                Some("192.0.2.253"),
+            ),
+            (
+                "more specific IGP route goes",
+                other_route("10.255.0.1/32", 0, "192.0.2.253"),
+                false,
+                Some("192.0.2.254"),
+            ),
+            (
+                "IGP route goes",
+                other_route("10.255.0.0/16", 0, "192.0.2.254"),
+                false,
+                None,
+            ),
+        ];
+        for (name, route, added, gateway) in steps {
+            if added {
+                kernel.add_other_route(route, true);
+            } else {
+                kernel.delete_other_route(route.prefix, route.metric, true);
+            }
+            handle_queued_ops(&mut task).await;
+            task.write_routes().await;
+            let expected: HashMap<IpNetwork, KernelRoute> = gateway
+                .map(|gateway| (net("10.0.0.0/24"), installed("10.0.0.0/24", gateway)))
+                .into_iter()
+                .collect();
+            assert_eq!(kernel.routes(), expected, "{}", name);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unclear_event_reads_routes_again() {
+        let addr = "10.255.0.1".parse().unwrap();
+        let kernel = connected_kernel();
+        kernel.add_other_route(other_route("10.255.0.0/16", 0, "192.0.2.1"), false);
+        let mut task = new_task(&kernel).await;
+
+        // Another route at the same metric: we can't tell what is left.
+        kernel.add_other_route(other_route("10.255.0.0/16", 0, "192.0.2.2"), false);
+        let added = other_route("10.255.0.0/16", 0, "192.0.2.3");
+        task.handle_kernel_event(KernelEvent::RouteAdded(added))
+            .await;
+        assert_eq!(
+            task.rib.kernel_lookup(addr),
+            Some(other_route("10.255.0.0/16", 0, "192.0.2.2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_looping_routes_stay_uninstalled() {
+        let kernel = connected_kernel();
+        kernel.add_other_route(other_route("172.16.0.0/12", 0, "192.0.2.250"), false);
+        let mut task = new_task(&kernel).await;
+        task.read_routes().await;
+        let looping = |prefix: &str, next_hop: &str| {
+            KribChange::Set(ProtocolRoute {
+                protocol: RouteProtocol::Bgp,
+                prefix: net(prefix),
+                nhs: BTreeMap::from([(NextHop::Recursive(next_hop.parse().unwrap()), Weight::ONE)]),
+            })
+        };
+        task.handle_op(KribOp::BestRouteChange(vec![
+            looping("172.18.0.0/16", "172.19.0.1"),
+            looping("172.19.0.0/16", "172.18.0.1"),
+        ]))
+        .await;
+        for round in 0..3 {
+            task.write_routes().await;
+            assert!(kernel.routes().is_empty(), "round {}", round);
+        }
+    }
+
+    #[tokio::test]
     async fn test_route_changed_by_other_is_installed_again() {
         let prefix = net("10.0.0.0/24");
-        let kernel = MemoryKernel::new();
-        let mut task = new_task(&kernel);
+        let kernel = connected_kernel();
+        let (mut task, _client) = new_task_with_client(&kernel).await;
         task.handle_op(KribOp::BestRouteChange(vec![set(
             "10.0.0.0/24",
             "192.0.2.1",
         )]))
         .await;
-        task.write_pending().await;
+        task.write_routes().await;
 
         kernel.delete_route_by_other(&prefix);
         assert!(kernel.routes().is_empty());
-        task.handle_queued_kernel_events().await;
-        task.write_pending().await;
+        handle_queued_ops(&mut task).await;
+        task.write_routes().await;
         assert_eq!(
             kernel.routes(),
             HashMap::from([(prefix, installed("10.0.0.0/24", "192.0.2.1"))])
@@ -921,16 +837,19 @@ mod tests {
         // (name, event, whether we write our route again)
         let ours = |metric: u32, gateway: &str| FibRoute {
             ours: true,
-            ..other("10.0.0.0/24", metric, gateway)
+            ..other_route("10.0.0.0/24", metric, gateway)
         };
         let mut extra_next_hop = ours(20, "192.0.2.1");
-        extra_next_hop.next_hops.push(FibNextHop {
-            gateway: Some("192.0.2.9".parse().unwrap()),
-            ifindex: None,
-            weight: 1,
+        extra_next_hop.nhs.push(FibNextHop {
+            via: Via::Gateway(Neighbor {
+                addr: "192.0.2.9".parse().unwrap(),
+                ifindex: interface_index(2),
+                onlink: false,
+            }),
+            weight: Weight::ONE,
         });
         let mut other_weight = ours(20, "192.0.2.1");
-        other_weight.next_hops[0].weight = 2;
+        other_weight.nhs[0].weight = Weight::new(2).unwrap();
         let cases = [
             (
                 "echo of our own write",
@@ -959,14 +878,14 @@ mod tests {
             ),
             (
                 "another route for the prefix",
-                KernelEvent::RouteAdded(other("10.0.0.0/24", 0, "192.0.2.9")),
+                KernelEvent::RouteAdded(other_route("10.0.0.0/24", 0, "192.0.2.9")),
                 false,
             ),
         ];
         for (name, event, rewritten) in cases {
             task.handle_kernel_event(event).await;
-            assert_eq!(task.rib.has_pending(), rewritten, "{}", name);
-            task.write_pending().await;
+            assert_eq!(task.rib.needs_writing(), rewritten, "{}", name);
+            task.write_routes().await;
         }
     }
 
@@ -978,47 +897,61 @@ mod tests {
             up,
             ..interface(index, &format!("eth{}", index), &["fe80::1"])
         };
-        kernel.set_interfaces(vec![link(3, true), link(4, true)]);
-        let mut task = new_task(&kernel);
-        task.read_interfaces().await;
+        kernel.set_interfaces(vec![link(3, true), link(4, true), link(5, true)]);
+        kernel.add_other_route(connected_route("2001:db8::/64", 5), false);
+        let mut task = new_task(&kernel).await;
         let change = KribChange::Set(ProtocolRoute {
             protocol: RouteProtocol::Bgp,
             prefix,
-            next_hops: vec![
-                link_local(4),
-                WeightedNextHop {
-                    next_hop: ProtocolNextHop::Global("2001:db8::1".parse().unwrap()),
-                    weight: 2,
-                },
-                link_local(3),
-            ],
+            nhs: BTreeMap::from([
+                (link_local(4), Weight::ONE),
+                (
+                    NextHop::Direct("2001:db8::1".parse().unwrap()),
+                    Weight::new(2).unwrap(),
+                ),
+                (link_local(3), Weight::ONE),
+            ]),
         });
         task.handle_op(KribOp::BestRouteChange(vec![change])).await;
-        task.write_pending().await;
+        task.write_routes().await;
 
         let global = KernelNextHop {
-            gateway: "2001:db8::1".parse().unwrap(),
-            ifindex: None,
-            weight: 2,
+            neighbor: Neighbor {
+                addr: "2001:db8::1".parse().unwrap(),
+                ifindex: interface_index(5),
+                onlink: false,
+            },
+            weight: Weight::new(2).unwrap(),
         };
         let on = |ifindex: u32| KernelNextHop {
-            gateway: "fe80::2".parse().unwrap(),
-            ifindex: Some(ifindex),
-            weight: 1,
+            neighbor: Neighbor {
+                addr: "fe80::2".parse().unwrap(),
+                ifindex: interface_index(ifindex),
+                onlink: false,
+            },
+            weight: Weight::ONE,
         };
         // (name, whether eth3 and eth4 are up, next hops in the kernel)
         let cases = [
             ("all up", (true, true), vec![global.clone(), on(3), on(4)]),
             ("eth3 down", (false, true), vec![global.clone(), on(4)]),
-            ("both down", (false, false), vec![global.clone()]),
+            (
+                "both down",
+                (false, false),
+                vec![KernelNextHop {
+                    weight: Weight::ONE,
+                    ..global.clone()
+                }],
+            ),
             ("both up", (true, true), vec![global.clone(), on(3), on(4)]),
         ];
         for (name, (eth3, eth4), expected) in cases {
-            kernel.set_interfaces(vec![link(3, eth3), link(4, eth4)]);
-            task.read_interfaces().await;
-            task.write_pending().await;
+            kernel.set_interfaces(vec![link(3, eth3), link(4, eth4), link(5, true)]);
+            task.handle_kernel_event(KernelEvent::InterfacesChanged)
+                .await;
+            task.write_routes().await;
             assert_eq!(
-                kernel.routes().remove(&prefix).map(|route| route.next_hops),
+                kernel.routes().remove(&prefix).map(|route| route.nhs),
                 Some(expected),
                 "{}",
                 name
@@ -1029,8 +962,8 @@ mod tests {
     #[tokio::test]
     async fn test_kernel_routes() {
         let addr: IpAddr = "10.1.2.3".parse().unwrap();
-        let kernel = MemoryKernel::new();
-        kernel.add_other_route(other("0.0.0.0/0", 0, "192.0.2.1"), false);
+        let kernel = connected_kernel();
+        kernel.add_other_route(other_route("0.0.0.0/0", 0, "192.0.2.1"), false);
         let krib = start(kernel.clone(), RunMode::InstallRoutes { metric: 20 })
             .await
             .unwrap();
@@ -1043,14 +976,14 @@ mod tests {
             (
                 "added",
                 Box::new(|kernel| {
-                    kernel.add_other_route(other("10.0.0.0/8", 0, "192.0.2.2"), true)
+                    kernel.add_other_route(other_route("10.0.0.0/8", 0, "192.0.2.2"), true)
                 }),
                 "192.0.2.2",
             ),
             (
                 "replaced",
                 Box::new(|kernel| {
-                    kernel.add_other_route(other("10.0.0.0/8", 0, "192.0.2.3"), true)
+                    kernel.add_other_route(other_route("10.0.0.0/8", 0, "192.0.2.3"), true)
                 }),
                 "192.0.2.3",
             ),
@@ -1062,7 +995,7 @@ mod tests {
             (
                 "read again after lost events",
                 Box::new(|kernel| {
-                    kernel.add_other_route(other("10.1.2.0/24", 0, "192.0.2.4"), false);
+                    kernel.add_other_route(other_route("10.1.2.0/24", 0, "192.0.2.4"), false);
                     kernel.lose_route_events();
                 }),
                 "192.0.2.4",
@@ -1071,18 +1004,20 @@ mod tests {
                 "read again when interfaces change, as a link down deletes routes silently",
                 Box::new(|kernel| {
                     kernel.delete_other_route(net("10.1.2.0/24"), 0, false);
-                    kernel.set_interfaces(vec![interface(2, "eth0", &["192.0.2.10"])]);
+                    kernel.set_interfaces(vec![interface(2, "eth0", &["192.0.2.11"])]);
                 }),
                 "192.0.2.1",
             ),
         ];
         for (name, step, expected) in steps {
             step(&kernel);
-            let found = krib
-                .fib_lookup(addr)
-                .await
-                .and_then(|route| route.next_hops[0].gateway);
-            assert_eq!(found, Some(expected.parse().unwrap()), "{}", name);
+            let found = krib.fib_lookup(addr).await.map(|route| route.nhs[0].via);
+            let expected = Via::Gateway(Neighbor {
+                addr: expected.parse().unwrap(),
+                ifindex: interface_index(2),
+                onlink: false,
+            });
+            assert_eq!(found, Some(expected), "{}", name);
         }
         krib.shutdown().await;
         assert_eq!(KribClient::disconnected().fib_lookup(addr).await, None);
@@ -1091,14 +1026,14 @@ mod tests {
     #[tokio::test]
     async fn test_failed_replace_deletes_old_route() {
         let prefix = net("10.0.0.0/24");
-        let kernel = MemoryKernel::new();
-        let mut task = new_task(&kernel);
+        let kernel = connected_kernel();
+        let mut task = new_task(&kernel).await;
         task.handle_op(KribOp::BestRouteChange(vec![set(
             "10.0.0.0/24",
             "192.0.2.1",
         )]))
         .await;
-        task.write_pending().await;
+        task.write_routes().await;
 
         // The kernel keeps the old route when a replace fails.
         kernel.set_error(prefix, Some(KernelError::Unreachable));
@@ -1107,24 +1042,21 @@ mod tests {
             "198.51.100.1",
         )]))
         .await;
-        task.write_pending().await;
+        task.write_routes().await;
         assert!(kernel.routes().is_empty());
         assert_eq!(
             task.rib.fib_state(&prefix),
-            &FibState::Failed(
-                installed("10.0.0.0/24", "198.51.100.1"),
-                KernelError::Unreachable
-            )
+            &FibState::Failed(KernelError::Unreachable)
         );
     }
 
     #[tokio::test]
     async fn test_stats() {
-        let kernel = MemoryKernel::new();
+        let kernel = connected_kernel();
         kernel.set_error(net("10.0.1.0/24"), Some(KernelError::Unreachable));
         kernel.set_error(net("10.0.2.0/24"), Some(KernelError::Unreachable));
         kernel.set_error(net("10.0.3.0/24"), Some(KernelError::Exists));
-        let mut task = new_task(&kernel);
+        let mut task = new_task(&kernel).await;
         task.handle_op(KribOp::BestRouteChange(vec![
             set("10.0.0.0/24", "192.0.2.1"),
             set("10.0.1.0/24", "192.0.2.1"),
@@ -1132,7 +1064,7 @@ mod tests {
             set("10.0.3.0/24", "192.0.2.1"),
         ]))
         .await;
-        task.write_pending().await;
+        task.write_routes().await;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         task.handle_op(KribOp::Stats(reply_tx)).await;
@@ -1147,8 +1079,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_coalesced_flap_writes_last_route() {
-        let kernel = MemoryKernel::new();
-        let mut task = new_task(&kernel);
+        let kernel = connected_kernel();
+        let mut task = new_task(&kernel).await;
         for batch in [
             vec![set("10.0.0.0/24", "192.0.2.1")],
             vec![remove("10.0.0.0/24")],
@@ -1158,38 +1090,35 @@ mod tests {
         }
         // The failed write shows which route reached the kernel.
         kernel.set_error(net("10.0.0.0/24"), Some(KernelError::Io(libc::EIO)));
-        task.write_pending().await;
+        task.write_routes().await;
         assert_eq!(
             task.rib.fib_state(&net("10.0.0.0/24")),
-            &FibState::Failed(
-                installed("10.0.0.0/24", "192.0.2.2"),
-                KernelError::Io(libc::EIO)
-            )
+            &FibState::Failed(KernelError::Io(libc::EIO))
         );
-        assert!(!task.rib.has_pending());
+        assert!(!task.rib.needs_writing());
     }
 
     #[tokio::test]
     async fn test_remove_protocol_deletes_its_routes() {
-        let kernel = MemoryKernel::new();
-        let mut task = new_task(&kernel);
+        let kernel = connected_kernel();
+        let mut task = new_task(&kernel).await;
         task.handle_op(KribOp::BestRouteChange(vec![
             set("10.0.0.0/24", "192.0.2.1"),
             set("10.0.1.0/24", "192.0.2.1"),
         ]))
         .await;
-        task.write_pending().await;
+        task.write_routes().await;
         assert_eq!(kernel.routes().len(), 2);
 
         task.handle_op(KribOp::RemoveProtocol(RouteProtocol::Bgp))
             .await;
-        task.write_pending().await;
+        task.write_routes().await;
         assert!(kernel.routes().is_empty());
     }
 
     #[tokio::test]
     async fn test_start_and_shutdown_clean_the_kernel() {
-        let mut kernel = MemoryKernel::new();
+        let mut kernel = connected_kernel();
         let leftover = installed("10.9.0.0/24", "192.0.2.9");
         assert_eq!(kernel.add_routes(30, &[leftover]).await, vec![Ok(())]);
 
@@ -1199,13 +1128,13 @@ mod tests {
         assert!(kernel.routes().is_empty());
         krib.shutdown().await;
 
-        let mut task = new_task(&kernel);
+        let mut task = new_task(&kernel).await;
         task.handle_op(KribOp::BestRouteChange(vec![set(
             "10.0.0.0/24",
             "192.0.2.1",
         )]))
         .await;
-        task.write_pending().await;
+        task.write_routes().await;
         assert_eq!(kernel.metric(&net("10.0.0.0/24")), Some(20));
         task.delete_installed().await;
         assert!(kernel.routes().is_empty());
@@ -1213,7 +1142,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_start_fails_without_permission() {
-        let mut kernel = MemoryKernel::new();
+        let mut kernel = connected_kernel();
         let leftover = installed("10.9.0.0/24", "192.0.2.9");
         assert_eq!(kernel.add_routes(20, &[leftover]).await, vec![Ok(())]);
         kernel.set_error(net("10.9.0.0/24"), Some(KernelError::Permission));
@@ -1224,7 +1153,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_without_table_leaves_the_kernel_alone() {
-        let mut kernel = MemoryKernel::new();
+        let mut kernel = connected_kernel();
         let leftover = installed("10.9.0.0/24", "192.0.2.9");
         assert_eq!(
             kernel.add_routes(20, slice::from_ref(&leftover)).await,
@@ -1245,7 +1174,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_interface_lookup() {
-        let kernel = MemoryKernel::new();
+        let kernel = connected_kernel();
         kernel.set_interfaces(vec![
             interface(1, "lo", &["127.0.0.1"]),
             interface(2, "eth0", &["10.0.0.1", "fe80::1"]),
@@ -1256,7 +1185,10 @@ mod tests {
 
         let by_name = [("eth0", Some(2)), ("eth1", None)];
         for (name, expected) in by_name {
-            let found = krib.interface(name).await.map(|interface| interface.index);
+            let found = krib
+                .interface(name)
+                .await
+                .map(|interface| interface.index.get());
             assert_eq!(found, expected, "{}", name);
         }
         let with_addr = [("127.0.0.1", Some(1)), ("10.0.0.9", None)];
@@ -1264,7 +1196,7 @@ mod tests {
             let found = krib
                 .interface_with_addr(addr.parse().unwrap())
                 .await
-                .map(|interface| interface.index);
+                .map(|interface| interface.index.get());
             assert_eq!(found, expected, "{}", addr);
         }
 

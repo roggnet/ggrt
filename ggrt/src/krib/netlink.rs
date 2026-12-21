@@ -226,6 +226,7 @@ pub(super) fn align(len: usize) -> usize {
 
 pub(super) struct NetlinkMessage<'a> {
     pub(super) msg_type: u16,
+    pub(super) flags: u16,
     pub(super) payload: &'a [u8],
 }
 
@@ -240,6 +241,7 @@ pub(super) fn parse_nlmsgs(buf: &[u8]) -> Vec<NetlinkMessage<'_>> {
         }
         messages.push(NetlinkMessage {
             msg_type: read_u16(&buf[offset + 4..]),
+            flags: read_u16(&buf[offset + 6..]),
             payload: &buf[offset + NLMSG_HDRLEN..offset + len],
         });
         offset += align(len);
