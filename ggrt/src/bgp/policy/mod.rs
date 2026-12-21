@@ -17,7 +17,6 @@ pub mod set_tunnel;
 pub mod statement;
 
 pub use set::{DefinedSetType, DefinedSets};
-use statement::Action;
 pub use statement::{CommunityOp, RouteType, Statement};
 
 use crate::bgp::table::{Path, RouteKey};
@@ -42,7 +41,7 @@ pub enum PolicyResult {
     Accept,
     /// Reject route, stop processing
     Reject,
-    /// No match, try next policy
+    /// No decision, try the next statement or policy
     Continue,
 }
 
@@ -68,12 +67,12 @@ impl Policy {
 
     /// Permit all routes. Fallback for iBGP import and export when no user policy is configured.
     pub fn permit_all() -> Self {
-        Self::new(DEFAULT_PERMIT_ALL.to_string()).with(Statement::new().then(Action::Accept))
+        Self::new(DEFAULT_PERMIT_ALL.to_string()).with(Statement::new().accept())
     }
 
     /// Deny all routes. Fallback for eBGP import and export when no user policy is configured (RFC 8212).
     pub fn deny_all() -> Self {
-        Self::new(DEFAULT_DENY_ALL.to_string()).with(Statement::new().then(Action::Reject))
+        Self::new(DEFAULT_DENY_ALL.to_string()).with(Statement::new().reject())
     }
 
     /// Returns true if this is a reserved policy name
@@ -108,17 +107,12 @@ impl Policy {
     /// Evaluate the policy against a route
     /// Returns PolicyResult indicating whether to Accept, Reject, or Continue
     pub fn evaluate(&self, route_key: &RouteKey, path: &mut Path) -> PolicyResult {
-        // Try each statement in order
         for statement in &self.statements {
-            if let Some(accept) = statement.apply(route_key, path) {
-                return if accept {
-                    PolicyResult::Accept
-                } else {
-                    PolicyResult::Reject
-                };
+            match statement.apply(route_key, path) {
+                PolicyResult::Continue => continue,
+                result => return result,
             }
         }
-        // No statement matched - continue to next policy
         PolicyResult::Continue
     }
 

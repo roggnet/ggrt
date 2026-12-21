@@ -160,12 +160,21 @@ async fn test_export_policy_large_community_match() {
         .await
         .unwrap();
 
-    // Create policy: reject routes with matching large communities
+    // Create policy: set MED on every route, then reject routes with matching
+    // large communities. The MED statement has no accept, so evaluation goes
+    // on to the reject.
     server2
         .client
         .add_policy(
             "export-policy".to_string(),
             vec![
+                StatementConfig {
+                    conditions: None,
+                    actions: Some(ActionsConfig {
+                        med: Some(50),
+                        ..Default::default()
+                    }),
+                },
                 StatementConfig {
                     conditions: Some(ConditionsConfig {
                         match_large_community_set: Some(proto::MatchSetRef {
@@ -251,6 +260,7 @@ async fn test_export_policy_large_community_match() {
                     local_data_1: 999,
                     local_data_2: 999,
                 }],
+                med: Some(50),
                 peer_addr: peer_addr.clone(),
                 ..PathParams::from_peer(&server2)
             },
@@ -258,6 +268,7 @@ async fn test_export_policy_large_community_match() {
         expected_route(
             "10.3.0.0/24",
             PathParams {
+                med: Some(50),
                 peer_addr: peer_addr.clone(),
                 ..PathParams::from_peer(&server2)
             },
