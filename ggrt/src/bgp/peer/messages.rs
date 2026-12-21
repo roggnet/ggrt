@@ -113,11 +113,17 @@ fn build_optional_params(
         }
     }
 
-    // ADD-PATH (RFC 7911) if configured
+    // ADD-PATH (RFC 7911) if configured. We encode path IDs only for IP families.
     let add_path_send = !matches!(config.add_path_send, AddPathSend::Disabled);
     if let Some(mode) = AddPathMode::from_flags(add_path_send, config.add_path_receive) {
-        let entries: Vec<_> = afi_safis.iter().map(|afi_safi| (*afi_safi, mode)).collect();
-        caps.push(Capability::new_add_path(&entries));
+        let entries: Vec<_> = afi_safis
+            .iter()
+            .filter(|afi_safi| matches!(afi_safi.afi, Afi::Ipv4 | Afi::Ipv6))
+            .map(|afi_safi| (*afi_safi, mode))
+            .collect();
+        if !entries.is_empty() {
+            caps.push(Capability::new_add_path(&entries));
+        }
     }
 
     vec![OptionalParam::from_capabilities(caps)]
@@ -812,6 +818,8 @@ mod tests {
                 afi_safis: vec![
                     AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast),
                     AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast),
+                    AfiSafiConfig::new(Afi::LinkState, Safi::LinkState),
+                    AfiSafiConfig::new(Afi::LinkState, Safi::LinkStateVpn),
                 ],
                 ..PeerConfig::default()
             };

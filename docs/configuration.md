@@ -142,7 +142,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `min-route-advertisement-interval-secs` | u64 | MRAI. |
 | `allow-automatic-stop` | bool | FSM `AutomaticStop` enabled. |
 | `send-notification-without-open` | bool | Send NOTIFICATION before OPEN. |
-| `add-path-receive` | bool | Accept multiple paths per prefix (RFC 7911). |
+| `add-path-receive` | bool | Accept multiple paths per prefix (RFC 7911), for IPv4 and IPv6. |
 | `max-prefix` | `<N> [action terminate\|discard]` | Prefix limit for families without their own. |
 | `add-path-send` | `all\|disabled` | ADD-PATH send mode for families without their own. |
 
@@ -165,7 +165,7 @@ A peer cannot be both `rr-client` and `rs-client`. `rs-client` is also incompati
 | `max-prefix <N>` | Drop the session when more than N prefixes are received. |
 | `max-prefix <N> action terminate` | Same as `max-prefix <N>`. |
 | `max-prefix <N> action discard` | Silently ignore prefixes beyond N, keep session up. |
-| `add-path-send all` | Advertise all available paths (RFC 7911). |
+| `add-path-send all` | Advertise all available paths (RFC 7911), for IPv4 and IPv6. |
 | `add-path-send disabled` | Send only the best path (default). |
 
 `max-prefix` counts the prefixes kept in the peer's Adj-RIB-In. Routes treated as withdraw (an AS_PATH with our AS, a CLUSTER_LIST with our cluster ID, a failed `enforce-first-as` check, our own address as NEXT_HOP) don't count.
