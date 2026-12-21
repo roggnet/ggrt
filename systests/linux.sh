@@ -544,6 +544,17 @@ CONF
     fi
     echo "  not written again"
 
+    # The session's interface is renamed while the session stays up. The
+    # link down deletes our routes; they come back through the renamed link.
+    local renamed=bgpgg-v2r
+    ip netns exec "$NS2" sysctl -qw "net.ipv6.conf.$VETH2.keep_addr_on_down=1"
+    ip netns exec "$NS2" ip link set "$VETH2" down
+    ip netns exec "$NS2" ip link set "$VETH2" name "$renamed"
+    ip netns exec "$NS2" ip link set "$renamed" up
+    poll_until "route not installed via the renamed interface" 30 \
+        "ip netns exec $NS2 ip -6 route show proto 210 | grep -q '^2001:db8:99::/48 via fe80::1 dev $renamed '"
+    echo "  installed again via the renamed interface"
+
     cleanup
 }
 

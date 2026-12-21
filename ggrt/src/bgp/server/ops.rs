@@ -357,10 +357,10 @@ impl BgpServer {
                 local_addr,
                 local_port,
                 remote_port,
-                interface: interface.map(|interface| interface.name),
                 next_hops,
             });
             peer.conn.capabilities = Some(negotiated_capabilities);
+            peer.conn.interface_index = interface.map(|interface| interface.index);
         }
     }
 
