@@ -312,6 +312,7 @@ impl Peer {
                             self.set_manually_stopped();
                             return false;
                         }
+                        PeerOp::SetConfig(config) => self.config = *config,
                         PeerOp::ManualStop => {
                             info!(peer_ip = %peer_ip, "ManualStop received");
                             self.try_process_event(&FsmEvent::ManualStop).await;

@@ -36,8 +36,8 @@ use crate::bgp::wire::ext_community::{format_extended_community, parse_extended_
 use crate::bgp::wire::large_community::LargeCommunity;
 use crate::bgp::wire::msg_update::{NextHopAddr, Origin};
 use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmentType};
-use crate::bgp::wire::multiprotocol::Safi;
-use crate::conf::bgp::{BgpConfig, TelemetrySink, TunnelSetConfig};
+use crate::bgp::wire::multiprotocol::{Afi, Safi};
+use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelSetConfig};
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
 use crate::conf::language::{remove_stmts, set_stmt};
 use crate::conf::language_bgp::{
@@ -160,6 +160,118 @@ fn write_config(server: &BgpServer, text: &str) -> Result<(), Error> {
     })
 }
 
+/// What a peer config change means for the running session.
+#[derive(Debug, PartialEq)]
+pub(super) enum SessionEffect {
+    /// The session must restart.
+    Reset,
+    /// The running session takes the change.
+    Live {
+        /// Import on Adj-RIB-In and export must run again.
+        rerun_routes: bool,
+        /// The peer must send its routes again (RFC 2918).
+        route_refresh: bool,
+    },
+}
+
+/// The peer's families without their policies. No families means IPv4
+/// unicast (RFC 4760).
+fn families(peer: &PeerConfig) -> Vec<AfiSafiConfig> {
+    if peer.afi_safis.is_empty() {
+        return vec![AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast)];
+    }
+    peer.afi_safis
+        .iter()
+        .map(|family| {
+            let mut family = family.clone();
+            family.import_policy.clear();
+            family.export_policy.clear();
+            family
+        })
+        .collect()
+}
+
+/// The effect of changing a peer's config from `old` to `new` on its
+/// running session. Destructured so that every field is listed as applied
+/// live or needing a reset.
+pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffect {
+    let PeerConfig {
+        // Applied live
+        name: _,
+        admin_down: _,
+        graceful_shutdown,
+        next_hop_self,
+        send_rpki_community,
+        tunnel_encap_send,
+        tunnel_encap_accept,
+        enforce_first_as,
+        // Families need a reset, their policies apply live
+        afi_safis,
+        // Need a session reset
+        addr,
+        port,
+        idle_hold_time_secs,
+        damp_peer_oscillations,
+        allow_automatic_stop,
+        passive_mode,
+        delay_open_time_secs,
+        max_prefix,
+        send_notification_without_open,
+        min_route_advertisement_interval_secs,
+        graceful_restart,
+        rr_client,
+        rs_client,
+        add_path_send,
+        add_path_receive,
+        asn,
+        md5_key_file,
+        ttl_min,
+        hops,
+        local_addr,
+        llgr,
+        extended_next_hop,
+    } = new;
+    if old.addr != *addr
+        || old.port != *port
+        || old.idle_hold_time_secs != *idle_hold_time_secs
+        || old.damp_peer_oscillations != *damp_peer_oscillations
+        || old.allow_automatic_stop != *allow_automatic_stop
+        || old.passive_mode != *passive_mode
+        || old.delay_open_time_secs != *delay_open_time_secs
+        || old.max_prefix != *max_prefix
+        || old.send_notification_without_open != *send_notification_without_open
+        || old.min_route_advertisement_interval_secs != *min_route_advertisement_interval_secs
+        || old.graceful_restart != *graceful_restart
+        || old.rr_client != *rr_client
+        || old.rs_client != *rs_client
+        || old.add_path_send != *add_path_send
+        || old.add_path_receive != *add_path_receive
+        || old.asn != *asn
+        || old.md5_key_file != *md5_key_file
+        || old.ttl_min != *ttl_min
+        || old.hops != *hops
+        || old.local_addr != *local_addr
+        || old.llgr != *llgr
+        || old.extended_next_hop != *extended_next_hop
+        || families(old) != families(new)
+    {
+        return SessionEffect::Reset;
+    }
+    // Adj-RIB-In doesn't hold what these filtered out.
+    let route_refresh = old.tunnel_encap_accept != *tunnel_encap_accept
+        || old.enforce_first_as != *enforce_first_as;
+    let rerun_routes = old.graceful_shutdown != *graceful_shutdown
+        || old.next_hop_self != *next_hop_self
+        || old.send_rpki_community != *send_rpki_community
+        || old.tunnel_encap_send != *tunnel_encap_send
+        || old.enforce_first_as != *enforce_first_as
+        || old.afi_safis != *afi_safis;
+    SessionEffect::Live {
+        rerun_routes,
+        route_refresh,
+    }
+}
+
 /// Apply a validated config, written as `body`, in memory. Runtime
 /// failures, such as a listener bind, are logged.
 async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: BgpServiceBody) {
@@ -167,7 +279,7 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
     server.config_body = body;
     let old_config = server.config.clone();
     server.policy_ctx = policy_ctx;
-    let changed_policy_peers = server.reconfigure_peers(&config).await;
+    let refresh_peer_ips = server.reconfigure_peers(&config).await;
     server
         .reconfigure_originate_routes(&old_config, &config)
         .await;
@@ -193,7 +305,7 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
     let peers = if policies_changed {
         server.peers.keys().copied().collect()
     } else {
-        changed_policy_peers
+        refresh_peer_ips
     };
     if !peers.is_empty() {
         refresh_peers(server, &peers).await;
@@ -863,6 +975,103 @@ mod tests {
     use std::net::Ipv4Addr;
     use thin_vec::thin_vec;
     use AsPathSegmentType::{AsSequence, AsSet};
+
+    #[test]
+    fn test_session_effect() {
+        fn ipv4_export(policy: &str) -> AfiSafiConfig {
+            let mut family = AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast);
+            family.export_policy = vec![policy.to_string()];
+            family
+        }
+        const KEEP: SessionEffect = SessionEffect::Live {
+            rerun_routes: false,
+            route_refresh: false,
+        };
+        const RERUN: SessionEffect = SessionEffect::Live {
+            rerun_routes: true,
+            route_refresh: false,
+        };
+        const REFRESH: SessionEffect = SessionEffect::Live {
+            rerun_routes: false,
+            route_refresh: true,
+        };
+        struct TestCase {
+            desc: &'static str,
+            change: fn(&mut PeerConfig),
+            want: SessionEffect,
+        }
+        let cases = [
+            TestCase {
+                desc: "name",
+                change: |peer| peer.name = "edge1".to_string(),
+                want: KEEP,
+            },
+            TestCase {
+                desc: "admin-down",
+                change: |peer| peer.admin_down = true,
+                want: KEEP,
+            },
+            TestCase {
+                desc: "graceful shutdown",
+                change: |peer| peer.graceful_shutdown = true,
+                want: RERUN,
+            },
+            TestCase {
+                desc: "next-hop-self",
+                change: |peer| peer.next_hop_self = true,
+                want: RERUN,
+            },
+            TestCase {
+                desc: "send-rpki-community",
+                change: |peer| peer.send_rpki_community = true,
+                want: RERUN,
+            },
+            TestCase {
+                desc: "tunnel-encap-send",
+                change: |peer| peer.tunnel_encap_send = true,
+                want: RERUN,
+            },
+            TestCase {
+                desc: "tunnel-encap-accept",
+                change: |peer| peer.tunnel_encap_accept = true,
+                want: REFRESH,
+            },
+            TestCase {
+                desc: "enforce-first-as",
+                change: |peer| peer.enforce_first_as = false,
+                want: SessionEffect::Live {
+                    rerun_routes: true,
+                    route_refresh: true,
+                },
+            },
+            TestCase {
+                desc: "policy on implicit ipv4 unicast",
+                change: |peer| peer.afi_safis = vec![ipv4_export("deny")],
+                want: RERUN,
+            },
+            TestCase {
+                desc: "rr-client",
+                change: |peer| peer.rr_client = true,
+                want: SessionEffect::Reset,
+            },
+            TestCase {
+                desc: "remote asn",
+                change: |peer| peer.asn = Some(65002),
+                want: SessionEffect::Reset,
+            },
+            TestCase {
+                desc: "new family",
+                change: |peer| peer.afi_safis = vec![AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast)],
+                want: SessionEffect::Reset,
+            },
+        ];
+        let old = PeerConfig::new(Ipv4Addr::new(10, 0, 0, 1).into(), 65001);
+        for tc in cases {
+            let mut new = old.clone();
+            (tc.change)(&mut new);
+            assert_eq!(session_effect(&old, &new), tc.want, "{}", tc.desc);
+        }
+    }
 
     fn seg(segment_type: AsPathSegmentType, asns: &[u32]) -> AsPathSegment {
         AsPathSegment {
