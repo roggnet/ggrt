@@ -462,6 +462,8 @@ pub enum PeerOp {
         tcp_tx: OwnedWriteHalf,
         tcp_rx: OwnedReadHalf,
     },
+    /// Config for the running session, changed by a commit.
+    SetConfig(Box<PeerConfig>),
     /// Server notifies that loc-rib has been sent for an AFI/SAFI
     LocalRibSent {
         session: u64,

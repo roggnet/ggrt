@@ -56,6 +56,7 @@ impl Peer {
                             self.try_process_event(&FsmEvent::AutomaticStartPassive).await;
                             return false;
                         }
+                        Some(PeerOp::SetConfig(config)) => self.config = *config,
                         Some(PeerOp::ManualStop) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
                             // Re-enter Idle without the IdleHoldTimer
@@ -116,6 +117,7 @@ impl Peer {
                             self.try_process_event(&FsmEvent::AutomaticStart).await;
                             return false;
                         }
+                        Some(PeerOp::SetConfig(config)) => self.config = *config,
                         Some(PeerOp::ManualStop) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
                             // Re-enter Idle without the IdleHoldTimer

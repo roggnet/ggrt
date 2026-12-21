@@ -45,6 +45,7 @@ impl Peer {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
                         return false;
                     }
+                    PeerOp::SetConfig(config) => self.config = *config,
                     PeerOp::ManualStop => {
                         self.try_process_event(&FsmEvent::ManualStop).await;
                         return false;
@@ -105,6 +106,7 @@ impl Peer {
                         return false;
                     }
                     op = self.peer_rx.recv() => match op {
+                        Some(PeerOp::SetConfig(config)) => self.config = *config,
                         Some(PeerOp::ManualStop) => {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                             return false;
@@ -158,6 +160,7 @@ impl Peer {
             }
             op = self.peer_rx.recv() => {
                 match op {
+                    Some(PeerOp::SetConfig(config)) => self.config = *config,
                     Some(PeerOp::ManualStop) => {
                         self.try_process_event(&FsmEvent::ManualStop).await;
                     }

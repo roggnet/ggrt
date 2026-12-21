@@ -16,7 +16,7 @@ pub(crate) mod config;
 mod handle;
 pub(crate) mod metrics;
 pub use config::build_telemetry_sink;
-use config::{originated_routes, validate_values};
+use config::{originated_routes, session_effect, validate_values, SessionEffect};
 pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
@@ -915,9 +915,8 @@ impl BgpServer {
     }
 
     /// Diff `self.config.peers` vs `new.peers` and apply: spawn added, drop
-    /// removed, restart changed. Admin-down, graceful shutdown and policy
-    /// changes keep the session. Returns the peers whose graceful shutdown
-    /// or policies changed.
+    /// removed, restart changed. Changes that don't need a session reset keep
+    /// the session. Returns the peers whose import and export must run again.
     pub(crate) async fn reconfigure_peers(&mut self, new: &BgpConfig) -> Vec<IpAddr> {
         let old_ips: Vec<IpAddr> = self
             .config
@@ -933,7 +932,7 @@ impl BgpServer {
             }
         }
 
-        let mut changed_policy_peers = Vec::new();
+        let mut refresh_peers = Vec::new();
         for new_cfg in &new.peers {
             let Some(ip) = new_cfg.ip() else {
                 continue;
@@ -945,11 +944,24 @@ impl BgpServer {
             if old_cfg == *new_cfg {
                 continue;
             }
-            if old_cfg.needs_session_reset(new_cfg) {
-                info!(%ip, "peer config changed -- restarting session");
-                self.shutdown_and_remove_peer(ip).await;
-                self.spawn_and_start_peer(ip, new_cfg.clone());
-                continue;
+            let (rerun_routes, route_refresh) = match session_effect(&old_cfg, new_cfg) {
+                SessionEffect::Live {
+                    rerun_routes,
+                    route_refresh,
+                } if !(route_refresh && self.lacks_route_refresh(ip)) => {
+                    (rerun_routes, route_refresh)
+                }
+                _ => {
+                    info!(%ip, "peer config changed -- restarting session");
+                    self.shutdown_and_remove_peer(ip).await;
+                    self.spawn_and_start_peer(ip, new_cfg.clone());
+                    continue;
+                }
+            };
+            if let Some(peer) = self.peers.get(&ip) {
+                let _ = peer
+                    .peer_tx
+                    .send(PeerOp::SetConfig(Box::new(new_cfg.clone())));
             }
             if old_cfg.admin_down != new_cfg.admin_down {
                 if new_cfg.admin_down {
@@ -958,13 +970,36 @@ impl BgpServer {
                     self.admin_start_peer(ip, new_cfg.passive_mode);
                 }
             }
-            if old_cfg.graceful_shutdown != new_cfg.graceful_shutdown
-                || old_cfg.afi_safis != new_cfg.afi_safis
-            {
-                changed_policy_peers.push(ip);
+            if route_refresh {
+                self.refresh_received_routes(ip);
+            }
+            if rerun_routes {
+                refresh_peers.push(ip);
             }
         }
-        changed_policy_peers
+        refresh_peers
+    }
+
+    /// True if the peer is Established and can't resend its routes (RFC 2918).
+    fn lacks_route_refresh(&self, peer_ip: IpAddr) -> bool {
+        self.peers
+            .get(&peer_ip)
+            .and_then(|peer| peer.established_conn())
+            .and_then(|conn| conn.capabilities.as_ref())
+            .is_some_and(|caps| !caps.route_refresh)
+    }
+
+    /// Ask the peer for its routes again. A peer that is down sends them in
+    /// its next session.
+    fn refresh_received_routes(&mut self, peer_ip: IpAddr) {
+        let families = self
+            .peers
+            .get(&peer_ip)
+            .and_then(|peer| peer.established_conn())
+            .and_then(|conn| conn.capabilities.as_ref())
+            .map(PeerCapabilities::afi_safis)
+            .unwrap_or_default();
+        self.handle_reset_soft_in(peer_ip, &families, None);
     }
 
     /// Stop a peer's session and keep it stopped. Returns false if unknown.
