@@ -329,11 +329,7 @@ impl Peer {
 
         // Set peer ASN and determine session type
         self.asn = Some(peer_asn);
-        self.session_type = Some(if peer_asn == params.local_asn {
-            SessionType::Ibgp
-        } else {
-            SessionType::Ebgp
-        });
+        self.session_type = Some(SessionType::new(params.local_asn, peer_asn));
 
         // Negotiate multiprotocol capabilities (intersection of local and peer)
         let negotiated = PeerCapabilities::negotiate(&local_capabilities, peer_capabilities);

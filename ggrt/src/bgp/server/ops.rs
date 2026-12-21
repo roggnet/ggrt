@@ -19,7 +19,7 @@ use super::{
 };
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::Interned;
@@ -1109,7 +1109,7 @@ struct IngressChecks {
 
 impl IngressChecks {
     fn is_ebgp(&self) -> bool {
-        self.peer_asn != self.local_asn
+        SessionType::new(self.local_asn, self.peer_asn) == SessionType::Ebgp
     }
 
     /// Treat-as-withdraw routes that fail a check.

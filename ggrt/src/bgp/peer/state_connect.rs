@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{Peer, PeerConn, PeerError, PeerOp};
+use super::{outgoing_ttl, Peer, PeerConn, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
@@ -74,6 +74,7 @@ impl Peer {
                 self.config.local_addr,
                 peer_addr,
                 md5_key.as_deref(),
+                outgoing_ttl(&self.config, self.local_config.asn),
                 ttl_min,
                 if_index,
             );

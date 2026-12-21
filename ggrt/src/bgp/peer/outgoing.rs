@@ -17,6 +17,7 @@
 use crate::bgp::log::{error, info, warn};
 use crate::bgp::peer::PeerCapabilities;
 use crate::bgp::peer::PeerOp;
+use crate::bgp::peer::SessionType;
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::table::rib_loc::LocRib;
 use crate::bgp::table::RouteDelta;
@@ -123,7 +124,7 @@ impl<'a> PeerExportContext<'a> {
     /// Returns AFI/SAFIs to propagate. Falls back to IPv4/Unicast if no multiprotocol
     /// capabilities were negotiated (RFC 4760).
     fn is_ebgp(&self) -> bool {
-        self.local_asn != self.peer_asn
+        SessionType::new(self.local_asn, self.peer_asn) == SessionType::Ebgp
     }
 
     /// Our address as next hop: the route's family if we have one, else the
@@ -156,7 +157,7 @@ impl<'a> PeerExportContext<'a> {
     }
 
     fn is_ibgp(&self) -> bool {
-        self.local_asn == self.peer_asn
+        SessionType::new(self.local_asn, self.peer_asn) == SessionType::Ibgp
     }
 
     fn afi_safis(&self) -> Vec<AfiSafi> {

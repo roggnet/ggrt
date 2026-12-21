@@ -28,8 +28,9 @@ use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::utils::ParserError;
-use crate::conf::bgp::{LlgrConfig, PeerConfig};
+use crate::conf::bgp::{Hops, LlgrConfig, PeerConfig};
 use crate::krib::KribClient;
+use crate::net::{TTL_MAX, TTL_ONE_HOP};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Error, ErrorKind};
@@ -58,6 +59,31 @@ pub struct GracefulRestartState {
     pub eor_received: HashSet<AfiSafi>,
     /// AFI/SAFIs the peer advertised GR support for
     pub afi_safis: HashSet<AfiSafi>,
+}
+
+/// How far away a peer is: its `hops`, else one hop for eBGP (RFC 4271
+/// Section 6.3) and several for iBGP.
+pub(crate) fn hops(config: &PeerConfig, session_type: SessionType) -> Hops {
+    match (config.hops, session_type) {
+        (Some(hops), _) => hops,
+        (None, SessionType::Ebgp) => Hops::Direct,
+        (None, SessionType::Ibgp) => Hops::Multiple,
+    }
+}
+
+/// TTL of what we send to a peer: 255 with GTSM (RFC 5082 Section 3), else
+/// 1 to a direct peer and 255 to one several hops away. Without `hops` and
+/// a configured AS, the session type isn't known yet: 255.
+pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: u32) -> u8 {
+    let hops = match (config.hops, config.asn) {
+        (Some(hops), _) => hops,
+        (None, Some(asn)) => hops(config, SessionType::new(local_asn, asn)),
+        (None, None) => Hops::Multiple,
+    };
+    match (config.ttl_min, hops) {
+        (None, Hops::Direct) => TTL_ONE_HOP,
+        _ => TTL_MAX,
+    }
 }
 
 /// RFC 9494 Section 5: LLGR applies only to families we advertised it for.
@@ -450,6 +476,17 @@ pub enum SessionType {
     Ebgp,
     /// Internal BGP session (same AS)
     Ibgp,
+}
+
+impl SessionType {
+    /// The session between our AS and the peer's.
+    pub fn new(local_asn: u32, peer_asn: u32) -> Self {
+        if local_asn == peer_asn {
+            SessionType::Ibgp
+        } else {
+            SessionType::Ebgp
+        }
+    }
 }
 
 /// Statistics for BGP messages
@@ -1291,6 +1328,61 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+
+    #[test]
+    fn test_hops() {
+        // (hops, session type, hops in effect)
+        let cases = [
+            (None, SessionType::Ebgp, Hops::Direct),
+            (None, SessionType::Ibgp, Hops::Multiple),
+            (Some(Hops::Multiple), SessionType::Ebgp, Hops::Multiple),
+            (Some(Hops::Direct), SessionType::Ibgp, Hops::Direct),
+        ];
+        for (configured, session_type, expected) in cases {
+            let config = PeerConfig {
+                hops: configured,
+                ..Default::default()
+            };
+            assert_eq!(
+                hops(&config, session_type),
+                expected,
+                "{:?} {:?}",
+                configured,
+                session_type
+            );
+        }
+    }
+
+    #[test]
+    fn test_outgoing_ttl() {
+        // (hops, peer AS, ttl-min, TTL) with local AS 65001
+        let cases = [
+            (None, Some(65002), None, TTL_ONE_HOP),
+            (None, Some(65001), None, TTL_MAX),
+            (None, None, None, TTL_MAX),
+            (Some(Hops::Multiple), Some(65002), None, TTL_MAX),
+            (Some(Hops::Direct), Some(65001), None, TTL_ONE_HOP),
+            (Some(Hops::Direct), None, None, TTL_ONE_HOP),
+            (None, Some(65002), Some(255), TTL_MAX),
+            (Some(Hops::Direct), Some(65002), Some(254), TTL_MAX),
+        ];
+        for (hops, asn, ttl_min, expected) in cases {
+            let peer = PeerConfig {
+                hops,
+                asn,
+                ttl_min,
+                ..Default::default()
+            };
+            assert_eq!(
+                outgoing_ttl(&peer, 65001),
+                expected,
+                "{:?} {:?} {:?}",
+                hops,
+                asn,
+                ttl_min
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_run_stops_in_connect_and_active() {
