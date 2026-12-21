@@ -18,6 +18,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -34,6 +35,47 @@ pub(super) const WATCH_RETRY: Duration = Duration::from_secs(1);
 pub enum KernelEvent {
     /// Interfaces or their addresses changed. Read them again.
     InterfacesChanged,
+    /// Another process added or replaced a route in the main table. Our
+    /// writes are filtered out.
+    RouteAdded(FibRoute),
+    /// Another process deleted a route in the main table, or the kernel did.
+    RouteDeleted(FibRoute),
+    /// Route events were lost. Read routes again.
+    RoutesLost,
+}
+
+/// A next hop of a route in the kernel's table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FibNextHop {
+    /// None for a route straight out of an interface, e.g. a connected
+    /// subnet.
+    pub gateway: Option<IpAddr>,
+    pub ifindex: Option<u32>,
+}
+
+/// What a route in the kernel's table does with traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FibRouteKind {
+    /// Forwards it through its next hops.
+    Unicast,
+    /// Drops it.
+    Blackhole,
+    /// Drops it and sends ICMP unreachable.
+    Unreachable,
+    /// Drops it and sends ICMP administratively prohibited.
+    Prohibit,
+}
+
+/// A route in the kernel's main table, ours or another's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FibRoute {
+    pub prefix: IpNetwork,
+    pub metric: u32,
+    /// Installed by us, with our marking.
+    pub ours: bool,
+    pub kind: FibRouteKind,
+    /// Several with ECMP. None unless unicast.
+    pub next_hops: Vec<FibNextHop>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,8 +88,24 @@ pub enum KernelError {
     NotFound,
     /// Not allowed to write routes (EPERM).
     Permission,
+    /// Not supported on this OS.
+    Unsupported,
     /// Any other errno.
     Io(i32),
+}
+
+/// Our route as the kernel's table has it.
+pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
+    FibRoute {
+        prefix: route.prefix,
+        metric,
+        ours: true,
+        kind: FibRouteKind::Unicast,
+        next_hops: vec![FibNextHop {
+            gateway: Some(route.gateway),
+            ifindex: route.ifindex,
+        }],
+    }
 }
 
 impl fmt::Display for KernelError {
@@ -57,6 +115,7 @@ impl fmt::Display for KernelError {
             KernelError::Exists => write!(f, "route exists"),
             KernelError::NotFound => write!(f, "route not found"),
             KernelError::Permission => write!(f, "permission denied"),
+            KernelError::Unsupported => write!(f, "not supported on this OS"),
             KernelError::Io(errno) => write!(f, "{}", io::Error::from_raw_os_error(*errno)),
         }
     }
@@ -87,17 +146,15 @@ pub trait Kernel: Send + 'static {
     /// protocol ID, whatever its metric.
     fn delete_all_routes(&mut self) -> impl Future<Output = Result<(), KernelError>> + Send;
 
-    /// Prefixes of our routes in the main table with kernel metric `metric`.
-    fn routes(
-        &mut self,
-        metric: u32,
-    ) -> impl Future<Output = Result<Vec<IpNetwork>, KernelError>> + Send;
+    /// Every route in the main table, ours and others'.
+    fn routes(&mut self) -> impl Future<Output = Result<Vec<FibRoute>, KernelError>> + Send;
 
     /// Every interface and its addresses.
     fn interfaces(
         &mut self,
     ) -> impl Future<Output = Result<Vec<InterfaceInfo>, KernelError>> + Send;
 
-    /// Sends `events` each change in the kernel, until krib is gone.
-    fn watch(&mut self, events: UnboundedSender<KernelEvent>) -> Result<(), KernelError>;
+    /// Sends `events` each change in the kernel, until krib is gone: to
+    /// interfaces, and to routes others make.
+    fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError>;
 }

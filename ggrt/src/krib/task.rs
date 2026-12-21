@@ -15,14 +15,14 @@
 //! The krib task: applies ops to the rib and writes selected routes to
 //! the kernel.
 
-use std::collections::HashSet;
 use std::net::IpAddr;
 
 use tokio::sync::mpsc;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
+use super::fib::Fib;
 use super::interface::InterfaceInfo;
-use super::kernel::{Kernel, KernelError, KernelEvent};
+use super::kernel::{fib_route, Kernel, KernelError, KernelEvent};
 use super::rib::{FibState, Rib};
 use super::{KernelRoute, KribClient, KribOp, ProtocolNextHop, ProtocolRoute, RunMode};
 use crate::net::IpNetwork;
@@ -31,18 +31,20 @@ use crate::net::IpNetwork;
 const WRITE_CHUNK: usize = 1000;
 
 /// Starts the krib task. To install routes, krib first deletes our routes
-/// left in the kernel.
+/// left in the kernel. Then it reads interfaces and routes, and follows
+/// their changes.
 pub async fn start<B: Kernel>(mut kernel: B, run_mode: RunMode) -> Result<KribClient, KernelError> {
     if let RunMode::InstallRoutes { .. } = run_mode {
         kernel.delete_all_routes().await?;
     }
     let (tx, rx) = mpsc::unbounded_channel();
     let (events_tx, events) = mpsc::unbounded_channel();
-    kernel.watch(events_tx)?;
+    kernel.subscribe(events_tx)?;
     let interfaces = kernel.interfaces().await?;
 
     let task = KribTask {
         rib: Rib::new(),
+        fib: Fib::default(),
         kernel,
         run_mode,
         events,
@@ -53,7 +55,10 @@ pub async fn start<B: Kernel>(mut kernel: B, run_mode: RunMode) -> Result<KribCl
 }
 
 struct KribTask<B: Kernel> {
+    /// Our routing table: the routes our daemons want.
     rib: Rib,
+    /// The kernel's routing table: the routes in its main table.
+    fib: Fib,
     kernel: B,
     run_mode: RunMode,
     events: mpsc::UnboundedReceiver<KernelEvent>,
@@ -62,6 +67,7 @@ struct KribTask<B: Kernel> {
 
 impl<B: Kernel> KribTask<B> {
     async fn run(mut self, mut ops: mpsc::UnboundedReceiver<KribOp>) {
+        self.resync_fib().await;
         loop {
             // Nothing to write: wait for an op or a kernel event.
             if !self.rib.has_pending() {
@@ -110,6 +116,10 @@ impl<B: Kernel> KribTask<B> {
                     .find(|interface| interface.addrs.contains(&addr));
                 let _ = reply.send(found.cloned());
             }
+            KribOp::FibLookup(addr, reply) => {
+                self.handle_queued_kernel_events().await;
+                let _ = reply.send(self.fib.lookup(addr).cloned());
+            }
             KribOp::Shutdown(reply) => {
                 self.delete_installed().await;
                 let _ = reply.send(());
@@ -127,6 +137,20 @@ impl<B: Kernel> KribTask<B> {
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
         match event {
             KernelEvent::InterfacesChanged => self.read_interfaces().await,
+            KernelEvent::RouteAdded(route) => {
+                let prefix = route.prefix;
+                self.fib.add(route);
+                self.repair_route(&prefix);
+            }
+            KernelEvent::RouteDeleted(route) => {
+                self.fib.delete(&route.prefix, route.metric);
+                self.repair_route(&route.prefix);
+            }
+            KernelEvent::RoutesLost => {
+                if self.resync_fib().await {
+                    self.repair_routes();
+                }
+            }
         }
     }
 
@@ -144,16 +168,15 @@ impl<B: Kernel> KribTask<B> {
     }
 
     /// Reads the kernel's interfaces again, and rewrites routes with
-    /// link-local next hops. When anything changed, also reinstalls
-    /// what the kernel lost and retries what failed. On failure, keeps the
-    /// old interfaces.
+    /// link-local next hops. When anything changed, also resyncs the fib.
+    /// On failure, keeps the old interfaces.
     async fn read_interfaces(&mut self) {
         match self.kernel.interfaces().await {
             Ok(interfaces) => {
                 let changed = self.interfaces != interfaces;
                 self.interfaces = interfaces;
-                if changed {
-                    self.reinstall_lost().await;
+                if changed && self.resync_fib().await {
+                    self.repair_routes();
                 }
             }
             Err(err) => warn!(%err, "failed to read interfaces"),
@@ -163,24 +186,29 @@ impl<B: Kernel> KribTask<B> {
         }
     }
 
-    /// Marks pending our routes missing from the kernel and those that failed,
-    /// so the next write installs them again. A link going down, or its last
-    /// address going away, deletes our routes through it without a route
-    /// message.
-    async fn reinstall_lost(&mut self) {
-        let RunMode::InstallRoutes { metric } = self.run_mode else {
-            return;
-        };
-        let in_kernel: HashSet<IpNetwork> = match self.kernel.routes(metric).await {
-            Ok(prefixes) => prefixes.into_iter().collect(),
-            Err(err) => {
-                warn!(%err, "failed to read installed routes");
-                return;
+    /// Replaces the fib with the kernel's routes. A link going down, or its
+    /// last address going away, deletes routes through it without a route
+    /// message. False if the read failed.
+    async fn resync_fib(&mut self) -> bool {
+        match self.kernel.routes().await {
+            Ok(routes) => {
+                self.fib.replace_all(routes);
+                true
             }
-        };
+            Err(KernelError::Unsupported) => false,
+            Err(err) => {
+                warn!(%err, "failed to read kernel routes");
+                false
+            }
+        }
+    }
+
+    /// Marks pending our routes missing from the fib and those that failed,
+    /// so the next write installs them again.
+    fn repair_routes(&mut self) {
         for prefix in self.rib.written_prefixes() {
             let lost = match self.rib.fib_state(&prefix) {
-                FibState::Installed(_) => !in_kernel.contains(&prefix),
+                FibState::Installed(installed) => !self.in_fib(installed),
                 FibState::Failed(..) => true,
                 FibState::NotInstalled => false,
             };
@@ -189,6 +217,37 @@ impl<B: Kernel> KribTask<B> {
                 self.rib.mark_pending(prefix);
             }
         }
+    }
+
+    /// If the fib no longer has the route we installed for `prefix`, e.g.
+    /// another process deleted or changed it, marks ours pending.
+    fn repair_route(&mut self, prefix: &IpNetwork) {
+        let FibState::Installed(installed) = self.rib.fib_state(prefix) else {
+            return;
+        };
+        if self.in_fib(installed) {
+            return;
+        }
+        info!(%prefix, "our route is gone from the kernel, writing it again");
+        self.rib.set_fib_state(prefix, FibState::NotInstalled);
+        self.rib.mark_pending(*prefix);
+    }
+
+    /// Whether the fib has `route` as we wrote it: our marking and metric,
+    /// and a next hop with its gateway, and its interface if it has one.
+    /// The kernel adds the interface to a route we wrote without one.
+    fn in_fib(&self, route: &KernelRoute) -> bool {
+        let RunMode::InstallRoutes { metric } = self.run_mode else {
+            return false;
+        };
+        let Some(in_kernel) = self.fib.get(&route.prefix, metric) else {
+            return false;
+        };
+        in_kernel.ours
+            && in_kernel.next_hops.iter().any(|next_hop| {
+                next_hop.gateway == Some(route.gateway)
+                    && (route.ifindex.is_none() || next_hop.ifindex == route.ifindex)
+            })
     }
 
     /// Writes up to `WRITE_CHUNK` pending prefixes to the kernel.
@@ -230,7 +289,10 @@ impl<B: Kernel> KribTask<B> {
         for ((route, replaces), result) in adds.into_iter().zip(results) {
             let prefix = route.prefix;
             match result {
-                Ok(()) => self.rib.set_fib_state(&prefix, FibState::Installed(route)),
+                Ok(()) => {
+                    self.fib.add(fib_route(&route, metric));
+                    self.rib.set_fib_state(&prefix, FibState::Installed(route));
+                }
                 Err(err) => {
                     failed_installs.add(&route, &err);
                     // A failed replace leaves the old route in the kernel.
@@ -257,7 +319,10 @@ impl<B: Kernel> KribTask<B> {
         let results = self.kernel.delete_routes(metric, &prefixes).await;
         for ((prefix, state), result) in deletes.into_iter().zip(results) {
             match result {
-                Ok(()) | Err(KernelError::NotFound) => self.rib.set_fib_state(&prefix, state),
+                Ok(()) | Err(KernelError::NotFound) => {
+                    self.fib.delete(&prefix, metric);
+                    self.rib.set_fib_state(&prefix, state);
+                }
                 Err(err) => warn!(%prefix, %err, "failed to delete route"),
             }
         }
@@ -339,7 +404,9 @@ mod tests {
     use std::collections::HashMap;
     use std::slice;
 
-    use crate::krib::{KribChange, MemoryKernel, RouteProtocol};
+    use crate::krib::{
+        FibNextHop, FibRoute, FibRouteKind, KribChange, MemoryKernel, RouteProtocol,
+    };
 
     fn net(s: &str) -> IpNetwork {
         s.parse().unwrap()
@@ -375,12 +442,29 @@ mod tests {
     }
 
     fn new_task(kernel: &MemoryKernel) -> KribTask<MemoryKernel> {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        kernel.clone().subscribe(events_tx).unwrap();
         KribTask {
             rib: Rib::new(),
+            fib: Fib::default(),
             kernel: kernel.clone(),
             run_mode: RunMode::InstallRoutes { metric: 20 },
-            events: mpsc::unbounded_channel().1,
+            events,
             interfaces: Vec::new(),
+        }
+    }
+
+    /// Another program's route through `gateway`.
+    fn other(prefix: &str, metric: u32, gateway: &str) -> FibRoute {
+        FibRoute {
+            prefix: net(prefix),
+            metric,
+            ours: false,
+            kind: FibRouteKind::Unicast,
+            next_hops: vec![FibNextHop {
+                gateway: Some(gateway.parse().unwrap()),
+                ifindex: None,
+            }],
         }
     }
 
@@ -669,6 +753,123 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_route_changed_by_other_is_installed_again() {
+        let prefix = net("10.0.0.0/24");
+        let kernel = MemoryKernel::new();
+        let mut task = new_task(&kernel);
+        task.handle_op(KribOp::BestRouteChange(vec![set(
+            "10.0.0.0/24",
+            "192.0.2.1",
+        )]))
+        .await;
+        task.write_pending().await;
+
+        kernel.delete_route_by_other(&prefix);
+        assert!(kernel.routes().is_empty());
+        task.handle_queued_kernel_events().await;
+        task.write_pending().await;
+        assert_eq!(
+            kernel.routes(),
+            HashMap::from([(prefix, installed("10.0.0.0/24", "192.0.2.1"))])
+        );
+
+        // (name, event, whether we write our route again)
+        let ours = |metric: u32, gateway: &str| FibRoute {
+            ours: true,
+            ..other("10.0.0.0/24", metric, gateway)
+        };
+        let cases = [
+            (
+                "echo of our own write",
+                KernelEvent::RouteAdded(ours(20, "192.0.2.1")),
+                false,
+            ),
+            (
+                "our route replaced with another gateway",
+                KernelEvent::RouteAdded(ours(20, "192.0.2.9")),
+                true,
+            ),
+            (
+                "our marking with another metric",
+                KernelEvent::RouteDeleted(ours(30, "192.0.2.9")),
+                false,
+            ),
+            (
+                "another route for the prefix",
+                KernelEvent::RouteAdded(other("10.0.0.0/24", 0, "192.0.2.9")),
+                false,
+            ),
+        ];
+        for (name, event, rewritten) in cases {
+            task.handle_kernel_event(event).await;
+            assert_eq!(task.rib.has_pending(), rewritten, "{}", name);
+            task.write_pending().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_kernel_routes() {
+        let addr: IpAddr = "10.1.2.3".parse().unwrap();
+        let kernel = MemoryKernel::new();
+        kernel.add_other_route(other("0.0.0.0/0", 0, "192.0.2.1"), false);
+        let krib = start(kernel.clone(), RunMode::InstallRoutes { metric: 20 })
+            .await
+            .unwrap();
+        // Ours don't count.
+        krib.update(vec![set("10.1.0.0/16", "192.0.2.5")]);
+
+        type Step = Box<dyn Fn(&MemoryKernel)>;
+        let steps: Vec<(&str, Step, &str)> = vec![
+            ("read at startup", Box::new(|_| {}), "192.0.2.1"),
+            (
+                "added",
+                Box::new(|kernel| {
+                    kernel.add_other_route(other("10.0.0.0/8", 0, "192.0.2.2"), true)
+                }),
+                "192.0.2.2",
+            ),
+            (
+                "replaced",
+                Box::new(|kernel| {
+                    kernel.add_other_route(other("10.0.0.0/8", 0, "192.0.2.3"), true)
+                }),
+                "192.0.2.3",
+            ),
+            (
+                "deleted",
+                Box::new(|kernel| kernel.delete_other_route(net("10.0.0.0/8"), 0, true)),
+                "192.0.2.1",
+            ),
+            (
+                "read again after lost events",
+                Box::new(|kernel| {
+                    kernel.add_other_route(other("10.1.2.0/24", 0, "192.0.2.4"), false);
+                    kernel.lose_route_events();
+                }),
+                "192.0.2.4",
+            ),
+            (
+                "read again when interfaces change, as a link down deletes routes silently",
+                Box::new(|kernel| {
+                    kernel.delete_other_route(net("10.1.2.0/24"), 0, false);
+                    kernel.set_interfaces(vec![interface(2, "eth0", &["192.0.2.10"])]);
+                }),
+                "192.0.2.1",
+            ),
+        ];
+        for (name, step, expected) in steps {
+            step(&kernel);
+            let found = krib
+                .fib_lookup(addr)
+                .await
+                .and_then(|route| route.next_hops[0].gateway);
+            assert_eq!(found, Some(expected.parse().unwrap()), "{}", name);
+        }
+        krib.shutdown().await;
+        assert_eq!(KribClient::disconnected().fib_lookup(addr).await, None);
     }
 
     #[tokio::test]

@@ -432,11 +432,17 @@ protocol. Nothing else talks to the kernel.
 - **Our routes in the kernel** all use protocol 210 and one metric (20 by
   default, configurable), in the main table. We never change or delete
   routes others added. When another route for the same prefix has a lower
-  metric, the kernel uses that one.
+  metric, the kernel uses that one. If someone else deletes or changes
+  one of ours, we install it again.
+- **The kernel's routes**, ours and others', connected subnets included,
+  krib keeps a copy of from kernel events, on Linux. It checks our routes
+  against it, and next hop resolution, which comes later, will look in
+  it. Others' routes never take part in choosing ours: the kernel picks
+  between theirs and ours by metric.
 - **Stop and start.** We delete our routes when we stop, and any left
   from a crash when we start.
 - **Link down.** The kernel deletes routes through a link that goes down,
   without telling anyone. When a link goes down or comes back up, we
-  check which of our routes the kernel still has and install the missing
-  ones again. A link that loses carrier keeps its routes in the kernel.
-  BGP isn't told about links: it notices when the session fails.
+  read the kernel's routes again and install the missing ones of ours. A
+  link that loses carrier keeps its routes in the kernel. BGP isn't told
+  about links: it notices when the session fails.

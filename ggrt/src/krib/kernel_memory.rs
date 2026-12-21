@@ -20,17 +20,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::interface::InterfaceInfo;
-use super::kernel::{Kernel, KernelError, KernelEvent};
+use super::kernel::{fib_route, FibRoute, Kernel, KernelError, KernelEvent};
 use super::KernelRoute;
 use crate::net::IpNetwork;
 
 #[derive(Default)]
 struct MemoryState {
-    /// Routes and their metrics.
+    /// Our routes and their metrics.
     routes: HashMap<IpNetwork, (KernelRoute, u32)>,
+    /// Others' routes, by prefix and metric.
+    others: HashMap<(IpNetwork, u32), FibRoute>,
     errors: HashMap<IpNetwork, KernelError>,
     interfaces: Vec<InterfaceInfo>,
-    watchers: Vec<UnboundedSender<KernelEvent>>,
+    subscribers: Vec<UnboundedSender<KernelEvent>>,
 }
 
 /// Kernel routes kept in memory. Clones share the same state.
@@ -58,9 +60,45 @@ impl MemoryKernel {
         self.lock().routes.get(prefix).map(|(_, metric)| *metric)
     }
 
-    /// Removes a route, as the kernel does when a link goes down.
+    /// Removes our route, as the kernel does when a link goes down: with no
+    /// event.
     pub fn remove_route(&self, prefix: &IpNetwork) {
         self.lock().routes.remove(prefix);
+    }
+
+    /// Deletes our route as another program does, with an event.
+    pub fn delete_route_by_other(&self, prefix: &IpNetwork) {
+        let mut state = self.lock();
+        if let Some((route, metric)) = state.routes.remove(prefix) {
+            let deleted = fib_route(&route, metric);
+            state.notify(KernelEvent::RouteDeleted(deleted));
+        }
+    }
+
+    /// Adds or replaces another program's route, with an event if `notify`.
+    pub fn add_other_route(&self, route: FibRoute, notify: bool) {
+        let mut state = self.lock();
+        state
+            .others
+            .insert((route.prefix, route.metric), route.clone());
+        if notify {
+            state.notify(KernelEvent::RouteAdded(route));
+        }
+    }
+
+    /// Deletes another program's route, with an event if `notify`.
+    pub fn delete_other_route(&self, prefix: IpNetwork, metric: u32, notify: bool) {
+        let mut state = self.lock();
+        if let Some(route) = state.others.remove(&(prefix, metric)) {
+            if notify {
+                state.notify(KernelEvent::RouteDeleted(route));
+            }
+        }
+    }
+
+    /// Tells subscribers that route events were lost, as on `ENOBUFS`.
+    pub fn lose_route_events(&self) {
+        self.lock().notify(KernelEvent::RoutesLost);
     }
 
     /// Fails every add of `prefix` with `error`, or stops failing with `None`.
@@ -73,17 +111,22 @@ impl MemoryKernel {
         };
     }
 
-    /// Replaces the interfaces and tells watchers.
+    /// Replaces the interfaces and tells subscribers.
     pub fn set_interfaces(&self, interfaces: Vec<InterfaceInfo>) {
         let mut state = self.lock();
         state.interfaces = interfaces;
-        state
-            .watchers
-            .retain(|events| events.send(KernelEvent::InterfacesChanged).is_ok());
+        state.notify(KernelEvent::InterfacesChanged);
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl MemoryState {
+    fn notify(&mut self, event: KernelEvent) {
+        self.subscribers
+            .retain(|events_tx| events_tx.send(event.clone()).is_ok());
     }
 }
 
@@ -140,22 +183,21 @@ impl Kernel for MemoryKernel {
         Ok(())
     }
 
-    async fn routes(&mut self, metric: u32) -> Result<Vec<IpNetwork>, KernelError> {
-        Ok(self
-            .lock()
+    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
+        let state = self.lock();
+        let ours = state
             .routes
-            .iter()
-            .filter(|(_, (_, installed))| *installed == metric)
-            .map(|(prefix, _)| *prefix)
-            .collect())
+            .values()
+            .map(|(route, metric)| fib_route(route, *metric));
+        Ok(ours.chain(state.others.values().cloned()).collect())
     }
 
     async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
         Ok(self.lock().interfaces.clone())
     }
 
-    fn watch(&mut self, events: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
-        self.lock().watchers.push(events);
+    fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
+        self.lock().subscribers.push(events_tx);
         Ok(())
     }
 }
