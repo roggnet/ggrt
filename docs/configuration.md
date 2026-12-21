@@ -229,6 +229,8 @@ rpki-cache rpki-cache.example.com:22 {
 
 Caches are organized into preference tiers. ggbgpd uses the lowest tier that has a cache with current data. While no cache in a tier has data (its caches are down, silent, have no data yet, or their data expired), the next tier runs too. Once a better tier has data, worse tiers are stopped. Per-peer `send-rpki-community true` attaches the validation result to outbound routes.
 
+If a cache doesn't answer a query, or an SSH login, within `retry-interval` seconds, ggbgpd drops the connection and reconnects.
+
 ## BMP Server
 
 Stream BGP events to an external BMP collector (RFC 7854):
