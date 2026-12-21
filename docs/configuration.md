@@ -319,6 +319,14 @@ Use `telemetry { json {} }` for plain JSON lines, or `prometheus {}` to default
 the listener to `127.0.0.1:9273`. See [Metrics](metrics.md) for the sink
 formats and the full metric reference.
 
+The `prometheus` block also limits scrape connections:
+
+| Directive | Default | Meaning |
+|---|---|---|
+| `max-connections` | 32 | Most connections open at once. New ones beyond that are closed. |
+| `idle-timeout` | 10 | Seconds a connection may wait for a request before it is closed. |
+| `max-connection-age` | 60 | Seconds after which a connection is closed, once its request is answered. |
+
 ## krib
 
 A `service krib` block installs the best routes in the kernel. Without it,

@@ -44,6 +44,7 @@ fn prometheus_telemetry(port: u16) -> TelemetryConfig {
         sink: None,
         prometheus: Some(PrometheusConfig {
             listen: format!("127.0.0.1:{port}"),
+            ..Default::default()
         }),
     }
 }

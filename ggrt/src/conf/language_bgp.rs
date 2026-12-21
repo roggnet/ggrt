@@ -1817,8 +1817,7 @@ impl CloudwatchEmfBlock {
     }
 }
 
-/// `prometheus { ... }` sub-block of telemetry. `listen` defaults to
-/// 127.0.0.1:9273 when omitted.
+/// `prometheus { ... }` sub-block of telemetry.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PrometheusBlock {
     pub items: Vec<Item<PrometheusStmt>>,
@@ -1828,13 +1827,43 @@ pub struct PrometheusBlock {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrometheusStmt {
     Listen(String),
+    MaxConnections(usize),
+    /// Seconds.
+    IdleTimeout(u64),
+    /// Seconds.
+    MaxConnectionAge(u64),
 }
 
 impl PrometheusBlock {
     /// The `listen` of the block.
     pub fn listen(&self) -> Option<&str> {
-        stmts(&self.items).next().map(|stmt| match stmt {
-            PrometheusStmt::Listen(value) => value.as_str(),
+        stmts(&self.items).find_map(|stmt| match stmt {
+            PrometheusStmt::Listen(value) => Some(value.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The `max-connections` of the block.
+    pub fn max_connections(&self) -> Option<usize> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            PrometheusStmt::MaxConnections(value) => Some(*value),
+            _ => None,
+        })
+    }
+
+    /// The `idle-timeout` of the block.
+    pub fn idle_timeout(&self) -> Option<u64> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            PrometheusStmt::IdleTimeout(value) => Some(*value),
+            _ => None,
+        })
+    }
+
+    /// The `max-connection-age` of the block.
+    pub fn max_connection_age(&self) -> Option<u64> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            PrometheusStmt::MaxConnectionAge(value) => Some(*value),
+            _ => None,
         })
     }
 }
@@ -2527,6 +2556,9 @@ impl fmt::Display for PrometheusStmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PrometheusStmt::Listen(value) => write!(f, "listen {}", quote_word(value)),
+            PrometheusStmt::MaxConnections(value) => write!(f, "max-connections {}", value),
+            PrometheusStmt::IdleTimeout(value) => write!(f, "idle-timeout {}", value),
+            PrometheusStmt::MaxConnectionAge(value) => write!(f, "max-connection-age {}", value),
         }
     }
 }
@@ -4133,6 +4165,15 @@ fn parse_prometheus_block(
             "listen" => Ok(PrometheusStmt::Listen(parse_scalar(
                 key, line, tokens, pos,
             )?)),
+            "max-connections" => Ok(PrometheusStmt::MaxConnections(parse_scalar(
+                key, line, tokens, pos,
+            )?)),
+            "idle-timeout" => Ok(PrometheusStmt::IdleTimeout(parse_scalar(
+                key, line, tokens, pos,
+            )?)),
+            "max-connection-age" => Ok(PrometheusStmt::MaxConnectionAge(parse_scalar(
+                key, line, tokens, pos,
+            )?)),
             other => Err(parse_err(
                 line,
                 format!("unknown prometheus directive '{}'", other),
@@ -5558,6 +5599,19 @@ service bgp {
     }
   }
 }",
+            "\
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+
+  telemetry {
+    prometheus {
+      max-connections 8
+      idle-timeout 5
+      max-connection-age 30
+    }
+  }
+}",
         ];
         for input in cases {
             let root =
@@ -5947,6 +6001,10 @@ service bgp {
             (
                 "telemetry {\n  prometheus {\n    weird 1\n  }\n}",
                 "unknown prometheus directive 'weird'",
+            ),
+            (
+                "telemetry {\n  prometheus {\n    idle-timeout soon\n  }\n}",
+                "invalid idle-timeout 'soon'",
             ),
             (
                 "telemetry {\n  cloudwatch-emf {\n  }\n}",
