@@ -336,7 +336,8 @@ service krib {
   takes effect when the daemon restarts.
 
 Our routes use kernel protocol 210 and the main table. `ip route show
-proto 210` lists them. We never change or delete routes others added.
+proto 210` lists them. The metric is ours: we may replace or delete any
+route at it in the main table. We never change routes at other metrics.
 
 Installing routes needs root, or `CAP_NET_ADMIN`, and works on Linux
 only for now. The daemon exits at startup if it can't install routes.
