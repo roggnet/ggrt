@@ -531,6 +531,9 @@ pub struct PeerConfig {
     /// RFC 9012 Section 11: keep them on sent routes.
     #[serde(default)]
     pub tunnel_encap_send: bool,
+    /// How far away the peer is. None: by session type.
+    #[serde(default)]
+    pub hops: Option<Hops>,
     /// Additional AFI/SAFIs beyond default IPv4/IPv6 unicast (e.g. BGP-LS).
     /// Each entry can optionally override peer-level settings for that family.
     #[serde(default)]
@@ -817,6 +820,7 @@ impl Default for PeerConfig {
             extended_next_hop: false,
             tunnel_encap_accept: false,
             tunnel_encap_send: false,
+            hops: None,
             afi_safis: Vec::new(),
             admin_down: false,
         }
@@ -829,6 +833,37 @@ pub struct BmpConfig {
     /// Statistics reporting interval in seconds. 0 or None disables statistics.
     #[serde(default)]
     pub statistics_timeout: Option<u64>,
+}
+
+/// How far away a peer is.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Hops {
+    /// One IP hop away: its address is on a subnet of one of our interfaces.
+    Direct,
+    /// Several IP hops away.
+    Multiple,
+}
+
+impl fmt::Display for Hops {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Hops::Direct => write!(f, "direct"),
+            Hops::Multiple => write!(f, "multiple"),
+        }
+    }
+}
+
+impl FromStr for Hops {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "direct" => Ok(Hops::Direct),
+            "multiple" => Ok(Hops::Multiple),
+            _ => Err(format!("expected direct|multiple, got '{}'", s)),
+        }
+    }
 }
 
 /// Transport type for RTR cache connections.
@@ -1982,6 +2017,9 @@ fn peer_settings_from_config(peer: &PeerConfig) -> Vec<Setting> {
     if peer.tunnel_encap_send {
         out.push(Setting::TunnelEncapSend(true));
     }
+    if let Some(hops) = peer.hops {
+        out.push(Setting::Hops(hops));
+    }
     if peer.admin_down {
         out.push(Setting::AdminDown(true));
     }
@@ -2239,6 +2277,7 @@ fn peer_config_from_block(peer: &PeerBlock) -> Result<PeerConfig, String> {
             Setting::ExtendedNextHop(val) => config.extended_next_hop = *val,
             Setting::TunnelEncapAccept(val) => config.tunnel_encap_accept = *val,
             Setting::TunnelEncapSend(val) => config.tunnel_encap_send = *val,
+            Setting::Hops(val) => config.hops = Some(*val),
             Setting::AdminDown(val) => config.admin_down = *val,
             Setting::AddPathReceive(val) => config.add_path_receive = *val,
             _ => {}
@@ -3236,6 +3275,7 @@ service bgp {
                 extended_next_hop: true,
                 tunnel_encap_accept: true,
                 tunnel_encap_send: true,
+                hops: Some(Hops::Multiple),
                 ..Default::default()
             })
             .unwrap();
@@ -3272,6 +3312,7 @@ service bgp {
         assert_eq!(parsed.extended_next_hop, original.extended_next_hop);
         assert_eq!(parsed.tunnel_encap_accept, original.tunnel_encap_accept);
         assert_eq!(parsed.tunnel_encap_send, original.tunnel_encap_send);
+        assert_eq!(parsed.hops, original.hops);
     }
 
     #[test]

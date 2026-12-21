@@ -344,6 +344,87 @@ CONF
     cleanup
 }
 
+# NS1 and NS2 peer over eBGP through a router in NS3, two hops apart.
+# Unset, `hops` is direct for eBGP: we send with TTL 1, the router drops
+# it, and the session stays down. With `hops multiple` it comes up.
+test_hops() {
+    local hops=$1 established=$2
+    echo "=== eBGP two hops away, hops '$hops' ==="
+    local p1_grpc=unix:$TMPDIR/peer1.sock
+    mkdir -p "$TMPDIR"
+
+    ip netns add "$NS1"
+    ip netns add "$NS2"
+    ip netns add "$NS3"
+    ip link add "$VETH1" type veth peer name "$VETH2"
+    ip link add "$VETH3" type veth peer name "$VETH4"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$VETH2" netns "$NS3"
+    ip link set "$VETH3" netns "$NS3"
+    ip link set "$VETH4" netns "$NS2"
+    ip netns exec "$NS1" ip addr add 10.201.1.1/24 dev "$VETH1"
+    ip netns exec "$NS3" ip addr add 10.201.1.254/24 dev "$VETH2"
+    ip netns exec "$NS3" ip addr add 10.201.2.254/24 dev "$VETH3"
+    ip netns exec "$NS2" ip addr add 10.201.2.2/24 dev "$VETH4"
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS3" ip link set "$VETH2" up
+    ip netns exec "$NS3" ip link set "$VETH3" up
+    ip netns exec "$NS2" ip link set "$VETH4" up
+    for ns in "$NS1" "$NS2" "$NS3"; do
+        ip netns exec "$ns" ip link set lo up
+    done
+    ip netns exec "$NS3" sysctl -qw net.ipv4.ip_forward=1
+    ip netns exec "$NS1" ip route add 10.201.2.0/24 via 10.201.1.254
+    ip netns exec "$NS2" ip route add 10.201.1.0/24 via 10.201.2.254
+
+    local hops_line=
+    [ -n "$hops" ] && hops_line="hops $hops"
+    cat > "$TMPDIR/peer1.conf" <<CONF
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 0.0.0.0:13179
+  peer peer2 {
+    addr 10.201.2.2
+    remote-as 65002
+    port 13179
+    $hops_line
+  }
+}
+CONF
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service bgp {
+  asn 65002
+  router-id 2.2.2.2
+  listen-addr 0.0.0.0:13179
+  peer peer1 {
+    addr 10.201.1.1
+    remote-as 65001
+    port 13179
+    $hops_line
+  }
+}
+CONF
+
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+    ip netns exec "$NS2" "$BGPD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+
+    local summary="ip netns exec $NS1 $GGSH --bgp-addr $p1_grpc show bgp summary"
+    poll_until "ggbgpd did not start" 15 "$summary"
+    if [ "$established" = yes ]; then
+        poll_until "session did not establish" 30 "$summary | grep -q Established"
+        echo "  session established"
+    else
+        poll_while "session established" 10 "! $summary | grep -q Established"
+        echo "  session stays down"
+    fi
+
+    cleanup
+}
+
 # NS2 runs krib with `daemon`: the route from NS1 shows up in NS2's
 # kernel with our protocol and metric, and is gone after NS1 stops and after
 # NS2 stops.
@@ -572,6 +653,8 @@ test_local_next_hop "IPv4 route over IPv6 session" "[::]:13179" \
     2001:db8:200::1 2001:db8:200::2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
 test_local_next_hop "IPv4 peers on a dual-stack listener" "[::]:13179" \
     ::ffff:10.200.0.1 ::ffff:10.200.0.2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
+test_hops "" no
+test_hops multiple yes
 test_krib_install "$RTD" 20 ""
 test_krib_install "$BGPD" 30 "
   metric 30

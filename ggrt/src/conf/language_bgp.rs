@@ -39,7 +39,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-use crate::conf::bgp::{Afi, PeerAddr, Safi, TransportType};
+use crate::conf::bgp::{Afi, Hops, PeerAddr, Safi, TransportType};
 use crate::conf::language::{
     expect_open_brace, expect_word, finish_statement, lines, parse_err, parse_items, peek_kind,
     push_block, remove_stmts, set_stmt, skip_newlines, stmts, stmts_mut, take_word, write_block,
@@ -284,6 +284,7 @@ pub enum Setting {
     ExtendedNextHop(bool),
     TunnelEncapAccept(bool),
     TunnelEncapSend(bool),
+    Hops(Hops),
     AdminDown(bool),
     AddPathReceive(bool),
 }
@@ -2026,6 +2027,7 @@ impl fmt::Display for Setting {
             Setting::SendRpkiCommunity(v) => write!(f, "send-rpki-community {}", v),
             Setting::TunnelEncapAccept(v) => write!(f, "tunnel-encap-accept {}", v),
             Setting::TunnelEncapSend(v) => write!(f, "tunnel-encap-send {}", v),
+            Setting::Hops(v) => write!(f, "hops {}", v),
             Setting::ExtendedNextHop(v) => write!(f, "extended-next-hop {}", v),
             Setting::AdminDown(v) => write!(f, "admin-down {}", v),
             Setting::AddPathReceive(v) => write!(f, "add-path-receive {}", v),
@@ -2699,6 +2701,7 @@ impl Setting {
             "send-rpki-community" => Setting::SendRpkiCommunity(parse_value(key, value)?),
             "tunnel-encap-accept" => Setting::TunnelEncapAccept(parse_value(key, value)?),
             "tunnel-encap-send" => Setting::TunnelEncapSend(parse_value(key, value)?),
+            "hops" => Setting::Hops(parse_value(key, value)?),
             "extended-next-hop" => Setting::ExtendedNextHop(parse_value(key, value)?),
             "admin-down" => Setting::AdminDown(parse_value(key, value)?),
             "add-path-receive" => Setting::AddPathReceive(parse_value(key, value)?),
@@ -4229,6 +4232,7 @@ pub enum ValueKind {
     U16,
     U64,
     Transport,
+    Hops,
     PolicyName,
     SetName,
     Action,
@@ -4255,6 +4259,7 @@ impl ValueKind {
             ValueKind::U16 => token.parse::<u16>().is_ok(),
             ValueKind::U64 => token.parse::<u64>().is_ok(),
             ValueKind::Transport => matches!(token, "tcp" | "ssh"),
+            ValueKind::Hops => token.parse::<Hops>().is_ok(),
         }
     }
 }
@@ -4379,6 +4384,7 @@ pub enum PeerKey {
     ExtendedNextHop,
     TunnelEncapAccept,
     TunnelEncapSend,
+    Hops,
     AdminDown,
     AddPathReceive,
 }
@@ -4419,6 +4425,7 @@ impl PeerKey {
                 | (PeerKey::ExtendedNextHop, Setting::ExtendedNextHop(_))
                 | (PeerKey::TunnelEncapAccept, Setting::TunnelEncapAccept(_))
                 | (PeerKey::TunnelEncapSend, Setting::TunnelEncapSend(_))
+                | (PeerKey::Hops, Setting::Hops(_))
                 | (PeerKey::AdminDown, Setting::AdminDown(_))
                 | (PeerKey::AddPathReceive, Setting::AddPathReceive(_))
         )
@@ -4448,6 +4455,7 @@ impl PeerKey {
             PeerKey::ExtendedNextHop,
             PeerKey::TunnelEncapAccept,
             PeerKey::TunnelEncapSend,
+            PeerKey::Hops,
             PeerKey::AdminDown,
             PeerKey::AddPathReceive,
         ]
@@ -4477,6 +4485,7 @@ impl PeerKey {
             PeerKey::ExtendedNextHop => "extended-next-hop",
             PeerKey::TunnelEncapAccept => "tunnel-encap-accept",
             PeerKey::TunnelEncapSend => "tunnel-encap-send",
+            PeerKey::Hops => "hops",
             PeerKey::AdminDown => "admin-down",
             PeerKey::AddPathReceive => "add-path-receive",
         }
@@ -4506,6 +4515,7 @@ impl PeerKey {
             PeerKey::ExtendedNextHop => ValueKind::Bool,
             PeerKey::TunnelEncapAccept => ValueKind::Bool,
             PeerKey::TunnelEncapSend => ValueKind::Bool,
+            PeerKey::Hops => ValueKind::Hops,
             PeerKey::AdminDown => ValueKind::Bool,
             PeerKey::AddPathReceive => ValueKind::Bool,
         }
@@ -4535,6 +4545,7 @@ impl PeerKey {
             PeerKey::ExtendedNextHop => "IPv4 routes with IPv6 next hops (RFC 8950)",
             PeerKey::TunnelEncapAccept => "Keep tunnel encapsulation on received routes (RFC 9012)",
             PeerKey::TunnelEncapSend => "Keep tunnel encapsulation on sent routes (RFC 9012)",
+            PeerKey::Hops => "How far away the peer is: direct or multiple hops",
             PeerKey::AdminDown => "Administratively disable the peer",
             PeerKey::AddPathReceive => "Accept multiple paths per prefix (RFC 7911)",
         }
@@ -5261,6 +5272,8 @@ service bgp {
             ),
             ("port", Some("179"), Setting::Port(179)),
             ("ttl-min", Some("254"), Setting::TtlMin(254)),
+            ("hops", Some("direct"), Setting::Hops(Hops::Direct)),
+            ("hops", Some("multiple"), Setting::Hops(Hops::Multiple)),
             (
                 "local-addr",
                 Some("2001:db8::1"),
@@ -5326,6 +5339,8 @@ service bgp {
             ("port", Some("99999"), "invalid port"),
             ("next-hop-self", Some("yes"), "invalid next-hop-self 'yes'"),
             ("next-hop-self", None, "next-hop-self requires a value"),
+            ("hops", Some("multi"), "invalid hops 'multi'"),
+            ("hops", None, "hops requires a value"),
             ("weird-key", Some("x"), "unknown setting 'weird-key'"),
             ("weird-key", None, "unknown setting 'weird-key'"),
         ];
@@ -6136,6 +6151,7 @@ service bgp {
             ValueKind::U64 => "90",
             ValueKind::Bool => "true",
             ValueKind::Transport => "tcp",
+            ValueKind::Hops => "multiple",
             ValueKind::PolicyName => "mine-only",
             ValueKind::SetName => "my-prefixes",
             ValueKind::Action => "accept",

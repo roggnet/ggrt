@@ -39,12 +39,14 @@ pub use linux::apply_tcp_md5;
 #[cfg(target_os = "freebsd")]
 pub use bsd::remove_tcp_md5;
 
-#[cfg(target_os = "freebsd")]
-pub use bsd::set_ttl_max;
-#[cfg(target_os = "linux")]
-pub use linux::set_ttl_max;
+/// The highest IP TTL. GTSM (RFC 5082) sends with it.
+pub const TTL_MAX: u8 = 255;
+/// A TTL that reaches only the next hop.
+pub const TTL_ONE_HOP: u8 = 1;
 
 pub use special::is_martian;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub use utils::set_outgoing_ttl;
 pub use utils::set_tcp_keepalive;
 use utils::setsockopt;
 
@@ -195,6 +197,7 @@ pub fn ipv6_from_sockaddr(addr: SocketAddr) -> Option<Ipv6Addr> {
 /// * `local_ip` - Source IP. None lets the OS pick it.
 /// * `remote_addr` - Remote address to connect to (IP:179 for BGP)
 /// * `md5_key` - Optional TCP MD5 key bytes (RFC 2385, Linux and FreeBSD)
+/// * `ttl` - TTL of what we send (Linux and FreeBSD)
 /// * `ttl_min` - Optional GTSM minimum inbound TTL (RFC 5082, Linux and FreeBSD)
 /// * `if_index` - Optional kernel interface index for link-local IPv6 addresses
 ///
@@ -204,6 +207,7 @@ pub async fn create_and_bind_tcp_socket(
     local_ip: Option<IpAddr>,
     remote_addr: SocketAddr,
     md5_key: Option<&[u8]>,
+    ttl: u8,
     ttl_min: Option<u8>,
     if_index: Option<u32>,
 ) -> io::Result<TcpStream> {
@@ -231,6 +235,10 @@ pub async fn create_and_bind_tcp_socket(
     if let Some(key) = md5_key {
         apply_tcp_md5(socket.as_raw_fd(), remote_addr.ip(), key)?;
     }
+
+    // Before connect, so the SYN has it too.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    set_outgoing_ttl(socket.as_raw_fd(), ttl)?;
 
     // Connect to remote peer
     let stream = socket.connect(remote_addr).await?;
@@ -375,6 +383,41 @@ mod tests {
 
         let client_stream = client.await.unwrap();
         assert_eq!(local_ip(&client_stream), Some(ipv4(127, 0, 0, 1)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[tokio::test]
+    async fn test_connect_sets_ttl() {
+        use utils::getsockopt_int;
+        // (listen address, TTL, socket option that holds it)
+        let cases = [
+            ("127.0.0.1:0", TTL_ONE_HOP, (libc::IPPROTO_IP, libc::IP_TTL)),
+            ("127.0.0.1:0", TTL_MAX, (libc::IPPROTO_IP, libc::IP_TTL)),
+            (
+                "[::1]:0",
+                TTL_ONE_HOP,
+                (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
+            ),
+            (
+                "[::1]:0",
+                255,
+                (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
+            ),
+        ];
+        for (listen, ttl, (level, opt)) in cases {
+            let listener = TcpListener::bind(listen).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stream = create_and_bind_tcp_socket(None, addr, None, ttl, None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                getsockopt_int(stream.as_raw_fd(), level, opt),
+                libc::c_int::from(ttl),
+                "{} ttl {}",
+                listen,
+                ttl
+            );
+        }
     }
 
     #[test]

@@ -80,6 +80,7 @@ peer upstream1 {
   damp-peer-oscillations true
   md5-key-file /etc/ggrt/peer1.key
   ttl-min 255
+  hops direct
   local-addr 10.0.0.1
   next-hop-self false
   graceful-shutdown false
@@ -115,6 +116,8 @@ peer upstream1 {
 
 The block header is the peer's name, which ggsh uses to refer to it. Names and addresses must be unique.
 
+An eBGP peer that isn't directly connected, such as one peered over loopbacks or a route collector, needs `hops multiple`.
+
 To peer with an IPv6 link-local address, add the interface it is on after a `%`, as in `fe80::1%eth0`. We dial out of that interface and accept connections from that address only on it.
 
 | Key | Value | Description |
@@ -124,6 +127,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `port` | u16 | TCP port (default 179). |
 | `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. |
 | `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. |
+| `hops` | `direct` or `multiple` | How far away the peer is. `direct`: on a subnet of one of our interfaces, and we send with TTL 1. `multiple`: several hops away, TTL 255. Unset: `direct` for eBGP, `multiple` for iBGP. With `ttl-min`, we always send with TTL 255. |
 | `local-addr` | IP | Source IP of our connections to the peer. Unset, the OS picks it. |
 | `passive` | bool | Do not initiate connections. |
 | `next-hop-self` | bool | Rewrite NEXT_HOP to self when advertising. |

@@ -26,6 +26,8 @@ pub(crate) mod propagate;
 use crate::bgp::bmp::destination::{BmpDestination, BmpTcpClient};
 use crate::bgp::bmp::task::BmpTask;
 use crate::bgp::log::{error, info, warn};
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use crate::bgp::peer::outgoing_ttl;
 use crate::bgp::peer::BgpState;
 use crate::bgp::peer::{LocalConfig, Peer, PeerCapabilities, PeerOp, PeerStatistics};
 use crate::bgp::policy::{AfiSafiPolicies, Policy, PolicyContext};
@@ -53,9 +55,9 @@ use crate::net::apply_gtsm;
 use crate::net::apply_tcp_md5;
 #[cfg(target_os = "freebsd")]
 use crate::net::remove_tcp_md5;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-use crate::net::set_ttl_max;
 use crate::net::{create_tcp_listener, IpNetwork};
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
@@ -784,7 +786,7 @@ impl BgpServer {
         // Remote peers that enforce GTSM by setting IP_MINTTL before connect() will
         // otherwise drop our SYN-ACK (which arrives with the OS default TTL of 64).
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let Err(e) = set_ttl_max(listener.as_raw_fd(), self.local_addr) {
+        if let Err(e) = set_outgoing_ttl(listener.as_raw_fd(), TTL_MAX) {
             warn!(error = %e, "failed to set TTL=255 on listener");
         }
 
@@ -1381,11 +1383,17 @@ impl BgpServer {
             return;
         };
 
-        // Apply GTSM on the accepted socket if configured
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let Some(min_ttl) = self.config.find_peer(peer_ip).and_then(|cfg| cfg.ttl_min) {
-            if let Err(e) = apply_gtsm(stream.as_raw_fd(), peer_ip, min_ttl) {
-                warn!(%peer_ip, error = %e, "failed to apply GTSM on incoming connection");
+        if let Some(cfg) = self.config.find_peer(peer_ip) {
+            // The listener's TTL is 255.
+            let ttl = outgoing_ttl(cfg, self.config.asn);
+            if let Err(e) = set_outgoing_ttl(stream.as_raw_fd(), ttl) {
+                warn!(%peer_ip, ttl, error = %e, "failed to set TTL on incoming connection");
+            }
+            if let Some(min_ttl) = cfg.ttl_min {
+                if let Err(e) = apply_gtsm(stream.as_raw_fd(), peer_ip, min_ttl) {
+                    warn!(%peer_ip, error = %e, "failed to apply GTSM on incoming connection");
+                }
             }
         }
 

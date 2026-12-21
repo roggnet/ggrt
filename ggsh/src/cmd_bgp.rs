@@ -16,7 +16,7 @@ use crate::util::{parse_afi, parse_safi};
 use ggrt::bgp::grpc::proto::tunnel_encap_sub_tlv::SubTlv;
 use ggrt::bgp::grpc::proto::{
     extended_community, route, AddPathSendMode, AdminState, AsPathSegment, AsPathSegmentType,
-    BgpState, ExtendedCommunity, LargeCommunity, ListRoutesRequest, LsNlri, LsNlriType,
+    BgpState, ExtendedCommunity, Hops, LargeCommunity, ListRoutesRequest, LsNlri, LsNlriType,
     LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv, TunnelEncapTlv,
 };
 use ggrt::bgp::grpc::BgpClient;
@@ -217,6 +217,11 @@ pub async fn show_peer(client: &BgpClient, peer: &str) -> Result<(), Box<dyn std
                 }
                 if let Some(ttl) = config.ttl_min {
                     println!("  GTSM TTL Min:  {}", ttl);
+                }
+                match config.hops.map(Hops::try_from) {
+                    Some(Ok(Hops::Direct)) => println!("  Hops:           direct"),
+                    Some(Ok(Hops::Multiple)) => println!("  Hops:           multiple"),
+                    _ => {}
                 }
                 if let Some(addr) = &config.local_addr {
                     println!("  Local Address:  {}", addr);

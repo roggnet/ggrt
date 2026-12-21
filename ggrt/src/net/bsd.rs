@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use super::utils::set_ttl_max;
-use super::utils::{setsockopt, socket_is_ipv6, TTL_MAX};
+use super::utils::{setsockopt, socket_is_ipv6};
+use super::TTL_MAX;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -33,11 +33,21 @@ const IP_MINTTL: libc::c_int = 66;
 /// an IPv6 one: the IPv6 hop count also sets its IPv4 TTL.
 pub fn apply_gtsm(fd: RawFd, addr: IpAddr, min_ttl: u8) -> io::Result<()> {
     if addr.is_ipv4() && !socket_is_ipv6(fd)? {
-        setsockopt(fd, libc::IPPROTO_IP, libc::IP_TTL, TTL_MAX)?;
+        setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_TTL,
+            libc::c_int::from(TTL_MAX),
+        )?;
         setsockopt(fd, libc::IPPROTO_IP, IP_MINTTL, min_ttl as libc::c_int)?;
     } else {
         warn!("IPv6 GTSM inbound filtering is not supported on this platform");
-        setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, TTL_MAX)?;
+        setsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_UNICAST_HOPS,
+            libc::c_int::from(TTL_MAX),
+        )?;
     }
     Ok(())
 }
@@ -601,7 +611,10 @@ mod tests {
             socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let fd = socket.as_raw_fd();
             apply_gtsm(fd, "127.0.0.1".parse().unwrap(), min_ttl).unwrap();
-            assert_eq!(getsockopt_int(fd, libc::IPPROTO_IP, libc::IP_TTL), TTL_MAX);
+            assert_eq!(
+                getsockopt_int(fd, libc::IPPROTO_IP, libc::IP_TTL),
+                libc::c_int::from(TTL_MAX)
+            );
             assert_eq!(
                 getsockopt_int(fd, libc::IPPROTO_IP, IP_MINTTL),
                 min_ttl as libc::c_int,
@@ -618,25 +631,7 @@ mod tests {
         apply_gtsm(fd, "::1".parse().unwrap(), 254).unwrap();
         assert_eq!(
             getsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
-            TTL_MAX,
-        );
-    }
-
-    #[test]
-    fn test_set_ttl_max() {
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let fd = socket.as_raw_fd();
-        set_ttl_max(fd, "127.0.0.1".parse().unwrap()).unwrap();
-        assert_eq!(getsockopt_int(fd, libc::IPPROTO_IP, libc::IP_TTL), TTL_MAX);
-
-        let socket = TcpSocket::new_v6().unwrap();
-        socket.bind("[::1]:0".parse().unwrap()).unwrap();
-        let fd = socket.as_raw_fd();
-        set_ttl_max(fd, "::1".parse().unwrap()).unwrap();
-        assert_eq!(
-            getsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
-            TTL_MAX,
+            libc::c_int::from(TTL_MAX),
         );
     }
 

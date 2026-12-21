@@ -129,6 +129,7 @@ peer <name> remote-as <ASN>
 peer <name> port <u16>
 peer <name> md5-key-file <path>
 peer <name> ttl-min <u8>
+peer <name> hops direct|multiple
 peer <name> local-addr <ip>
 peer <name> next-hop-self <bool>
 peer <name> passive <bool>

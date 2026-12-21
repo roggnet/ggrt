@@ -12,11 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) const TTL_MAX: libc::c_int = 255;
-
 use std::io;
 use std::mem;
-use std::net::IpAddr;
 use std::os::unix::io::RawFd;
 use std::ptr::{addr_of, addr_of_mut};
 
@@ -42,16 +39,15 @@ pub(super) fn setsockopt<T: Sized>(
     }
 }
 
-/// Set outgoing IP TTL to 255 on a socket without enforcing a minimum inbound TTL.
-///
-/// Used on the listener socket so that SYN-ACKs are sent with TTL=255, allowing
-/// remote peers that set IP_MINTTL=255 before connect() to complete the TCP handshake.
-/// On an IPv6 socket, also sets the IPv4 TTL for v4-mapped peers.
-pub fn set_ttl_max(fd: RawFd, addr: IpAddr) -> io::Result<()> {
-    if addr.is_ipv6() {
-        setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, TTL_MAX)?;
+/// Sets the TTL of what a socket sends. An IPv6 socket gets the IPv4 TTL
+/// too, for v4-mapped peers: Linux sends to them with the IPv4 TTL,
+/// FreeBSD with the IPv6 hop limit.
+pub fn set_outgoing_ttl(fd: RawFd, ttl: u8) -> io::Result<()> {
+    let ttl = libc::c_int::from(ttl);
+    if socket_is_ipv6(fd)? {
+        setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, ttl)?;
     }
-    setsockopt(fd, libc::IPPROTO_IP, libc::IP_TTL, TTL_MAX)
+    setsockopt(fd, libc::IPPROTO_IP, libc::IP_TTL, ttl)
 }
 
 /// Whether the socket is an IPv6 socket.
@@ -99,5 +95,29 @@ mod tests {
         let fd = socket.as_raw_fd();
         setsockopt(fd, libc::IPPROTO_IP, libc::IP_TTL, 128i32).unwrap();
         assert_eq!(getsockopt_int(fd, libc::IPPROTO_IP, libc::IP_TTL), 128);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn test_set_outgoing_ttl() {
+        let ipv4_ttl = (libc::IPPROTO_IP, libc::IP_TTL);
+        let hop_limit = (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS);
+        // FreeBSD can't read back the IPv4 TTL of an IPv6 socket.
+        #[cfg(target_os = "linux")]
+        let ipv6_options = vec![hop_limit, ipv4_ttl];
+        #[cfg(target_os = "freebsd")]
+        let ipv6_options = vec![hop_limit];
+        // (socket, the options that get the TTL)
+        let cases = [
+            (TcpSocket::new_v4().unwrap(), vec![ipv4_ttl]),
+            (TcpSocket::new_v6().unwrap(), ipv6_options),
+        ];
+        for (socket, options) in cases {
+            let fd = socket.as_raw_fd();
+            set_outgoing_ttl(fd, 7).unwrap();
+            for (level, opt) in options {
+                assert_eq!(getsockopt_int(fd, level, opt), 7, "option {}", opt);
+            }
+        }
     }
 }
