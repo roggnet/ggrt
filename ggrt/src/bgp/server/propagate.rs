@@ -21,7 +21,7 @@ use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath
 use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, PeerConfig};
-use crate::krib::{KribChange, ProtocolNextHop, ProtocolRoute, RouteProtocol};
+use crate::krib::{KribChange, ProtocolNextHop, ProtocolRoute, RouteProtocol, WeightedNextHop};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -321,7 +321,7 @@ fn krib_change(
     Some(KribChange::Set(ProtocolRoute {
         protocol: RouteProtocol::Bgp,
         prefix,
-        next_hop,
+        next_hops: vec![WeightedNextHop::new(next_hop)],
     }))
 }
 
@@ -350,7 +350,7 @@ mod tests {
             Some(KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
                 prefix,
-                next_hop,
+                next_hops: vec![WeightedNextHop::new(next_hop)],
             }))
         };
         let remove = Some(KribChange::Remove(RouteProtocol::Bgp, prefix));

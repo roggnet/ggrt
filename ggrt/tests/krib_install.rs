@@ -18,7 +18,7 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::SessionConfig;
-use ggrt::krib::{InterfaceInfo, KernelRoute, MemoryKernel};
+use ggrt::krib::{InterfaceInfo, KernelNextHop, KernelRoute, MemoryKernel};
 use ggrt::net::IpNetwork;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -48,8 +48,11 @@ fn installed(prefixes: &[&str], gateway: &str) -> HashMap<IpNetwork, KernelRoute
             let prefix: IpNetwork = prefix.parse().unwrap();
             let route = KernelRoute {
                 prefix,
-                gateway: gateway.parse().unwrap(),
-                ifindex: None,
+                next_hops: vec![KernelNextHop {
+                    gateway: gateway.parse().unwrap(),
+                    ifindex: None,
+                    weight: 1,
+                }],
             };
             (prefix, route)
         })
@@ -152,8 +155,11 @@ async fn test_link_local_next_hop_goes_through_session_interface() {
     let prefix: IpNetwork = "2001:db9::/32".parse().unwrap();
     let route = KernelRoute {
         prefix,
-        gateway: IpAddr::V6(link_local),
-        ifindex: Some(1),
+        next_hops: vec![KernelNextHop {
+            gateway: IpAddr::V6(link_local),
+            ifindex: Some(1),
+            weight: 1,
+        }],
     };
     poll_kernel(&kernel, HashMap::from([(prefix, route)])).await;
 }

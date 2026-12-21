@@ -348,7 +348,8 @@ proto 210` lists them. The metric is ours: we may replace or delete any
 route at it in the main table. We never change routes at other metrics.
 
 Installing routes needs root, or `CAP_NET_ADMIN`, and works on Linux
-only for now. The daemon exits at startup if it can't install routes.
+only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
+5.2 or later. The daemon exits at startup if it can't install routes.
 We delete our routes when we stop, and any left from a crash when we
 start. When a link goes down, the kernel deletes our routes through it;
 we install them again when it comes back up. If someone else deletes or

@@ -51,6 +51,8 @@ pub struct FibNextHop {
     /// subnet.
     pub gateway: Option<IpAddr>,
     pub ifindex: Option<u32>,
+    /// Share of the route's traffic: 1 unless multipath.
+    pub weight: u16,
 }
 
 /// What a route in the kernel's table does with traffic.
@@ -101,10 +103,15 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
         metric,
         ours: true,
         kind: FibRouteKind::Unicast,
-        next_hops: vec![FibNextHop {
-            gateway: Some(route.gateway),
-            ifindex: route.ifindex,
-        }],
+        next_hops: route
+            .next_hops
+            .iter()
+            .map(|next_hop| FibNextHop {
+                gateway: Some(next_hop.gateway),
+                ifindex: next_hop.ifindex,
+                weight: next_hop.weight,
+            })
+            .collect(),
     }
 }
 
