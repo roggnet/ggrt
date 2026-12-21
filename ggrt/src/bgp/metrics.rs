@@ -70,6 +70,10 @@ pub const PROCESS_MEMORY_BYTES: &str = "ProcessMemoryBytes";
 pub const MESSAGES_RECEIVED_TOTAL: &str = "MessagesReceivedTotal";
 pub const MESSAGES_SENT_TOTAL: &str = "MessagesSentTotal";
 
+// krib, with `service krib`
+pub const KRIB_ROUTES_INSTALLED: &str = "KribRoutesInstalled";
+pub const KRIB_INSTALL_FAILURES_TOTAL: &str = "KribInstallFailuresTotal";
+
 /// Prometheus exposition name: snake_case with the daemon prefix,
 /// e.g. "PeerCount" -> "bgpgg_peer_count".
 pub fn prometheus_name(metric: &str) -> String {

@@ -389,6 +389,9 @@ service bgp {
   asn 65001
   router-id 2.2.2.2
   listen-addr 0.0.0.0:13179
+  telemetry {
+    prometheus {}
+  }
   peer peer1 {
     addr 10.200.0.1
     remote-as 65001
@@ -412,6 +415,9 @@ CONF
 
     poll_until "route not installed" 30 "$installed"
     echo "  installed"
+    poll_until "krib metrics not exported" 15 \
+        "ip netns exec $NS2 curl -s http://127.0.0.1:9273/metrics | grep -qx 'bgpgg_krib_routes_installed 1'"
+    echo "  krib metrics exported"
     if ip netns exec "$NS2" ip route show proto 210 | grep -q 10.98.0.0/24 ||
         ip netns exec "$NS2" ip -6 route show proto 210 | grep -q 2001:db8:98::/48; then
         echo "Failed: leftover routes not deleted at startup"

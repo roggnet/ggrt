@@ -100,8 +100,19 @@ pub enum KribOp {
     InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
+    /// Counts for metrics. None without installs.
+    Stats(oneshot::Sender<Option<KribStats>>),
     /// Deletes every installed route and stops krib.
     Shutdown(oneshot::Sender<()>),
+}
+
+/// Counts for metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KribStats {
+    /// Routes the kernel has from us.
+    pub routes_installed: usize,
+    /// Failed installs since start, per error reason, sorted by reason.
+    pub install_failures: Vec<(&'static str, u64)>,
 }
 
 /// The kernel for this OS.
@@ -111,7 +122,7 @@ pub type SystemKernel = LinuxKernel;
 pub type SystemKernel = BsdKernel;
 
 /// Handle to krib. Cheap to clone.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct KribClient {
     tx: mpsc::UnboundedSender<KribOp>,
 }
@@ -162,6 +173,13 @@ impl KribClient {
     pub async fn fib_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx.send(KribOp::FibLookup(addr, reply_tx)).ok()?;
+        reply_rx.await.ok()?
+    }
+
+    /// Counts for metrics. None without installs or if krib has stopped.
+    pub async fn stats(&self) -> Option<KribStats> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx.send(KribOp::Stats(reply_tx)).ok()?;
         reply_rx.await.ok()?
     }
 

@@ -108,6 +108,20 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
     }
 }
 
+impl KernelError {
+    /// The error as a metric dimension value.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            KernelError::Unreachable => "Unreachable",
+            KernelError::Exists => "Exists",
+            KernelError::NotFound => "NotFound",
+            KernelError::Permission => "Permission",
+            KernelError::Unsupported => "Unsupported",
+            KernelError::Io(_) => "Io",
+        }
+    }
+}
+
 impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -23,6 +23,7 @@ use crate::bgp::metrics::{self, prometheus_name};
 use crate::bgp::peer::PeerStatistics;
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::conf::bgp::BgpConfig;
+use crate::krib::KribStats;
 use crate::telemetry::prometheus::{serve, MetricFamily, MetricType, Sample};
 use std::net::{IpAddr, SocketAddr};
 use tokio::net::TcpListener;
@@ -103,7 +104,8 @@ async fn scrape(op_tx: &mpsc::UnboundedSender<ServerOp>) -> Option<Vec<MetricFam
         .ok()?;
     let snapshot = rx.await.ok()?;
     let stats = collect_peer_statistics(&snapshot.peers).await;
-    Some(build_families(&snapshot, &stats))
+    let krib = snapshot.krib.stats().await;
+    Some(build_families(&snapshot, &stats, krib.as_ref()))
 }
 
 fn peer_label(peer_ip: &IpAddr) -> (String, String) {
@@ -122,6 +124,7 @@ fn gauge(name: String, samples: Vec<Sample>) -> MetricFamily {
 fn build_families(
     snapshot: &MetricsSnapshot,
     stats: &[(IpAddr, PeerStatistics)],
+    krib: Option<&KribStats>,
 ) -> Vec<MetricFamily> {
     let mut families = vec![gauge(
         prometheus_name(metrics::PEER_COUNT),
@@ -279,6 +282,28 @@ fn build_families(
         }),
     });
 
+    if let Some(krib) = krib {
+        families.push(gauge(
+            prometheus_name(metrics::KRIB_ROUTES_INSTALLED),
+            vec![Sample {
+                labels: vec![],
+                value: krib.routes_installed as f64,
+            }],
+        ));
+        families.push(MetricFamily {
+            name: prometheus_name(metrics::KRIB_INSTALL_FAILURES_TOTAL),
+            metric_type: MetricType::Counter,
+            samples: krib
+                .install_failures
+                .iter()
+                .map(|(reason, count)| Sample {
+                    labels: vec![("reason".to_string(), reason.to_lowercase())],
+                    value: *count as f64,
+                })
+                .collect(),
+        });
+    }
+
     families
 }
 
@@ -287,6 +312,7 @@ mod tests {
     use super::*;
     use crate::bgp::peer::BgpState;
     use crate::bgp::wire::multiprotocol::{Afi, Safi};
+    use crate::krib::KribClient;
     use crate::telemetry::prometheus::render;
 
     #[test]
@@ -307,6 +333,11 @@ mod tests {
             }],
             loc_rib_families: vec![(v4, 5)],
             rss_bytes: Some(4096),
+            krib: KribClient::disconnected(),
+        };
+        let krib = KribStats {
+            routes_installed: 3,
+            install_failures: vec![("Exists", 1), ("Unreachable", 2)],
         };
         let stats = [(
             peer_ip,
@@ -321,7 +352,7 @@ mod tests {
         )];
 
         assert_eq!(
-            render(&build_families(&snapshot, &stats)),
+            render(&build_families(&snapshot, &stats, Some(&krib))),
             "\
 # TYPE bgpgg_peer_count gauge
 bgpgg_peer_count 1
@@ -357,6 +388,11 @@ bgpgg_messages_sent_total{peer=\"10.0.0.1\",message_type=\"keepalive\"} 4
 bgpgg_messages_sent_total{peer=\"10.0.0.1\",message_type=\"update\"} 0
 bgpgg_messages_sent_total{peer=\"10.0.0.1\",message_type=\"notification\"} 0
 bgpgg_messages_sent_total{peer=\"10.0.0.1\",message_type=\"route_refresh\"} 0
+# TYPE bgpgg_krib_routes_installed gauge
+bgpgg_krib_routes_installed 3
+# TYPE bgpgg_krib_install_failures_total counter
+bgpgg_krib_install_failures_total{reason=\"exists\"} 1
+bgpgg_krib_install_failures_total{reason=\"unreachable\"} 2
 "
         );
     }
@@ -368,8 +404,9 @@ bgpgg_messages_sent_total{peer=\"10.0.0.1\",message_type=\"route_refresh\"} 0
             peers: vec![],
             loc_rib_families: vec![],
             rss_bytes: None,
+            krib: KribClient::disconnected(),
         };
-        let rendered = render(&build_families(&snapshot, &[]));
+        let rendered = render(&build_families(&snapshot, &[], None));
         assert_eq!(
             rendered,
             "\

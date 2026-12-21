@@ -874,9 +874,8 @@ them needs three things in krib:
 
 ## Smaller items
 
-- Metrics: `KribRoutesInstalled`, `KribInstallFailureCount` with a
-  `Reason` dimension, and a gauge of pending prefixes (how far the kernel
-  lags the rib).
+- Metrics: a gauge of pending prefixes (how far the kernel lags the
+  rib).
 - A metric change without a restart: the new metric in each
   `KernelRoute` makes every route differ from what's installed, so krib
   rewrites them all.

@@ -15,6 +15,7 @@
 //! The krib task: applies ops to the rib and writes selected routes to
 //! the kernel.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use tokio::sync::mpsc;
@@ -24,7 +25,7 @@ use super::fib::Fib;
 use super::interface::InterfaceInfo;
 use super::kernel::{fib_route, Kernel, KernelError, KernelEvent};
 use super::rib::{FibState, Rib};
-use super::{KernelRoute, KribClient, KribOp, ProtocolNextHop, ProtocolRoute, RunMode};
+use super::{KernelRoute, KribClient, KribOp, KribStats, ProtocolNextHop, ProtocolRoute, RunMode};
 use crate::net::IpNetwork;
 
 /// Most pending prefixes written to the kernel between channel drains.
@@ -49,6 +50,7 @@ pub async fn start<B: Kernel>(mut kernel: B, run_mode: RunMode) -> Result<KribCl
         run_mode,
         events,
         interfaces,
+        install_failures: BTreeMap::new(),
     };
     tokio::spawn(task.run(rx));
     Ok(KribClient { tx })
@@ -63,6 +65,8 @@ struct KribTask<B: Kernel> {
     run_mode: RunMode,
     events: mpsc::UnboundedReceiver<KernelEvent>,
     interfaces: Vec<InterfaceInfo>,
+    /// Failed installs since start, per error reason.
+    install_failures: BTreeMap<&'static str, u64>,
 }
 
 impl<B: Kernel> KribTask<B> {
@@ -119,6 +123,20 @@ impl<B: Kernel> KribTask<B> {
             KribOp::FibLookup(addr, reply) => {
                 self.handle_queued_kernel_events().await;
                 let _ = reply.send(self.fib.lookup(addr).cloned());
+            }
+            KribOp::Stats(reply) => {
+                let stats = match self.run_mode {
+                    RunMode::InterfacesOnly => None,
+                    RunMode::InstallRoutes { .. } => Some(KribStats {
+                        routes_installed: self.rib.installed_count(),
+                        install_failures: self
+                            .install_failures
+                            .iter()
+                            .map(|(reason, count)| (*reason, *count))
+                            .collect(),
+                    }),
+                };
+                let _ = reply.send(stats);
             }
             KribOp::Shutdown(reply) => {
                 self.delete_installed().await;
@@ -295,6 +313,7 @@ impl<B: Kernel> KribTask<B> {
                 }
                 Err(err) => {
                     failed_installs.add(&route, &err);
+                    *self.install_failures.entry(err.reason()).or_default() += 1;
                     // A failed replace leaves the old route in the kernel.
                     let failed = FibState::Failed(route, err);
                     if replaces {
@@ -404,6 +423,8 @@ mod tests {
     use std::collections::HashMap;
     use std::slice;
 
+    use tokio::sync::oneshot;
+
     use crate::krib::{
         FibNextHop, FibRoute, FibRouteKind, KribChange, MemoryKernel, RouteProtocol,
     };
@@ -451,6 +472,7 @@ mod tests {
             run_mode: RunMode::InstallRoutes { metric: 20 },
             events,
             interfaces: Vec::new(),
+            install_failures: BTreeMap::new(),
         }
     }
 
@@ -903,6 +925,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_stats() {
+        let kernel = MemoryKernel::new();
+        kernel.set_error(net("10.0.1.0/24"), Some(KernelError::Unreachable));
+        kernel.set_error(net("10.0.2.0/24"), Some(KernelError::Unreachable));
+        kernel.set_error(net("10.0.3.0/24"), Some(KernelError::Exists));
+        let mut task = new_task(&kernel);
+        task.handle_op(KribOp::BestRouteChange(vec![
+            set("10.0.0.0/24", "192.0.2.1"),
+            set("10.0.1.0/24", "192.0.2.1"),
+            set("10.0.2.0/24", "192.0.2.1"),
+            set("10.0.3.0/24", "192.0.2.1"),
+        ]))
+        .await;
+        task.write_pending().await;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        task.handle_op(KribOp::Stats(reply_tx)).await;
+        assert_eq!(
+            reply_rx.await.unwrap(),
+            Some(KribStats {
+                routes_installed: 1,
+                install_failures: vec![("Exists", 1), ("Unreachable", 2)],
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn test_coalesced_flap_writes_last_route() {
         let kernel = MemoryKernel::new();
         let mut task = new_task(&kernel);
@@ -992,6 +1041,7 @@ mod tests {
             .await
             .unwrap();
         krib.update(vec![set("10.0.0.0/24", "192.0.2.1")]);
+        assert_eq!(krib.stats().await, None);
         krib.shutdown().await;
         assert_eq!(
             kernel.routes(),

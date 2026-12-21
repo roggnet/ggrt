@@ -836,6 +836,10 @@ impl BgpServer {
                 _ = metrics_interval.tick() => {
                     let snapshot = self.collect_metrics_snapshot();
                     self.emit_periodic_metrics(&snapshot);
+                    tokio::spawn(metrics::emit_krib_metrics(
+                        self.telemetry.clone(),
+                        snapshot.krib,
+                    ));
                     tokio::spawn(metrics::emit_message_counter_metrics(
                         self.telemetry.clone(),
                         snapshot.peers,

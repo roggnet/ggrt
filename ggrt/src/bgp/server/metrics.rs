@@ -21,6 +21,7 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerOp, PeerStatistics};
 use crate::bgp::table::{AdjRibOut, PerFamily};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+use crate::krib::KribClient;
 use crate::telemetry::{Telemetry, Unit};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -46,6 +47,7 @@ pub struct MetricsSnapshot {
     pub peers: Vec<PeerMetricsSnapshot>,
     pub loc_rib_families: Vec<(AfiSafi, usize)>,
     pub rss_bytes: Option<u64>,
+    pub krib: KribClient,
 }
 
 #[derive(Debug)]
@@ -98,6 +100,7 @@ impl BgpServer {
             peers: peer_metrics,
             loc_rib_families: labeled(self.rib.loc().family_counts()),
             rss_bytes: process_rss_bytes(),
+            krib: self.krib.clone(),
         }
     }
 
@@ -292,6 +295,32 @@ pub(crate) async fn emit_message_counter_metrics(
                 );
             }
         }
+    }
+}
+
+/// Emit krib's counts, with `service krib`. Runs on a spawned task: krib
+/// answers from its own task.
+pub(crate) async fn emit_krib_metrics(telemetry: Telemetry, krib: KribClient) {
+    let Some(stats) = krib.stats().await else {
+        return;
+    };
+    telemetry.metric(
+        metrics::KRIB_ROUTES_INSTALLED,
+        stats.routes_installed,
+        Unit::Count,
+        &[],
+        &[],
+        &[],
+    );
+    for (reason, count) in stats.install_failures {
+        telemetry.metric(
+            metrics::KRIB_INSTALL_FAILURES_TOTAL,
+            count,
+            Unit::Count,
+            &[("Reason", &reason)],
+            &[&["Reason"]],
+            &[],
+        );
     }
 }
 
