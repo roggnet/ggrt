@@ -430,8 +430,9 @@ protocol. Nothing else talks to the kernel.
   routes install; an iBGP route whose next hop is further away fails and
   is not installed.
 - **Our routes in the kernel** all use protocol 210 and one metric (20 by
-  default, configurable), in the main table. We never change or delete
-  routes others added. When another route for the same prefix has a lower
+  default, configurable), in the main table. The metric is ours: we may
+  replace or delete any route at it. We never change routes at other
+  metrics. When another route for the same prefix has a lower
   metric, the kernel uses that one. If someone else deletes or changes
   one of ours, we install it again.
 - **The kernel's routes**, ours and others', connected subnets included,
