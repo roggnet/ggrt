@@ -28,6 +28,7 @@ use ggrt::bgp::grpc::proto::{
     Route, RpkiValidation, StatementConfig,
 };
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
+use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::wire::community;
 use ggrt::bgp::wire::ext_community::{
     from_encapsulation, from_rpki_state_community, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
@@ -1637,4 +1638,62 @@ async fn test_originate_tunnel_encap() {
             .expect("Tunnel Encapsulation attribute");
         assert_eq!(attr.flags.0 & attr_flags::PARTIAL, 0, "{endpoint}");
     }
+}
+
+/// A peer policy name that isn't defined fails startup and commit, whether
+/// it is mistyped or its policy is removed.
+#[tokio::test]
+async fn test_undefined_peer_policy_rejected() {
+    let config_text = |policy_block: &str, import: &str, export: &str| {
+        format!(
+            "service bgp {{
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 127.0.0.1:0
+{policy_block}
+  peer ibgp {{
+    addr 127.0.0.2
+    asn 65001
+    passive true
+    family ipv4 unicast {{
+      import policy {import}
+      export policy {export}
+    }}
+  }}
+}}
+"
+        )
+    };
+    let policy = "  policy customer {\n    default reject\n  }";
+
+    let good = config_text(policy, "customer", "customer");
+    let server = start_test_server(BgpConfig::from_conf_str(&good).unwrap()).await;
+    let before = server.client.get_config().await.unwrap();
+
+    let cases = [
+        (
+            "import typo",
+            config_text(policy, "custmer", "customer"),
+            "custmer",
+        ),
+        (
+            "export typo",
+            config_text(policy, "customer", "custmer"),
+            "custmer",
+        ),
+        (
+            "policy removed",
+            config_text("", "customer", "customer"),
+            "customer",
+        ),
+    ];
+    for (name, text, missing) in cases {
+        let config = BgpConfig::from_conf_str(&text).unwrap();
+        let err = BgpServer::from_config(config).err().expect(name);
+        assert!(err.to_string().contains(missing), "{name}: {err}");
+
+        let status = server.apply_config(text).await.expect_err(name);
+        assert!(status.message().contains(missing), "{name}: {status:?}");
+    }
+    assert_eq!(server.client.get_config().await.unwrap(), before);
 }

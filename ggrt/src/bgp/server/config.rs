@@ -129,7 +129,23 @@ pub(crate) fn validate_values(config: &BgpConfig) -> Result<PolicyContext, Strin
     }
     validate_originate(&config.originate, &config.defined_sets.tunnel_sets)?;
     validate_originate_ls(&config.originate_ls, config.bgp_ls.instance_id)?;
-    PolicyContext::from_config(config)
+    let policy_ctx = PolicyContext::from_config(config)?;
+    validate_policy_refs(config, &policy_ctx)?;
+    Ok(policy_ctx)
+}
+
+/// Check that every policy a peer names is defined.
+fn validate_policy_refs(config: &BgpConfig, policy_ctx: &PolicyContext) -> Result<(), String> {
+    for peer in &config.peers {
+        for entry in &peer.afi_safis {
+            for name in entry.import_policy.iter().chain(&entry.export_policy) {
+                if !policy_ctx.policies.contains_key(name) {
+                    return Err(format!("peer {}: policy '{}' not found", peer.addr, name));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Write the `service bgp` block `text` to `ggrt.conf`. No-op without a
