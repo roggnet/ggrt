@@ -128,6 +128,7 @@ mod tests {
             next_hops: vec![FibNextHop {
                 gateway: Some(gateway.parse().unwrap()),
                 ifindex: None,
+                weight: 1,
             }],
         }
     }

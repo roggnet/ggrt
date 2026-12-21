@@ -14,10 +14,11 @@
 
 //! Routes from every source, per prefix, and selection between them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 use super::kernel::KernelError;
-use super::{KernelRoute, ProtocolNextHop, ProtocolRoute, RouteProtocol};
+use super::{KernelRoute, ProtocolNextHop, ProtocolRoute, RouteProtocol, WeightedNextHop};
 use crate::net::prefix::PrefixMap;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
@@ -27,6 +28,33 @@ pub enum KribChange {
     Set(ProtocolRoute),
     /// Removes a protocol's route for a prefix.
     Remove(RouteProtocol, IpNetwork),
+}
+
+/// Next hops shared by every route through them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NextHopGroup {
+    /// Sorted, one per next hop. Several for ECMP.
+    pub next_hops: Vec<WeightedNextHop>,
+}
+
+impl NextHopGroup {
+    /// Kernel indexes of the interfaces of link-local next hops.
+    fn link_local_ifindexes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.next_hops
+            .iter()
+            .filter_map(|weighted| match weighted.next_hop {
+                ProtocolNextHop::Global(_) => None,
+                ProtocolNextHop::LinkLocal(_, ifindex) => Some(ifindex),
+            })
+    }
+}
+
+/// A protocol's route as the rib keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RibRoute {
+    pub protocol: RouteProtocol,
+    pub prefix: IpNetwork,
+    pub next_hop_group: Arc<NextHopGroup>,
 }
 
 /// What the kernel has for a prefix.
@@ -42,7 +70,7 @@ pub enum FibState {
 #[derive(Default)]
 struct Destination {
     /// Best first, at most one per protocol.
-    routes: Vec<ProtocolRoute>,
+    routes: Vec<RibRoute>,
     fib_state: FibState,
 }
 
@@ -58,6 +86,10 @@ pub struct Rib {
     ipv6: PrefixMap<Ipv6Net, Destination>,
     /// Prefixes whose kernel route may not match the selected one.
     pending: HashSet<IpNetwork>,
+    /// Every next hop group in use. Routes hold the groups.
+    next_hop_groups: HashMap<Vec<WeightedNextHop>, Weak<NextHopGroup>>,
+    /// The groups with a link-local next hop, per interface.
+    groups_by_interface: HashMap<u32, Vec<Weak<NextHopGroup>>>,
 }
 
 impl Rib {
@@ -69,9 +101,19 @@ impl Rib {
     pub fn apply(&mut self, changes: Vec<KribChange>) {
         for change in changes {
             match change {
+                KribChange::Set(route) if route.next_hops.is_empty() => {
+                    if self.remove(route.protocol, route.prefix) {
+                        self.pending.insert(route.prefix);
+                    }
+                }
                 KribChange::Set(route) => {
                     let prefix = route.prefix;
                     let protocol = route.protocol;
+                    let route = RibRoute {
+                        protocol,
+                        prefix,
+                        next_hop_group: self.next_hop_group(route.next_hops),
+                    };
                     let dest = self.dest_or_insert(prefix);
                     let before = dest.routes.first().cloned();
                     dest.routes.retain(|route| route.protocol != protocol);
@@ -88,6 +130,12 @@ impl Rib {
                 }
             }
         }
+        self.next_hop_groups
+            .retain(|_, group| group.strong_count() > 0);
+        self.groups_by_interface.retain(|_, groups| {
+            groups.retain(|group| group.strong_count() > 0);
+            !groups.is_empty()
+        });
     }
 
     /// Removes all routes of a protocol.
@@ -132,7 +180,7 @@ impl Rib {
     }
 
     /// The route chosen for the kernel among protocols' routes.
-    pub fn selected_route(&self, prefix: &IpNetwork) -> Option<&ProtocolRoute> {
+    pub fn selected_route(&self, prefix: &IpNetwork) -> Option<&RibRoute> {
         self.dest(prefix)?.routes.first()
     }
 
@@ -151,13 +199,26 @@ impl Rib {
         self.remove_prefix_if_empty(prefix);
     }
 
-    /// Prefixes whose selected route has a link-local next hop.
-    pub fn prefixes_via_interface(&self) -> Vec<IpNetwork> {
+    /// Prefixes whose selected route has a link-local next hop on one of
+    /// these interfaces.
+    pub fn prefixes_via_link_local(&self, ifindexes: &HashSet<u32>) -> Vec<IpNetwork> {
+        // Most interface changes touch no group: skip the walk.
+        let any_group = ifindexes
+            .iter()
+            .any(|ifindex| self.groups_by_interface.contains_key(ifindex));
+        if !any_group {
+            return Vec::new();
+        }
         self.ipv4
             .values()
             .chain(self.ipv6.values())
             .filter_map(|dest| dest.routes.first())
-            .filter(|route| matches!(route.next_hop, ProtocolNextHop::LinkLocal(..)))
+            .filter(|route| {
+                route
+                    .next_hop_group
+                    .link_local_ifindexes()
+                    .any(|ifindex| ifindexes.contains(&ifindex))
+            })
             .map(|route| route.prefix)
             .collect()
     }
@@ -197,6 +258,29 @@ impl Rib {
                     .map(|(net, _)| IpNetwork::V6(*net)),
             )
             .collect()
+    }
+
+    /// The group for these next hops: the one in use, or a new one. A next
+    /// hop given twice keeps its lowest weight.
+    fn next_hop_group(&mut self, mut next_hops: Vec<WeightedNextHop>) -> Arc<NextHopGroup> {
+        next_hops.sort();
+        next_hops.dedup_by(|later, earlier| later.next_hop == earlier.next_hop);
+        if let Some(group) = self.next_hop_groups.get(&next_hops).and_then(Weak::upgrade) {
+            return group;
+        }
+        let group = Arc::new(NextHopGroup {
+            next_hops: next_hops.clone(),
+        });
+        self.next_hop_groups
+            .insert(next_hops, Arc::downgrade(&group));
+        let ifindexes: HashSet<u32> = group.link_local_ifindexes().collect();
+        for ifindex in ifindexes {
+            self.groups_by_interface
+                .entry(ifindex)
+                .or_default()
+                .push(Arc::downgrade(&group));
+        }
+        group
     }
 
     /// Removes a protocol's route. Returns true if the selected route changed.
@@ -250,6 +334,7 @@ impl Rib {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::krib::KernelNextHop;
     use RouteProtocol::Bgp;
 
     fn net(s: &str) -> IpNetwork {
@@ -257,10 +342,20 @@ mod tests {
     }
 
     fn route(protocol: RouteProtocol, prefix: &str, gateway: &str) -> ProtocolRoute {
+        ecmp_route(protocol, prefix, &[gateway])
+    }
+
+    /// A route through each of `gateways`.
+    fn ecmp_route(protocol: RouteProtocol, prefix: &str, gateways: &[&str]) -> ProtocolRoute {
         ProtocolRoute {
             protocol,
             prefix: net(prefix),
-            next_hop: ProtocolNextHop::Global(gateway.parse().unwrap()),
+            next_hops: gateways
+                .iter()
+                .map(|gateway| {
+                    WeightedNextHop::new(ProtocolNextHop::Global(gateway.parse().unwrap()))
+                })
+                .collect(),
         }
     }
 
@@ -270,6 +365,36 @@ mod tests {
 
     fn remove(protocol: RouteProtocol, prefix: &str) -> KribChange {
         KribChange::Remove(protocol, net(prefix))
+    }
+
+    /// A route through `gateway` with `weight`, and through 192.0.2.9.
+    fn weighted_route(prefix: &str, gateway: &str, weight: u16) -> ProtocolRoute {
+        let mut route = ecmp_route(Bgp, prefix, &["192.0.2.9"]);
+        route.next_hops.push(WeightedNextHop {
+            next_hop: ProtocolNextHop::Global(gateway.parse().unwrap()),
+            weight,
+        });
+        route
+    }
+
+    /// The selected route, as its protocol gave it.
+    fn selected(rib: &Rib, prefix: &str) -> Option<ProtocolRoute> {
+        rib.selected_route(&net(prefix)).map(|route| ProtocolRoute {
+            protocol: route.protocol,
+            prefix: route.prefix,
+            next_hops: route.next_hop_group.next_hops.clone(),
+        })
+    }
+
+    fn set_link_local(prefix: &str, ifindex: u32) -> KribChange {
+        KribChange::Set(ProtocolRoute {
+            protocol: Bgp,
+            prefix: net(prefix),
+            next_hops: vec![WeightedNextHop::new(ProtocolNextHop::LinkLocal(
+                "fe80::2".parse().unwrap(),
+                ifindex,
+            ))],
+        })
     }
 
     #[test]
@@ -328,6 +453,85 @@ mod tests {
                 selected: vec![("2001:db8::/32", None)],
             },
             Case {
+                name: "no next hops removes the route",
+                steps: vec![
+                    (
+                        vec![set(Bgp, "10.0.0.0/24", "192.0.2.1")],
+                        vec!["10.0.0.0/24"],
+                    ),
+                    (
+                        vec![KribChange::Set(ecmp_route(Bgp, "10.0.0.0/24", &[]))],
+                        vec!["10.0.0.0/24"],
+                    ),
+                ],
+                selected: vec![("10.0.0.0/24", None)],
+            },
+            Case {
+                name: "ECMP next hops are sorted and deduplicated",
+                steps: vec![(
+                    vec![KribChange::Set(ecmp_route(
+                        Bgp,
+                        "10.0.0.0/24",
+                        &["192.0.2.2", "192.0.2.1", "192.0.2.2"],
+                    ))],
+                    vec!["10.0.0.0/24"],
+                )],
+                selected: vec![(
+                    "10.0.0.0/24",
+                    Some(ecmp_route(Bgp, "10.0.0.0/24", &["192.0.2.1", "192.0.2.2"])),
+                )],
+            },
+            Case {
+                name: "a next hop given twice keeps its lowest weight",
+                steps: vec![(
+                    vec![KribChange::Set({
+                        let mut route = weighted_route("10.0.0.0/24", "192.0.2.1", 3);
+                        route
+                            .next_hops
+                            .extend(weighted_route("10.0.0.0/24", "192.0.2.1", 2).next_hops);
+                        route
+                    })],
+                    vec!["10.0.0.0/24"],
+                )],
+                selected: vec![(
+                    "10.0.0.0/24",
+                    Some({
+                        let mut route = weighted_route("10.0.0.0/24", "192.0.2.1", 2);
+                        route.next_hops.sort();
+                        route
+                    }),
+                )],
+            },
+            Case {
+                name: "another weight changes the route",
+                steps: vec![
+                    (
+                        vec![KribChange::Set(weighted_route(
+                            "10.0.0.0/24",
+                            "192.0.2.1",
+                            1,
+                        ))],
+                        vec!["10.0.0.0/24"],
+                    ),
+                    (
+                        vec![KribChange::Set(weighted_route(
+                            "10.0.0.0/24",
+                            "192.0.2.1",
+                            3,
+                        ))],
+                        vec!["10.0.0.0/24"],
+                    ),
+                ],
+                selected: vec![(
+                    "10.0.0.0/24",
+                    Some({
+                        let mut route = weighted_route("10.0.0.0/24", "192.0.2.1", 3);
+                        route.next_hops.sort();
+                        route
+                    }),
+                )],
+            },
+            Case {
                 name: "remove unknown prefix",
                 steps: vec![(vec![remove(Bgp, "10.0.0.0/24")], vec![])],
                 selected: vec![("10.0.0.0/24", None)],
@@ -360,13 +564,7 @@ mod tests {
                 );
             }
             for (prefix, expected) in case.selected {
-                assert_eq!(
-                    rib.selected_route(&net(prefix)),
-                    expected.as_ref(),
-                    "{} {}",
-                    case.name,
-                    prefix
-                );
+                assert_eq!(selected(&rib, prefix), expected, "{} {}", case.name, prefix);
             }
         }
     }
@@ -389,7 +587,7 @@ mod tests {
             vec![net("10.0.0.0/24"), net("10.0.1.0/24"), net("2001:db8::/32")]
         );
         for prefix in ["10.0.0.0/24", "10.0.1.0/24", "2001:db8::/32"] {
-            assert_eq!(rib.selected_route(&net(prefix)), None, "{}", prefix);
+            assert_eq!(selected(&rib, prefix), None, "{}", prefix);
         }
         rib.remove_protocol(Bgp);
         assert!(!rib.has_pending());
@@ -400,8 +598,11 @@ mod tests {
         let prefix = net("10.0.0.0/24");
         let installed = KernelRoute {
             prefix,
-            gateway: "192.0.2.1".parse().unwrap(),
-            ifindex: None,
+            next_hops: vec![KernelNextHop {
+                gateway: "192.0.2.1".parse().unwrap(),
+                ifindex: None,
+                weight: 1,
+            }],
         };
         let mut rib = Rib::new();
         rib.apply(vec![set(Bgp, "10.0.0.0/24", "192.0.2.1")]);
@@ -410,11 +611,121 @@ mod tests {
 
         // The destination stays while the kernel still has the route.
         rib.apply(vec![remove(Bgp, "10.0.0.0/24")]);
-        assert_eq!(rib.selected_route(&prefix), None);
+        assert_eq!(selected(&rib, "10.0.0.0/24"), None);
         assert_eq!(rib.fib_state(&prefix), &FibState::Installed(installed));
 
         rib.set_fib_state(&prefix, FibState::NotInstalled);
         assert!(rib.ipv4.is_empty());
         assert!(rib.installed_prefixes().is_empty());
+    }
+
+    #[test]
+    fn test_next_hop_groups() {
+        let mut rib = Rib::new();
+        rib.apply(vec![
+            set(Bgp, "10.0.0.0/24", "192.0.2.1"),
+            set(Bgp, "10.0.1.0/24", "192.0.2.1"),
+            set(Bgp, "10.0.2.0/24", "192.0.2.2"),
+        ]);
+        let group = |prefix: &str| {
+            rib.selected_route(&net(prefix))
+                .unwrap()
+                .next_hop_group
+                .clone()
+        };
+        assert!(Arc::ptr_eq(&group("10.0.0.0/24"), &group("10.0.1.0/24")));
+        assert!(!Arc::ptr_eq(&group("10.0.0.0/24"), &group("10.0.2.0/24")));
+        assert_eq!(rib.next_hop_groups.len(), 2);
+
+        // The same ECMP next hops in any order share a group.
+        rib.apply(vec![
+            KribChange::Set(ecmp_route(Bgp, "10.0.3.0/24", &["192.0.2.1", "192.0.2.2"])),
+            KribChange::Set(ecmp_route(Bgp, "10.0.4.0/24", &["192.0.2.2", "192.0.2.1"])),
+        ]);
+        let group = |prefix: &str| {
+            rib.selected_route(&net(prefix))
+                .unwrap()
+                .next_hop_group
+                .clone()
+        };
+        assert!(Arc::ptr_eq(&group("10.0.3.0/24"), &group("10.0.4.0/24")));
+        assert_eq!(rib.next_hop_groups.len(), 3);
+
+        // Another weight makes another group.
+        rib.apply(vec![KribChange::Set(weighted_route(
+            "10.0.5.0/24",
+            "192.0.2.1",
+            2,
+        ))]);
+        assert_eq!(rib.next_hop_groups.len(), 4);
+        rib.apply(vec![
+            remove(Bgp, "10.0.3.0/24"),
+            remove(Bgp, "10.0.4.0/24"),
+            remove(Bgp, "10.0.5.0/24"),
+        ]);
+        assert_eq!(rib.next_hop_groups.len(), 2);
+
+        // (changes, next hop groups left)
+        let steps = [
+            (vec![set(Bgp, "10.0.2.0/24", "192.0.2.1")], 1),
+            (vec![set(Bgp, "10.0.0.0/24", "192.0.2.3")], 2),
+            (vec![remove(Bgp, "10.0.0.0/24")], 1),
+            (
+                vec![
+                    remove(Bgp, "10.0.1.0/24"),
+                    set(Bgp, "10.0.1.0/24", "192.0.2.1"),
+                ],
+                1,
+            ),
+        ];
+        for (step, (changes, expected)) in steps.into_iter().enumerate() {
+            rib.apply(changes);
+            assert_eq!(rib.next_hop_groups.len(), expected, "step {}", step);
+        }
+        rib.remove_protocol(Bgp);
+        assert!(rib.next_hop_groups.is_empty());
+    }
+
+    #[test]
+    fn test_prefixes_via_link_local() {
+        let mut rib = Rib::new();
+        rib.apply(vec![
+            set(Bgp, "10.0.0.0/24", "192.0.2.1"),
+            set_link_local("2001:db8:1::/48", 3),
+            set_link_local("2001:db8:2::/48", 3),
+            set_link_local("2001:db8:3::/48", 4),
+        ]);
+        let cases = [
+            (vec![], vec![]),
+            (vec![9], vec![]),
+            (vec![3], vec!["2001:db8:1::/48", "2001:db8:2::/48"]),
+            (
+                vec![3, 4],
+                vec!["2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48"],
+            ),
+        ];
+        for (ifindexes, expected) in cases {
+            let ifindexes: HashSet<u32> = ifindexes.into_iter().collect();
+            let mut prefixes = rib.prefixes_via_link_local(&ifindexes);
+            prefixes.sort_by_key(|prefix| prefix.to_string());
+            let expected: Vec<IpNetwork> = expected.into_iter().map(net).collect();
+            assert_eq!(prefixes, expected, "{:?}", ifindexes);
+        }
+
+        // A group leaves the index with its last route.
+        let indexed = |rib: &Rib| {
+            let mut ifindexes: Vec<u32> = rib.groups_by_interface.keys().copied().collect();
+            ifindexes.sort();
+            ifindexes
+        };
+        assert_eq!(indexed(&rib), vec![3, 4]);
+        rib.apply(vec![remove(Bgp, "2001:db8:3::/48")]);
+        assert_eq!(indexed(&rib), vec![3]);
+        rib.apply(vec![set(Bgp, "2001:db8:1::/48", "2001:db8::1")]);
+        assert_eq!(indexed(&rib), vec![3]);
+        rib.apply(vec![set(Bgp, "2001:db8:2::/48", "2001:db8::1")]);
+        assert!(indexed(&rib).is_empty());
+        let all: HashSet<u32> = HashSet::from([3, 4]);
+        assert!(rib.prefixes_via_link_local(&all).is_empty());
     }
 }

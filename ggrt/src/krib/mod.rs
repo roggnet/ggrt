@@ -39,7 +39,7 @@ pub use kernel_bsd::BsdKernel;
 #[cfg(target_os = "linux")]
 pub use kernel_linux::LinuxKernel;
 pub use kernel_memory::MemoryKernel;
-pub use rib::{FibState, KribChange, Rib};
+pub use rib::{FibState, KribChange, NextHopGroup, Rib, RibRoute};
 pub use task::start;
 
 use crate::net::IpNetwork;
@@ -51,7 +51,7 @@ pub enum RouteProtocol {
 }
 
 /// A next hop as a protocol gives it: a gateway.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProtocolNextHop {
     /// Not link-local, e.g. `192.0.2.1`. The kernel finds the interface.
     Global(IpAddr),
@@ -60,21 +60,59 @@ pub enum ProtocolNextHop {
     LinkLocal(Ipv6Addr, u32),
 }
 
-/// A protocol's route, as it gives it and as the rib keeps it.
+/// A next hop of a protocol's route, with its share of the traffic.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WeightedNextHop {
+    pub next_hop: ProtocolNextHop,
+    /// 1 to 256, against the route's other next hops.
+    pub weight: u16,
+}
+
+impl WeightedNextHop {
+    /// A next hop with weight 1.
+    pub fn new(next_hop: ProtocolNextHop) -> Self {
+        WeightedNextHop {
+            next_hop,
+            weight: 1,
+        }
+    }
+}
+
+/// A protocol's route, as it gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolRoute {
     pub protocol: RouteProtocol,
     pub prefix: IpNetwork,
-    pub next_hop: ProtocolNextHop,
+    /// Several for ECMP. None removes the route.
+    pub next_hops: Vec<WeightedNextHop>,
 }
 
 /// A route as we write it to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelRoute {
     pub prefix: IpNetwork,
+    /// Several for ECMP.
+    pub next_hops: Vec<KernelNextHop>,
+}
+
+/// A next hop as we write it to the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelNextHop {
     pub gateway: IpAddr,
     /// Kernel index of a link-local gateway's interface.
     pub ifindex: Option<u32>,
+    /// 1 to 256.
+    pub weight: u16,
+}
+
+impl KernelNextHop {
+    /// Whether the kernel's next hop is this one. The kernel adds the
+    /// interface to a next hop we wrote without one.
+    fn matches(&self, in_kernel: &FibNextHop) -> bool {
+        in_kernel.gateway == Some(self.gateway)
+            && (self.ifindex.is_none() || in_kernel.ifindex == self.ifindex)
+            && in_kernel.weight == self.weight
+    }
 }
 
 /// What krib does besides keeping interfaces.

@@ -243,39 +243,68 @@ pub enum ProtocolNextHop {
     LinkLocal(Ipv6Addr, u32),        // fe80::2 on the interface with this index
 }
 
-/// A protocol's route, as it gives it and as the rib keeps it.
+/// A next hop of a protocol's route, with its share of the traffic.
+pub struct WeightedNextHop {
+    pub next_hop: ProtocolNextHop,
+    pub weight: u16, // 1 to 256
+}
+
+/// A protocol's route, as it gives it.
 pub struct ProtocolRoute {
     pub protocol: RouteProtocol,
     pub prefix: IpNetwork,
-    pub next_hop: ProtocolNextHop,
+    pub next_hops: Vec<WeightedNextHop>, // several for ECMP, none removes
+}
+
+/// A protocol's route as the rib keeps it: its next hops in a shared group.
+pub struct RibRoute {
+    pub protocol: RouteProtocol,
+    pub prefix: IpNetwork,
+    pub next_hop_group: Arc<NextHopGroup>,
+}
+
+/// Next hops shared by every route through them.
+pub struct NextHopGroup {
+    pub next_hops: Vec<WeightedNextHop>, // sorted, one per next hop
 }
 
 /// A route as we write it to the kernel.
 pub struct KernelRoute {
     pub prefix: IpNetwork,
+    pub next_hops: Vec<KernelNextHop>, // several for ECMP
+}
+
+pub struct KernelNextHop {
     pub gateway: IpAddr,
     pub ifindex: Option<u32>, // for a link-local gateway
+    pub weight: u16,
 }
 ```
 
-- Two kinds: what a protocol gave, and what it resolves to in the
-  kernel. A protocol gives a link-local next hop's interface by kernel
+- Three forms: what a protocol gave, what the rib keeps (the same, with
+  its next hops in a shared group, see "Next hop groups"), and what it
+  resolves to in the kernel. A protocol gives a link-local next hop's interface by kernel
   index, which a rename keeps. BGP gives the index of the interface the
   source peer's last session ran on, so stale routes keep it after the
   session goes down. If the interface is created again, its index
   changes and those routes stay out until a new session. krib turns the
-  selected `ProtocolRoute` into a `KernelRoute` when it writes it. If the
-  interface is gone or down, the route is not installed.
-  When interfaces change, routes with a link-local next hop
-  are written again.
+  selected route into a `KernelRoute` when it writes it. A link-local
+  next hop whose interface is gone or down is left out; with none left,
+  the route is not installed.
+  When a link comes, goes, or goes up or down, routes with a link-local
+  next hop on it are written again.
 - `KernelRoute` has no protocol: every kernel route of ours has protocol
   210, whatever its source.
-- One plain kernel route per prefix, with its gateway. Next hop objects
+- One plain kernel route per prefix, with its next hops, always in
+  `RTA_MULTIPATH` on Linux, even a single one, each with its weight.
+  Weights are 1 to 256, the range of a multipath route on Linux. BGP
+  sends weight 1 until something gives it weights (e.g. link
+  bandwidth).
+  The repair check wants exactly our next hops, so another next hop
+  added to our route makes us write it again. Next hop objects
   save writes only when a next hop starts resolving differently. A
   single-hop eBGP gateway is the peer itself, so it never does.
-- Each route owns its next hop, about 60 bytes. Routes through the same
-  peer repeat it, about 60 MB more on a full table, counted once in the
-  rib and once in `fib_state`.
+- `fib_state` keeps each written route's next hops, not its group.
 - A link-local next hop's interface comes from the BGP session it was
   learned on, not from the kernel's neighbor table: the same link-local
   address can be on several links, and a neighbor shows up there only
@@ -300,7 +329,7 @@ pub enum FibState {
 
 /// A prefix: every protocol's route for it, and what the kernel has.
 struct Destination {
-    routes: Vec<ProtocolRoute>, // best first, at most one per RouteProtocol
+    routes: Vec<RibRoute>, // best first, at most one per RouteProtocol
     fib_state: FibState,
 }
 
@@ -308,6 +337,8 @@ pub struct Rib {
     ipv4: PrefixMap<Ipv4Net, Destination>,
     ipv6: PrefixMap<Ipv6Net, Destination>,
     pending: HashSet<IpNetwork>, // kernel route may not match the selected one
+    next_hop_groups: HashMap<Vec<WeightedNextHop>, Weak<NextHopGroup>>,
+    groups_by_interface: HashMap<u32, Vec<Weak<NextHopGroup>>>, // link-local next hops
 }
 
 impl Rib {
@@ -320,7 +351,9 @@ impl Rib {
     /// Takes up to `max` pending prefixes.
     pub fn take_pending(&mut self, max: usize) -> Vec<IpNetwork>;
     /// The route chosen for the kernel among protocols' routes.
-    pub fn selected_route(&self, prefix: &IpNetwork) -> Option<&ProtocolRoute>;
+    pub fn selected_route(&self, prefix: &IpNetwork) -> Option<&RibRoute>;
+    /// Prefixes whose selected route has a link-local next hop on one of these interfaces.
+    pub fn prefixes_via_link_local(&self, ifindexes: &HashSet<u32>) -> Vec<IpNetwork>;
     pub fn set_fib_state(&mut self, prefix: &IpNetwork, state: FibState);
 }
 ```
@@ -337,6 +370,33 @@ impl Rib {
   `routes.first()`. Re-sorted only for the prefixes a change touches.
 - `PrefixMap` (`ggrt::net::prefix`) is a trie.
 - A destination with no routes and `NotInstalled` is dropped.
+
+### Next hop groups
+
+```
+ rib route 10.0.0.0/24 --+
+ rib route 10.0.1.0/24 --+--> NextHopGroup [192.0.2.1, 192.0.2.2]
+ rib route 10.0.2.0/24 --+          ^
+                                    | Weak
+ next_hop_groups: [192.0.2.1, 192.0.2.2] (sorted next hops)
+```
+
+- A route doesn't own its next hops: it points to a group, shared by
+  every route with the same next hops and weights, in any order.
+  Several next hops make an ECMP route. A next hop given twice keeps its
+  lowest weight.
+- Routes hold an `Arc`, the lookup map a `Weak`. A group lives as long
+  as a route uses it. Dead map entries are swept after each batch.
+- A route costs a pointer for its next hops instead of a copy.
+- `groups_by_interface` indexes the groups with a link-local next hop
+  by interface, swept with the groups. When a link comes, goes, or goes
+  up or down, only the routes through groups on it are marked pending.
+  If no group is on it, the table is not walked. There is no index from
+  a group to its routes: a route set per group would cost more than the
+  group saves, and kernel next hop objects make it mostly unneeded.
+- Groups live in krib only. The kernel gets each route with its own
+  next hops. Kernel next hop objects, one per group, and next hop
+  resolution per group come later (see "Route model").
 - The rib knows nothing about the kernel. It is plain data, unit tested on
   its own.
 
@@ -436,6 +496,7 @@ pub struct FibRoute {
 pub struct FibNextHop {
     pub gateway: Option<IpAddr>, // None: straight out of an interface
     pub ifindex: Option<u32>,
+    pub weight: u16, // 1 unless multipath
 }
 
 /// Something that changed in the kernel. Next hop events come with the
@@ -557,7 +618,10 @@ BGP converts each changed best path before it sends it to krib:
   the startup read, events, lost events and an interface change.
 - `Fib` unit tests: longest match skipping ours, lowest metric,
   blackholes, replace and delete by metric. Linux decode tests: gateway, `RTA_VIA`, connected,
-  multipath, and the routes left out.
+  multipath, and the routes left out. Encode tests: one next hop and
+  multipath, read back by the decoder.
+- ECMP: groups shared in any order, a link-local next hop dropped while
+  its interface is down, and an extra next hop on our route rewritten.
 - Integration `ggrt/tests/krib_install.rs`: an in-process server with
   `MemoryKernel` and `FakePeer`: an eBGP route is installed, withdrawn
   and deleted; an iBGP route is installed the same way, or fails as
@@ -582,8 +646,8 @@ Nothing below is built yet.
 2. Fast external fallover (see below).
 3. Connected check for single-hop eBGP (see "Next hop tracking").
 4. Next hop resolution in krib: iBGP and multihop eBGP, through the
-   kernel's routes. Next hop groups, and kernel next hop objects on
-   Linux. Each group knows its interface, so on link down krib drops the
+   kernel's routes. Kernel next hop objects for the rib's next hop
+   groups on Linux. Each group knows its interface, so on link down krib drops the
    routes through that interface's groups instead of reading the whole
    table again.
 5. Restarts: keep our routes as stale and reconcile, restart a panicked
@@ -597,17 +661,17 @@ Nothing below is built yet.
 7. Next hop tracking in BGP.
 
 Later, when needed: a second source (static, OSPF) with selection by
-admin distance, ECMP, VRFs, redistribution, interface config, BFD,
+admin distance, BGP multipath (RFC 7938 Section 6) to feed krib's ECMP,
+weights from BGP (link bandwidth), VRFs, redistribution, interface config, BFD,
 blackhole routes, tunnels and EVPN, and the smaller items at the end.
 
 ## Route model
 
 - A route has a table, prefix, source, admin distance, metric, tag and
   its next hops.
-- With next hop resolution, a route points to a next hop group instead
-  of owning its next hop. A group is a list of next hops with weights
-  (ECMP), shared by many routes, so a next hop is resolved once per
-  group. This also removes the repeated next hop per route.
+- A route points to a next hop group shared by many routes (built).
+  A group is a list of next hops with weights (ECMP, built).
+  With next hop resolution, a next hop is resolved once per group.
 - Each group becomes a kernel next hop object, and our routes point to
   it by id. When a next hop resolves differently, one write to the
   object moves every route through it, instead of one write per route.
@@ -694,9 +758,8 @@ ip nexthop replace id 1 via 192.0.2.9 dev eth0 protocol 210
 
 - At startup: check that the kernel supports next hop objects (a next
   hop dump succeeds). If not, plain routes, as today.
-- Next hop groups in the rib, with our own id each. A rib route points
-  to its group. Resolving is per group, so a change marks only the
-  prefixes using a changed group.
+- An id of our own for each rib next hop group. Resolving is per
+  group, so a change marks only the prefixes using a changed group.
 - Write order: the object before its first route, its last route before
   the object.
 - Startup cleanup deletes our next hop objects too, by protocol 210.
