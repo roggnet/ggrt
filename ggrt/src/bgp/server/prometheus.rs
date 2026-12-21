@@ -22,65 +22,75 @@ use super::{BgpServer, ServerOp};
 use crate::bgp::metrics::{self, prometheus_name};
 use crate::bgp::peer::PeerStatistics;
 use crate::bgp::wire::multiprotocol::AfiSafi;
-use crate::conf::bgp::BgpConfig;
+use crate::conf::bgp::{BgpConfig, PrometheusConfig};
 use crate::krib::KribStats;
-use crate::telemetry::prometheus::{serve, MetricFamily, MetricType, Sample};
+use crate::telemetry::prometheus::{serve, ConnectionLimits, MetricFamily, MetricType, Sample};
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
 
 impl BgpServer {
     /// Spawn the scrape listener if `telemetry { prometheus { ... } }` is
-    /// configured. Invalid listen address logs an error and skips.
+    /// configured.
     pub(crate) fn init_configured_prometheus(&mut self) {
-        let Some(prometheus) = self
-            .config
-            .telemetry
-            .as_ref()
-            .and_then(|telemetry| telemetry.prometheus.as_ref())
-        else {
-            return;
-        };
-        let Ok(addr) = prometheus.listen.parse::<SocketAddr>() else {
-            error!(addr = %prometheus.listen, "invalid prometheus listen address in config");
-            return;
-        };
-        let task = tokio::spawn(run_listener(addr, self.op_tx.clone()));
-        self.prometheus_listener = Some((addr, task));
-        info!(%addr, "prometheus endpoint configured");
+        self.start_prometheus(prometheus_config(&self.config));
     }
 
-    /// Restart the listener if the configured address changed or it died.
-    /// A bind failure is logged, and the next commit retries.
+    /// Restart the listener if its config changed or it died. A bind
+    /// failure is logged, and the next commit retries.
     pub(crate) fn reconfigure_prometheus(&mut self, new: &BgpConfig) {
-        let new_addr = new
-            .telemetry
-            .as_ref()
-            .and_then(|telemetry| telemetry.prometheus.as_ref())
-            .and_then(|prometheus| prometheus.listen.parse::<SocketAddr>().ok());
-        let old_addr = self.prometheus_listener.as_ref().map(|(addr, _)| *addr);
+        let new_config = prometheus_config(new);
+        let old_config = self.prometheus_listener.as_ref().map(|(config, _)| config);
         let listener_dead = self
             .prometheus_listener
             .as_ref()
             .is_some_and(|(_, task)| task.is_finished());
-        if new_addr == old_addr && !listener_dead {
+        if old_config == new_config.as_ref() && !listener_dead {
             return;
         }
-        if let Some((addr, task)) = self.prometheus_listener.take() {
+        if let Some((config, task)) = self.prometheus_listener.take() {
             task.abort();
-            info!(%addr, "prometheus endpoint stopped");
+            info!(addr = %config.listen, "prometheus endpoint stopped");
         }
-        if let Some(addr) = new_addr {
-            let task = tokio::spawn(run_listener(addr, self.op_tx.clone()));
-            self.prometheus_listener = Some((addr, task));
-            info!(%addr, "prometheus endpoint configured");
-        }
+        self.start_prometheus(new_config);
+    }
+
+    /// Spawn the scrape listener. An invalid listen address logs an error
+    /// and skips.
+    fn start_prometheus(&mut self, config: Option<PrometheusConfig>) {
+        let Some(config) = config else {
+            return;
+        };
+        let Ok(addr) = config.listen.parse::<SocketAddr>() else {
+            error!(addr = %config.listen, "invalid prometheus listen address in config");
+            return;
+        };
+        let limits = ConnectionLimits {
+            max_connections: config.max_connections,
+            header_timeout: Duration::from_secs(config.idle_timeout),
+            max_age: Duration::from_secs(config.max_connection_age),
+        };
+        let task = tokio::spawn(run_listener(addr, limits, self.op_tx.clone()));
+        self.prometheus_listener = Some((config, task));
+        info!(%addr, "prometheus endpoint configured");
     }
 }
 
+fn prometheus_config(config: &BgpConfig) -> Option<PrometheusConfig> {
+    config
+        .telemetry
+        .as_ref()
+        .and_then(|telemetry| telemetry.prometheus.clone())
+}
+
 /// Listener task body: bind and serve scrapes until aborted.
-async fn run_listener(addr: SocketAddr, op_tx: mpsc::UnboundedSender<ServerOp>) {
+async fn run_listener(
+    addr: SocketAddr,
+    limits: ConnectionLimits,
+    op_tx: mpsc::UnboundedSender<ServerOp>,
+) {
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -88,10 +98,14 @@ async fn run_listener(addr: SocketAddr, op_tx: mpsc::UnboundedSender<ServerOp>) 
             return;
         }
     };
-    serve(listener, move || {
-        let op_tx = op_tx.clone();
-        async move { scrape(&op_tx).await }
-    })
+    serve(
+        listener,
+        move || {
+            let op_tx = op_tx.clone();
+            async move { scrape(&op_tx).await }
+        },
+        limits,
+    )
     .await;
 }
 

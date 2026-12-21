@@ -1303,10 +1303,42 @@ pub enum TelemetrySink {
 pub struct PrometheusConfig {
     #[serde(default = "default_prometheus_listen")]
     pub listen: String,
+    /// Most scrape connections open at once.
+    #[serde(default = "default_prometheus_max_connections")]
+    pub max_connections: usize,
+    /// Seconds a connection may sit without a request before it is closed.
+    #[serde(default = "default_prometheus_idle_timeout")]
+    pub idle_timeout: u64,
+    /// Seconds after which a connection is closed once its request is answered.
+    #[serde(default = "default_prometheus_max_connection_age")]
+    pub max_connection_age: u64,
+}
+
+impl Default for PrometheusConfig {
+    fn default() -> Self {
+        PrometheusConfig {
+            listen: default_prometheus_listen(),
+            max_connections: default_prometheus_max_connections(),
+            idle_timeout: default_prometheus_idle_timeout(),
+            max_connection_age: default_prometheus_max_connection_age(),
+        }
+    }
 }
 
 pub fn default_prometheus_listen() -> String {
     "127.0.0.1:9273".to_string()
+}
+
+fn default_prometheus_max_connections() -> usize {
+    32
+}
+
+fn default_prometheus_idle_timeout() -> u64 {
+    10
+}
+
+fn default_prometheus_max_connection_age() -> u64 {
+    60
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -1511,6 +1543,15 @@ impl BgpConfig {
                     prometheus.listen, e
                 )
             })?;
+            for (name, value) in [
+                ("max-connections", prometheus.max_connections as u64),
+                ("idle-timeout", prometheus.idle_timeout),
+                ("max-connection-age", prometheus.max_connection_age),
+            ] {
+                if value == 0 {
+                    return Err(format!("prometheus {} must be at least 1", name));
+                }
+            }
         }
         Ok(())
     }
@@ -1973,6 +2014,15 @@ fn telemetry_config_from_block(block: &TelemetryBlock) -> TelemetryConfig {
         listen: prom
             .listen()
             .map_or_else(default_prometheus_listen, str::to_string),
+        max_connections: prom
+            .max_connections()
+            .unwrap_or_else(default_prometheus_max_connections),
+        idle_timeout: prom
+            .idle_timeout()
+            .unwrap_or_else(default_prometheus_idle_timeout),
+        max_connection_age: prom
+            .max_connection_age()
+            .unwrap_or_else(default_prometheus_max_connection_age),
     });
     TelemetryConfig { sink, prometheus }
 }
@@ -1989,11 +2039,19 @@ fn telemetry_block_from_config(cfg: &TelemetryConfig) -> TelemetryBlock {
         None => {}
     }
     if let Some(prom) = &cfg.prometheus {
-        // Emit the default listen compactly as `prometheus {}`.
-        let listen = (prom.listen != default_prometheus_listen())
-            .then(|| PrometheusStmt::Listen(prom.listen.clone()));
+        // Leave out defaults, so a default block is `prometheus {}`.
+        let defaults = PrometheusConfig::default();
+        let prom_stmts = [
+            (prom.listen != defaults.listen).then(|| PrometheusStmt::Listen(prom.listen.clone())),
+            (prom.max_connections != defaults.max_connections)
+                .then_some(PrometheusStmt::MaxConnections(prom.max_connections)),
+            (prom.idle_timeout != defaults.idle_timeout)
+                .then_some(PrometheusStmt::IdleTimeout(prom.idle_timeout)),
+            (prom.max_connection_age != defaults.max_connection_age)
+                .then_some(PrometheusStmt::MaxConnectionAge(prom.max_connection_age)),
+        ];
         stmts.push(TelemetryStmt::Prometheus(PrometheusBlock {
-            items: lines(listen),
+            items: lines(prom_stmts.into_iter().flatten()),
         }));
     }
     TelemetryBlock {
@@ -3105,15 +3163,28 @@ service bgp {
             (
                 "  telemetry {\n    prometheus {}\n  }\n",
                 None,
-                Some("127.0.0.1:9273"),
+                Some(PrometheusConfig::default()),
             ),
             (
                 "  telemetry {\n    json {}\n    prometheus {\n      listen 0.0.0.0:9111\n    }\n  }\n",
                 Some(TelemetrySink::Json),
-                Some("0.0.0.0:9111"),
+                Some(PrometheusConfig {
+                    listen: "0.0.0.0:9111".to_string(),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "  telemetry {\n    prometheus {\n      max-connections 8\n      idle-timeout 5\n      max-connection-age 30\n    }\n  }\n",
+                None,
+                Some(PrometheusConfig {
+                    max_connections: 8,
+                    idle_timeout: 5,
+                    max_connection_age: 30,
+                    ..Default::default()
+                }),
             ),
         ];
-        for (block_text, expected_sink, expected_listen) in cases {
+        for (block_text, expected_sink, expected_prometheus) in cases {
             let input = format!(
                 "service bgp {{\n  asn 65000\n  router-id 1.1.1.1\n{}}}",
                 block_text
@@ -3122,11 +3193,7 @@ service bgp {
             let telemetry = config.telemetry.as_ref().unwrap();
             assert_eq!(telemetry.sink, expected_sink, "input: {}", input);
             assert_eq!(
-                telemetry
-                    .prometheus
-                    .as_ref()
-                    .map(|prom| prom.listen.as_str()),
-                expected_listen,
+                telemetry.prometheus, expected_prometheus,
                 "input: {}",
                 input
             );
@@ -4108,11 +4175,26 @@ service bgp {
                         sink: None,
                         prometheus: Some(PrometheusConfig {
                             listen: "nope".to_string(),
+                            ..Default::default()
                         }),
                     }),
                     ..base()
                 },
                 Some("invalid prometheus listen address 'nope'"),
+            ),
+            (
+                "zero prometheus idle timeout",
+                BgpConfig {
+                    telemetry: Some(TelemetryConfig {
+                        sink: None,
+                        prometheus: Some(PrometheusConfig {
+                            idle_timeout: 0,
+                            ..Default::default()
+                        }),
+                    }),
+                    ..base()
+                },
+                Some("prometheus idle-timeout must be at least 1"),
             ),
             (
                 "restart time over 12 bits",

@@ -40,7 +40,8 @@ use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::conf::bgp::{
-    get_peer_llgr, BgpConfig, BmpConfig, PeerConfig, RpkiCacheConfig, TransportType,
+    get_peer_llgr, BgpConfig, BmpConfig, PeerConfig, PrometheusConfig, RpkiCacheConfig,
+    TransportType,
 };
 use crate::conf::fs::read_service_block;
 use crate::conf::language::parse;
@@ -580,8 +581,8 @@ pub struct BgpServer {
     pub(crate) config_body: BgpServiceBody,
     /// This server's telemetry. Hot reload swaps the sink through it.
     pub telemetry: Telemetry,
-    /// Prometheus scrape listener: bound address and its task.
-    pub(crate) prometheus_listener: Option<(SocketAddr, JoinHandle<()>)>,
+    /// Prometheus scrape listener: its config and task.
+    pub(crate) prometheus_listener: Option<(PrometheusConfig, JoinHandle<()>)>,
     /// Interfaces come from krib, and best routes go to it.
     krib: KribClient,
 }

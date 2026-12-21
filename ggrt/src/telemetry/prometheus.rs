@@ -19,6 +19,9 @@
 use std::convert::Infallible;
 use std::fmt::Write;
 use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -26,8 +29,11 @@ use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::time::{sleep, timeout};
+use tracing::{info, warn};
 
 pub const CONTENT_TYPE_TEXT: &str = "text/plain; version=0.0.4";
 
@@ -104,28 +110,82 @@ fn escape_label_value(value: &str) -> String {
     escaped
 }
 
+/// Limits on scrape connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    /// Most connections served at once; more are closed on accept.
+    pub max_connections: usize,
+    /// Time a client has to send a request's headers, counted from accept
+    /// or from the end of the previous response.
+    pub header_timeout: Duration,
+    /// Age at which a connection is closed once its current request, if
+    /// any, is answered.
+    pub max_age: Duration,
+}
+
+/// Time a connection past its max age gets to finish its request.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// Pause before accepting again after a failed accept.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 /// Accept loop serving scrapes until the task is aborted. GET /metrics runs
 /// the handler: Some -> 200 with the rendered body, None -> 503. Any other
-/// request -> 404. Accept and connection errors are ignored; the loop
-/// continues.
-pub async fn serve<F, Fut>(listener: TcpListener, handler: F)
+/// request -> 404. Closes idle connections and caps open ones. Failed
+/// accepts are logged and retried.
+pub async fn serve<F, Fut>(listener: TcpListener, handler: F, limits: ConnectionLimits)
 where
     F: Fn() -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Option<Vec<MetricFamily>>> + Send + 'static,
 {
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let mut failing = false;
+    let mut full = false;
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => {
+                if failing {
+                    failing = false;
+                    info!("accepting Prometheus scrapes again");
+                }
+                stream
+            }
+            Err(e) => {
+                if !failing {
+                    failing = true;
+                    warn!(error = %e, "failed to accept Prometheus scrape; retrying");
+                }
+                sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            if !full {
+                full = true;
+                warn!(
+                    max = limits.max_connections,
+                    "too many Prometheus scrape connections; closing new ones"
+                );
+            }
             continue;
         };
+        full = false;
         let handler = handler.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let service = service_fn(move |request: Request<Incoming>| {
                 let handler = handler.clone();
                 async move { Ok::<_, Infallible>(handle_request(&request, handler).await) }
             });
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+            let mut conn = pin!(http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(limits.header_timeout)
+                .serve_connection(TokioIo::new(stream), service));
+            if timeout(limits.max_age, conn.as_mut()).await.is_ok() {
+                return;
+            }
+            conn.as_mut().graceful_shutdown();
+            let _ = timeout(SHUTDOWN_GRACE, conn).await;
         });
     }
 }
@@ -158,8 +218,12 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use tokio::task::JoinHandle;
+    use tokio::time::Instant;
 
     use super::*;
 
@@ -240,7 +304,7 @@ mod tests {
         );
     }
 
-    async fn scrape(addr: std::net::SocketAddr, path: &str) -> String {
+    async fn scrape(addr: SocketAddr, path: &str) -> String {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
@@ -253,13 +317,17 @@ mod tests {
     async fn test_serve() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(serve(listener, || async {
-            Some(vec![family(
-                "bgpgg_peers",
-                MetricType::Gauge,
-                vec![(vec![], 1.0)],
-            )])
-        }));
+        let task = tokio::spawn(serve(
+            listener,
+            || async {
+                Some(vec![family(
+                    "bgpgg_peers",
+                    MetricType::Gauge,
+                    vec![(vec![], 1.0)],
+                )])
+            },
+            test_limits(),
+        ));
 
         let response = scrape(addr, "/metrics").await;
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
@@ -281,11 +349,131 @@ mod tests {
         task.abort();
     }
 
+    fn test_limits() -> ConnectionLimits {
+        ConnectionLimits {
+            max_connections: 2,
+            header_timeout: Duration::from_millis(300),
+            max_age: Duration::from_secs(60),
+        }
+    }
+
+    async fn spawn_server(limits: ConnectionLimits) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve(listener, || async { Some(vec![]) }, limits));
+        (addr, task)
+    }
+
+    /// Whether the server closes `stream` (EOF or reset) within `limit`.
+    async fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
+        let mut buf = [0u8; 1024];
+        let read = async {
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => continue,
+                }
+            }
+        };
+        timeout(limit, read).await.is_ok()
+    }
+
+    // A client that connects and sends nothing is disconnected once the
+    // header timeout passes, so idle connections can't pile up.
+    #[tokio::test]
+    async fn test_serve_closes_idle_connection() {
+        let (addr, task) = spawn_server(test_limits()).await;
+
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        assert!(!closed_within(&mut idle, Duration::from_millis(100)).await);
+        assert!(closed_within(&mut idle, Duration::from_secs(10)).await);
+
+        // A partial request is not enough to keep the connection either.
+        let mut partial = TcpStream::connect(addr).await.unwrap();
+        partial
+            .write_all(b"GET /metrics HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        assert!(closed_within(&mut partial, Duration::from_secs(10)).await);
+
+        task.abort();
+    }
+
+    const KEEP_ALIVE_REQUEST: &[u8] = b"GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n";
+
+    // Connections beyond the limit are closed on accept; scrapes work again
+    // once the idle ones time out.
+    #[tokio::test]
+    async fn test_serve_caps_connections() {
+        let mut limits = test_limits();
+        limits.header_timeout = Duration::from_secs(3);
+        let (addr, task) = spawn_server(limits).await;
+
+        // One scrape each, so the server has accepted them all.
+        let mut held = Vec::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..limits.max_connections {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(KEEP_ALIVE_REQUEST).await.unwrap();
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"HTTP/1.1 200 OK\r\n"));
+            held.push(stream);
+        }
+        let mut over = TcpStream::connect(addr).await.unwrap();
+        assert!(closed_within(&mut over, Duration::from_secs(2)).await);
+        for stream in &mut held {
+            assert!(!closed_within(stream, Duration::from_millis(10)).await);
+        }
+
+        for stream in &mut held {
+            assert!(closed_within(stream, Duration::from_secs(10)).await);
+        }
+        let response = scrape(addr, "/metrics").await;
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+
+        task.abort();
+    }
+
+    // A keep-alive connection is closed after the request in flight once it
+    // reaches its maximum age, however often the client sends requests.
+    #[tokio::test]
+    async fn test_serve_closes_old_keep_alive_connection() {
+        let mut limits = test_limits();
+        limits.max_age = Duration::from_secs(1);
+        let (addr, task) = spawn_server(limits).await;
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let started = Instant::now();
+        let mut responses = 0;
+        let mut buf = [0u8; 4096];
+        loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "connection still open"
+            );
+            if stream.write_all(KEEP_ALIVE_REQUEST).await.is_err() {
+                break;
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let response = String::from_utf8_lossy(&buf[..n]);
+                    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                    responses += 1;
+                }
+            }
+        }
+        assert!(started.elapsed() >= limits.max_age);
+        assert!(responses >= 3, "{responses} responses");
+
+        task.abort();
+    }
+
     #[tokio::test]
     async fn test_serve_handler_unavailable() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(serve(listener, || async { None }));
+        let task = tokio::spawn(serve(listener, || async { None }, test_limits()));
 
         let response = scrape(addr, "/metrics").await;
         assert!(

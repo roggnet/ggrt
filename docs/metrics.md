@@ -59,7 +59,9 @@ bgpgg_session_state{peer="10.0.0.1"} 6
 ```
 
 The Prometheus endpoint serves the text format at `/metrics`. Default port is
-9273 (loopback, unauthenticated by convention).
+9273 (loopback, unauthenticated by convention). It limits how many scrape
+connections are open and how long they stay open; see
+[Configuration](configuration.md#telemetry).
 
 ## Event metrics
 
