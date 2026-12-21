@@ -227,7 +227,7 @@ rpki-cache rpki-cache.example.com:22 {
 }
 ```
 
-Caches are organized into preference tiers. Only caches in the lowest tier are active at startup; if every cache in the active tier goes down, ggbgpd fails over to the next tier. Per-peer `send-rpki-community true` attaches the validation result to outbound routes.
+Caches are organized into preference tiers. ggbgpd uses the lowest tier that has a cache with current data. While no cache in a tier has data (its caches are down, silent, have no data yet, or their data expired), the next tier runs too. Once a better tier has data, worse tiers are stopped. Per-peer `send-rpki-community true` attaches the validation result to outbound routes.
 
 ## BMP Server
 
