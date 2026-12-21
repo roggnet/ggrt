@@ -63,11 +63,11 @@ pub struct GracefulRestartState {
 
 /// How far away a peer is: its `hops`, else one hop for eBGP (RFC 4271
 /// Section 6.3) and several for iBGP.
-pub(crate) fn hops(config: &PeerConfig, ebgp: bool) -> Hops {
-    match (config.hops, ebgp) {
+pub(crate) fn hops(config: &PeerConfig, session_type: SessionType) -> Hops {
+    match (config.hops, session_type) {
         (Some(hops), _) => hops,
-        (None, true) => Hops::Direct,
-        (None, false) => Hops::Multiple,
+        (None, SessionType::Ebgp) => Hops::Direct,
+        (None, SessionType::Ibgp) => Hops::Multiple,
     }
 }
 
@@ -77,7 +77,7 @@ pub(crate) fn hops(config: &PeerConfig, ebgp: bool) -> Hops {
 pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: u32) -> u8 {
     let hops = match (config.hops, config.asn) {
         (Some(hops), _) => hops,
-        (None, Some(asn)) => hops(config, asn != local_asn),
+        (None, Some(asn)) => hops(config, SessionType::new(local_asn, asn)),
         (None, None) => Hops::Multiple,
     };
     match (config.ttl_min, hops) {
@@ -476,6 +476,17 @@ pub enum SessionType {
     Ebgp,
     /// Internal BGP session (same AS)
     Ibgp,
+}
+
+impl SessionType {
+    /// The session between our AS and the peer's.
+    pub fn new(local_asn: u32, peer_asn: u32) -> Self {
+        if local_asn == peer_asn {
+            SessionType::Ibgp
+        } else {
+            SessionType::Ebgp
+        }
+    }
 }
 
 /// Statistics for BGP messages
@@ -1320,24 +1331,24 @@ mod tests {
 
     #[test]
     fn test_hops() {
-        // (hops, eBGP, hops in effect)
+        // (hops, session type, hops in effect)
         let cases = [
-            (None, true, Hops::Direct),
-            (None, false, Hops::Multiple),
-            (Some(Hops::Multiple), true, Hops::Multiple),
-            (Some(Hops::Direct), false, Hops::Direct),
+            (None, SessionType::Ebgp, Hops::Direct),
+            (None, SessionType::Ibgp, Hops::Multiple),
+            (Some(Hops::Multiple), SessionType::Ebgp, Hops::Multiple),
+            (Some(Hops::Direct), SessionType::Ibgp, Hops::Direct),
         ];
-        for (configured, ebgp, expected) in cases {
+        for (configured, session_type, expected) in cases {
             let config = PeerConfig {
                 hops: configured,
                 ..Default::default()
             };
             assert_eq!(
-                hops(&config, ebgp),
+                hops(&config, session_type),
                 expected,
-                "{:?} ebgp={}",
+                "{:?} {:?}",
                 configured,
-                ebgp
+                session_type
             );
         }
     }
