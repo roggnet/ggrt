@@ -171,6 +171,8 @@ path ID, and we can send several to it.
   withdrawals find the right path.
 - Configure sending with `add-path-send all` in a peer's `family` block.
   Receiving can only be turned on over gRPC.
+- ADD-PATH is offered for IPv4 and IPv6 only. BGP-LS routes are sent
+  and received without path IDs.
 
 RFC 7911 Section 4: "A BGP speaker that wishes to indicate support for
 multiple AFI/SAFIs MUST do so by including the information in a single

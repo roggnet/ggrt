@@ -16,9 +16,10 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, route, AddPathSendMode, BgpState, ListRoutesRequest, Origin,
-    RemoveRouteRequest, ResetType, RibType, Route, SessionConfig,
+    remove_route_request, route, AddPathSendMode, AfiSafiConfig, BgpState, ListRoutesRequest,
+    Origin, RemoveRouteRequest, ResetType, RibType, Route, SessionConfig,
 };
+use ggrt::bgp::wire::msg::Message;
 use std::net::Ipv4Addr;
 
 /// ADD-PATH config: send all paths + receive path IDs
@@ -829,6 +830,68 @@ async fn test_addpath_per_afi_safi_negotiation() {
             }
         }
     }
+}
+
+/// (AFI, SAFI) pairs in the ADD-PATH capabilities of a serialized OPEN.
+fn open_addpath_families(open: &[u8]) -> Vec<(u16, u8)> {
+    // Header (19) + version, ASN, hold time, BGP ID, params length (10)
+    let mut params = &open[29..];
+    let mut families = Vec::new();
+    while let [_param_type, param_len, rest @ ..] = params {
+        let (mut caps, next) = rest.split_at(usize::from(*param_len));
+        while let [code, cap_len, cap_rest @ ..] = caps {
+            let (value, cap_next) = cap_rest.split_at(usize::from(*cap_len));
+            if *code == 69 {
+                for entry in value.as_chunks::<4>().0 {
+                    families.push((u16::from_be_bytes([entry[0], entry[1]]), entry[2]));
+                }
+            }
+            caps = cap_next;
+        }
+        params = next;
+    }
+    families
+}
+
+/// RFC 7911 Section 3: ADD-PATH is offered only for the families whose NLRI
+/// we encode with a Path Identifier, not BGP-LS.
+#[tokio::test]
+async fn test_addpath_not_offered_for_link_state() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.1".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                afi_safis: vec![
+                    afi_safi_ipv4_unicast(),
+                    afi_safi_ipv6_unicast(),
+                    afi_safi_link_state(),
+                    AfiSafiConfig {
+                        afi: 16388,
+                        safi: 72,
+                        ..Default::default()
+                    },
+                ],
+                ..addpath_config()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut fake = FakePeer::connect(None, &server).await;
+    let open = fake.read_open().await;
+    assert_eq!(
+        open_addpath_families(&open.serialize()),
+        vec![(1, 1), (2, 1)]
+    );
 }
 
 /// GR + ADD-PATH: peer resends identical path after restart, stale flag must be cleared.
