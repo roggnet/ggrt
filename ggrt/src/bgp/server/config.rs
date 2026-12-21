@@ -226,6 +226,7 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         asn,
         md5_key_file,
         ttl_min,
+        hops,
         local_addr,
         llgr,
         extended_next_hop,
@@ -248,6 +249,7 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         || old.asn != *asn
         || old.md5_key_file != *md5_key_file
         || old.ttl_min != *ttl_min
+        || old.hops != *hops
         || old.local_addr != *local_addr
         || old.llgr != *llgr
         || old.extended_next_hop != *extended_next_hop
