@@ -162,6 +162,15 @@ impl Rib {
             .collect()
     }
 
+    /// How many routes the kernel has from us.
+    pub fn installed_count(&self) -> usize {
+        self.ipv4
+            .values()
+            .chain(self.ipv6.values())
+            .filter(|dest| matches!(dest.fib_state, FibState::Installed(_)))
+            .count()
+    }
+
     /// Prefixes of the routes the kernel has from us.
     pub fn installed_prefixes(&self) -> Vec<IpNetwork> {
         self.ipv4

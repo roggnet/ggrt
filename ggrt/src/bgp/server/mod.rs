@@ -45,7 +45,7 @@ use crate::conf::bgp::{
 use crate::conf::fs::read_service_block;
 use crate::conf::language::parse;
 use crate::conf::language_bgp::BgpServiceBody;
-use crate::krib::{self, InterfaceName, KribClient, RouteProtocol, RunMode, SystemKernel};
+use crate::krib::{self, KribClient, RouteProtocol, RunMode, SystemKernel};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::apply_gtsm;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -244,8 +244,6 @@ pub struct ConnectionInfo {
     pub local_addr: IpAddr,
     pub local_port: u16,
     pub remote_port: u16,
-    /// The interface the session runs on.
-    pub interface: Option<InterfaceName>,
     pub next_hops: LocalNextHops,
 }
 
@@ -275,6 +273,9 @@ pub struct ConnectionState {
     pub established_at: Option<SystemTime>,
     /// The peer task's session number.
     pub session: u64,
+    /// Kernel index of the interface the last session ran on. Kept after
+    /// the session goes down, for its stale routes.
+    pub interface_index: Option<u32>,
 }
 
 impl ConnectionState {
@@ -835,6 +836,10 @@ impl BgpServer {
                 _ = metrics_interval.tick() => {
                     let snapshot = self.collect_metrics_snapshot();
                     self.emit_periodic_metrics(&snapshot);
+                    tokio::spawn(metrics::emit_krib_metrics(
+                        self.telemetry.clone(),
+                        snapshot.krib,
+                    ));
                     tokio::spawn(metrics::emit_message_counter_metrics(
                         self.telemetry.clone(),
                         snapshot.peers,

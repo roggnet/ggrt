@@ -240,7 +240,7 @@ pub enum RouteProtocol {
 /// A next hop as a protocol gives it: a gateway.
 pub enum ProtocolNextHop {
     Global(IpAddr),                  // 192.0.2.1
-    LinkLocal(Ipv6Addr, InterfaceName), // fe80::2 on eth1
+    LinkLocal(Ipv6Addr, u32),        // fe80::2 on the interface with this index
 }
 
 /// A protocol's route, as it gives it and as the rib keeps it.
@@ -259,11 +259,13 @@ pub struct KernelRoute {
 ```
 
 - Two kinds: what a protocol gave, and what it resolves to in the
-  kernel. A protocol knows a link-local next hop's interface by name,
-  not by kernel index, and the index changes
-  when an interface is created again. krib turns the selected
-  `ProtocolRoute` into a `KernelRoute` when it writes it, looking up the
-  index. If the interface is gone or down, the route is not installed.
+  kernel. A protocol gives a link-local next hop's interface by kernel
+  index, which a rename keeps. BGP gives the index of the interface the
+  source peer's last session ran on, so stale routes keep it after the
+  session goes down. If the interface is created again, its index
+  changes and those routes stay out until a new session. krib turns the
+  selected `ProtocolRoute` into a `KernelRoute` when it writes it. If the
+  interface is gone or down, the route is not installed.
   When interfaces change, routes with a link-local next hop
   are written again.
 - `KernelRoute` has no protocol: every kernel route of ours has protocol
@@ -872,9 +874,8 @@ them needs three things in krib:
 
 ## Smaller items
 
-- Metrics: `KribRoutesInstalled`, `KribInstallFailureCount` with a
-  `Reason` dimension, and a gauge of pending prefixes (how far the kernel
-  lags the rib).
+- Metrics: a gauge of pending prefixes (how far the kernel lags the
+  rib).
 - A metric change without a restart: the new metric in each
   `KernelRoute` makes every route differ from what's installed, so krib
   rewrites them all.

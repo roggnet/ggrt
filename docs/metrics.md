@@ -84,7 +84,6 @@ Emitted once per occurrence, at the event site.
 | `RouteRefreshProcessingMilliseconds` | Adj-rib-out resend elapsed | Milliseconds | Peer, AfiSafi | |
 | `ConfigReloadSuccessCount` | 1 | Count | | DurationMs |
 | `ConfigReloadFailureCount` | 1 | Count | | DurationMs |
-| `KribInstallFailureCount` | 1 | Count | Reason | |
 
 ## Periodic metrics
 
@@ -102,13 +101,16 @@ Sampled on the server timer every 60 seconds.
 | `AdjRibOutRouteCount` | Per-peer route count | Count | Peer |
 | `AdjRibOutAfiSafiRouteCount` | Per-family route count | Count | Peer, AfiSafi |
 | `AdjRibOutRouteTotalCount` | Routes advertised across all peers | Count | |
-| `KribRoutesInstalled` | Routes we have in the kernel | Count | |
 | `ProcessMemoryBytes` | Resident set size | Bytes | |
 | `MessagesReceivedTotal` | Cumulative messages received | Count | Peer, MessageType |
 | `MessagesSentTotal` | Cumulative messages sent | Count | Peer, MessageType |
+| `KribRoutesInstalled` | Routes we have in the kernel, with `service krib` | Count | |
+| `KribInstallFailuresTotal` | Cumulative failed route installs, with `service krib` | Count | Reason |
 
-`KribInstallFailureCount` `Reason` values: `Unreachable` (the gateway is
-not on a connected subnet), `Exists` (another route is in the way).
+`KribInstallFailuresTotal` `Reason` values: `Unreachable` (the gateway is
+not on a connected subnet), `Permission`, `Unsupported` (the OS can't
+install routes) and `Io` (any other kernel error), lowercase as Prometheus
+label values.
 
 `MessageType` values: `Open`, `Keepalive`, `Update`, `Notification`,
 `RouteRefresh` (lowercase `open`, `keepalive`, ... as Prometheus label values).

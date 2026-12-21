@@ -21,7 +21,7 @@ use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath
 use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, PeerConfig};
-use crate::krib::{InterfaceName, KribChange, ProtocolNextHop, ProtocolRoute, RouteProtocol};
+use crate::krib::{KribChange, ProtocolNextHop, ProtocolRoute, RouteProtocol};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -55,19 +55,11 @@ impl BgpServer {
         self.propagate_routes(delta).await;
     }
 
-    /// The interface a peer's session runs on. While the session is down,
-    /// the peer's configured interface.
-    fn session_interface(&self, peer_ip: IpAddr) -> Option<InterfaceName> {
+    /// Kernel index of the interface a peer's last session ran on.
+    fn session_interface(&self, peer_ip: IpAddr) -> Option<u32> {
         self.peers
             .get(&peer_ip)
-            .and_then(|peer| peer.conn.conn_info.as_ref())
-            .and_then(|conn_info| conn_info.interface.clone())
-            .or_else(|| {
-                self.config
-                    .find_peer(peer_ip)
-                    .and_then(|cfg| cfg.interface())
-                    .map(String::from)
-            })
+            .and_then(|peer| peer.conn.interface_index)
     }
 
     /// Propagate route changes to all established peers.
@@ -302,7 +294,7 @@ fn local_next_hops(
 fn krib_change(
     key: &RouteKey,
     best: Option<&Arc<Path>>,
-    interface: Option<InterfaceName>,
+    interface: Option<u32>,
 ) -> Option<KribChange> {
     let RouteKey::Prefix(prefix) = *key else {
         return None;
@@ -345,8 +337,8 @@ mod tests {
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
-        let eth1 = || Some("eth1".to_string());
-        let on_eth1 = ProtocolNextHop::LinkLocal(link_local, "eth1".to_string());
+        let eth1 = || Some(3);
+        let on_eth1 = ProtocolNextHop::LinkLocal(link_local, 3);
         let path = |next_hop| {
             Some(create_test_path_with(
                 "192.0.2.9".parse().unwrap(),
