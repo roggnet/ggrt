@@ -50,7 +50,8 @@ Inside BGP:
 
 - **The server** holds all routes, the peer list, policies and config. It
   is a single task, so it needs no locks. It decides which routes are best
-  and what each peer is sent.
+  and what each peer is sent. It runs on its own thread, so sessions stay
+  up while it works through a large table.
 - **A peer task** runs one BGP session: connecting, the OPEN handshake,
   keepalives, and reading and writing messages. It holds no routes. It
   lives as long as the peer is configured and reconnects after failures.

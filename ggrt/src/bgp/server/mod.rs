@@ -59,6 +59,7 @@ use crate::telemetry::Telemetry;
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::hash::Hash;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -70,8 +71,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::{self, JoinHandle};
 
 /// Parse a CIDR prefix and forwarding next-hop address into runtime types.
 pub(crate) fn parse_prefix_and_nexthop(
@@ -747,13 +749,14 @@ impl BgpServer {
     /// this; library code should use `start`.
     pub async fn run(mut self) -> Result<(), Error> {
         let listener = self.bind().await?;
-        self.serve(listener).await;
+        ServerThread::spawn(self.serve(listener)).wait().await;
         Ok(())
     }
 
     /// Bind the listener, start the configured peers and services, and spawn
-    /// the server on the current tokio runtime. Returns once the listener is
-    /// bound. The server stops on `Server::shutdown` or when the last handle is
+    /// the server on its own thread. Its I/O, timers and peer tasks use the
+    /// current tokio runtime. Returns once the listener is bound. The server
+    /// stops on `Server::shutdown`, or when the last handle or the runtime is
     /// dropped.
     pub async fn start(mut self) -> Result<Server, Error> {
         let bgp = self.handle();
@@ -762,7 +765,7 @@ impl BgpServer {
         // management channel open.
         let (unused_tx, _) = mpsc::channel(1);
         drop(mem::replace(&mut self.mgmt_tx, unused_tx));
-        tokio::spawn(self.serve(listener));
+        tokio::spawn(ServerThread::spawn(self.serve(listener)).wait());
         Ok(bgp)
     }
 
@@ -1431,6 +1434,44 @@ impl BgpServer {
     }
 }
 
+/// The server loop on a thread of its own, so a slow op doesn't stall the
+/// peers on the runtime workers. Its sockets, timers and spawned tasks stay on
+/// the current runtime.
+struct ServerThread {
+    stop: Arc<Notify>,
+    thread: JoinHandle<()>,
+}
+
+impl ServerThread {
+    fn spawn(server: impl Future<Output = ()> + Send + 'static) -> Self {
+        let runtime = Handle::current();
+        let stop = Arc::new(Notify::new());
+        let stopped = stop.clone();
+        let thread = task::spawn_blocking(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = stopped.notified() => {}
+                    _ = server => {}
+                }
+            });
+        });
+        Self { stop, thread }
+    }
+
+    /// Wait for the server to stop.
+    async fn wait(mut self) {
+        let _ = (&mut self.thread).await;
+    }
+}
+
+/// A runtime waits for this thread when it shuts down, and the server never
+/// stops on its own: stop it here.
+impl Drop for ServerThread {
+    fn drop(&mut self) {
+        self.stop.notify_one();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,7 +1481,10 @@ mod tests {
     use crate::conf::testutil::TempDir;
     use crate::krib::{InterfaceInfo, MemoryKernel};
     use std::fs;
+    use std::future::pending;
     use std::net::{Ipv4Addr, SocketAddrV6};
+    use tokio::runtime::Builder as RuntimeBuilder;
+    use tokio::time::sleep;
 
     async fn add_local_route(server: &mut BgpServer, prefix: &str) {
         let prefix = IpNetwork::from_str(prefix).unwrap();
@@ -1772,5 +1816,43 @@ mod tests {
         assert!(!timers.contains(&ipv6));
         timers.cancel(&ipv4);
         assert!(!timers.contains(&ipv4));
+    }
+
+    #[test]
+    fn test_server_thread_stops() {
+        // (name, worker threads, whether the future finishes by itself)
+        let tests = [
+            ("finishes, current thread", 0, true),
+            ("finishes, multi thread", 2, true),
+            ("runtime dropped, current thread", 0, false),
+            ("runtime dropped, multi thread", 2, false),
+        ];
+        for (name, workers, finishes) in tests {
+            let runtime = match workers {
+                0 => RuntimeBuilder::new_current_thread().enable_all().build(),
+                _ => RuntimeBuilder::new_multi_thread()
+                    .worker_threads(workers)
+                    .enable_all()
+                    .build(),
+            }
+            .unwrap();
+            let alive = Arc::new(());
+            let held = alive.clone();
+            let future = async move {
+                let _held = held;
+                sleep(Duration::from_millis(10)).await;
+                if !finishes {
+                    pending::<()>().await;
+                }
+            };
+            runtime.block_on(async {
+                let task = tokio::spawn(ServerThread::spawn(future).wait());
+                if finishes {
+                    task.await.unwrap();
+                }
+            });
+            drop(runtime);
+            assert_eq!(Arc::strong_count(&alive), 1, "{name}: still running");
+        }
     }
 }
