@@ -140,7 +140,7 @@ fn validate_policy_refs(config: &BgpConfig, policy_ctx: &PolicyContext) -> Resul
         for entry in &peer.afi_safis {
             for name in entry.import_policy.iter().chain(&entry.export_policy) {
                 if !policy_ctx.policies.contains_key(name) {
-                    return Err(format!("peer {}: policy '{}' not found", peer.addr, name));
+                    return Err(format!("peer {}: policy '{}' not found", peer.name, name));
                 }
             }
         }
