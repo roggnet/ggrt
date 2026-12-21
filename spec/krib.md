@@ -129,14 +129,17 @@ who gives BGP no krib gets one started for it, with installs off.
   not protocol. A metric of our own keeps our writes off routes others add
   (`ip route add` uses 0, so `metric 0` is an error). If another daemon on
   the host uses 20, set a different one.
-- Every delete names protocol, metric and table. We never change or delete
-  routes with other protocol IDs.
+- Every delete names protocol, metric and table. A replace matches prefix
+  and metric, not protocol, so it takes someone else's route at our
+  metric: the metric is ours. We never change routes at other metrics.
 - Main table. A table of our own would need `ip rule`s, and rules are first
   match: they would break longest prefix match across sources.
 - Routes others added don't take part in selection. The kernel picks
   between theirs and ours by metric, so theirs win unless their metric
   is above ours.
 - Plain routes with their gateways, one next hop each.
+- An IPv4 route with an IPv6 gateway carries it in `RTA_VIA`,
+  which needs Linux 5.2 or later.
 - On carrier loss the kernel keeps routes through the link, flagged
   `linkdown`, and still forwards with them. Until next hop tracking, an
   operator can set `net.ipv4.conf.all.ignore_routes_with_linkdown=1` (and

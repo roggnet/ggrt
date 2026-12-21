@@ -454,9 +454,10 @@ CONF
     cleanup
 }
 
-# NS1 and NS2 peer over link-local addresses only. The IPv6 route from NS1
-# has NS1's link-local next hop, so NS2's krib installs it through the
-# session's interface.
+# NS1 and NS2 peer over link-local addresses only. NS1 has next-hop-self, so
+# it sends both its IPv6 and its IPv4 route with next hop fe80::1, the IPv4
+# one as an extended next hop (RFC 8950). NS2's krib installs them through
+# the session's interface, the IPv4 one as `via inet6 fe80::1`.
 test_krib_link_local_next_hop() {
     echo "=== krib installs a link-local next hop ==="
     local p1_grpc=unix:$TMPDIR/peer1.sock
@@ -483,11 +484,15 @@ service bgp {
   router-id 1.1.1.1
   listen-addr [::]:13179
   originate 2001:db8:99::/48 nexthop 2001:db8:ffff::1
+  originate 10.99.0.0/24 nexthop 192.168.1.1
   peer peer2 {
     addr fe80::2%$VETH1
     remote-as 65001
     port 13179
     next-hop-self true
+    extended-next-hop true
+    family ipv4 unicast {
+    }
     family ipv6 unicast {
     }
   }
@@ -505,6 +510,9 @@ service bgp {
     addr fe80::1%$VETH2
     remote-as 65001
     port 13179
+    extended-next-hop true
+    family ipv4 unicast {
+    }
     family ipv6 unicast {
     }
   }
@@ -521,14 +529,17 @@ CONF
     poll_until "route not installed via fe80::1 dev $VETH2" 15 \
         "ip netns exec $NS2 ip -6 route show proto 210 | grep -q '^2001:db8:99::/48 via fe80::1 dev $VETH2 '"
     echo "  installed via fe80::1 dev $VETH2"
+    poll_until "IPv4 route not installed via inet6 fe80::1 dev $VETH2" 15 \
+        "ip netns exec $NS2 ip route show proto 210 | grep -q '^10.99.0.0/24 via inet6 fe80::1 dev $VETH2 '"
+    echo "  IPv4 route installed via inet6 fe80::1 dev $VETH2"
 
     # The kernel tells route listeners about our own writes, even an IPv6
-    # replace that changes nothing. We ignore those, so we write the route
+    # replace that changes nothing. We ignore those, so we write the routes
     # once, not again and again.
     local writes
-    writes=$(ip netns exec "$NS2" timeout 2 ip -6 monitor route | grep -c 2001:db8:99::/48 || true)
+    writes=$(ip netns exec "$NS2" timeout 2 ip monitor route | grep -cE '2001:db8:99::/48|10\.99\.0\.0/24' || true)
     if [ "$writes" -ne 0 ]; then
-        echo "Failed: route written $writes times in 2s while nothing changed"
+        echo "Failed: routes written $writes times in 2s while nothing changed"
         exit 1
     fi
     echo "  not written again"

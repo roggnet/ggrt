@@ -295,9 +295,16 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
 /// An add or replace of our route with kernel metric `metric`.
 fn encode_add(metric: u32, route: &KernelRoute) -> Vec<u8> {
     let mut buf = encode_rtmsg(metric, &route.prefix, RT_SCOPE_UNIVERSE, RTN_UNICAST);
-    match route.gateway {
-        IpAddr::V4(addr) => push_attr(&mut buf, RTA_GATEWAY, &addr.octets()),
-        IpAddr::V6(addr) => push_attr(&mut buf, RTA_GATEWAY, &addr.octets()),
+    match (route.prefix, route.gateway) {
+        (_, IpAddr::V4(addr)) => push_attr(&mut buf, RTA_GATEWAY, &addr.octets()),
+        // An IPv4 route with an IPv6 gateway takes `struct
+        // rtvia`: the gateway's family, then its address.
+        (IpNetwork::V4(_), IpAddr::V6(addr)) => {
+            let mut via = (AF_INET6 as u16).to_ne_bytes().to_vec();
+            via.extend_from_slice(&addr.octets());
+            push_attr(&mut buf, RTA_VIA, &via);
+        }
+        (IpNetwork::V6(_), IpAddr::V6(addr)) => push_attr(&mut buf, RTA_GATEWAY, &addr.octets()),
     }
     if let Some(ifindex) = route.ifindex {
         push_attr(&mut buf, RTA_OIF, &ifindex.to_ne_bytes());
@@ -569,16 +576,27 @@ mod tests {
 
     #[test]
     fn test_decode_our_route() {
+        // (route, metric, the attribute with its gateway)
         let cases = [
-            (route("10.0.0.0/24", "192.0.2.1", None), 20),
-            (route("0.0.0.0/0", "192.0.2.1", None), 30),
-            (route("2001:db8::/32", "2001:db8::1", None), 20),
-            (route("2001:db8::/32", "fe80::1", Some(3)), 20),
+            (route("10.0.0.0/24", "192.0.2.1", None), 20, RTA_GATEWAY),
+            (route("0.0.0.0/0", "192.0.2.1", None), 30, RTA_GATEWAY),
+            (route("2001:db8::/32", "2001:db8::1", None), 20, RTA_GATEWAY),
+            (route("2001:db8::/32", "fe80::1", Some(3)), 20, RTA_GATEWAY),
+            (route("10.0.0.0/24", "2001:db8::1", None), 20, RTA_VIA),
+            (route("10.0.0.0/24", "fe80::1", Some(3)), 20, RTA_VIA),
         ];
-        for (route, metric) in cases {
+        for (route, metric, gateway_attr) in cases {
             let buf = encode_add(metric, &route);
             let messages = parse_nlmsgs(&buf);
             assert_eq!(messages.len(), 1);
+            let attrs = parse_rtattrs(&messages[0].payload[RTMSG_LEN..]);
+            assert!(
+                attrs
+                    .iter()
+                    .any(|(attr_type, _)| *attr_type == gateway_attr),
+                "{:?}",
+                route
+            );
             let expected = FibRoute {
                 prefix: route.prefix,
                 metric,
