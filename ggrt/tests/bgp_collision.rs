@@ -72,6 +72,121 @@ async fn test_incoming_dropped_in_openconfirm() {
     poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
 }
 
+/// The peer's connection is stuck in OpenSent or OpenConfirm and the peer
+/// connects again: the stuck one gets a Cease and the session moves to the
+/// new one (RFC 4271 Section 8.2.2). Routes kept for a graceful restart stay.
+#[tokio::test]
+async fn test_new_connection_replaces_stuck_one() {
+    // (state the connection is stuck in, silent connections before the live
+    // one)
+    let cases = [
+        (BgpState::OpenSent, 0),
+        (BgpState::OpenConfirm, 0),
+        (BgpState::OpenSent, 1),
+    ];
+    for (stuck_in, silent_count) in cases {
+        let server = setup_server_with_passive_peer().await;
+
+        // A GR session with one route, then the peer drops it.
+        let mut peer = FakePeer::connect(None, &server).await;
+        peer.asn = 65002;
+        gr_handshake(&mut peer, &server).await;
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_2byte(vec![65002]),
+                &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            ],
+            &[24, 10, 1, 0],
+            None,
+        ))
+        .await;
+        poll_until(|| has_route(&server, "10.1.0.0/24"), "route learned").await;
+        drop(peer.stream.take());
+        poll_peer_not_established(&server, "127.0.0.1").await;
+
+        // The peer's next connection stops answering.
+        let mut stuck = peer.connect_again(&server).await;
+        stuck.read_open().await;
+        if stuck_in == BgpState::OpenConfirm {
+            stuck
+                .send_open_with_gr(65002, Ipv4Addr::new(2, 2, 2, 2), 300, 120, true)
+                .await;
+        }
+        poll_peer_state(&server, stuck_in).await;
+
+        // More connections that never send anything.
+        let mut silent = Vec::new();
+        for _ in 0..silent_count {
+            silent.push(peer.connect_again(&server).await);
+        }
+
+        // The last connection completes the handshake.
+        let mut live = peer.connect_again(&server).await;
+        live.send_open_with_gr(65002, Ipv4Addr::new(2, 2, 2, 2), 300, 120, true)
+            .await;
+        live.send_keepalive().await;
+        live.read_open().await;
+        live.read_keepalive().await;
+        poll_peer_state(&server, BgpState::Established).await;
+
+        let notif = stuck.read_notification().await;
+        assert_eq!(
+            notif.error(),
+            &BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution),
+            "{stuck_in:?}"
+        );
+        for mut conn in silent {
+            assert_conn_closed(conn.stream.as_mut().unwrap()).await;
+        }
+        assert!(
+            has_route(&server, "10.1.0.0/24").await,
+            "{stuck_in:?}: route kept"
+        );
+    }
+}
+
+/// The peer connects again, but its first connection reaches Established:
+/// the new connection is closed.
+#[tokio::test]
+async fn test_new_connection_closed_after_established() {
+    let server = setup_server_with_passive_peer().await;
+    let mut earlier = FakePeer::connect(None, &server).await;
+    earlier.asn = 65002;
+    earlier.read_open().await;
+    poll_peer_state(&server, BgpState::OpenSent).await;
+
+    // A new connection, held while the first is still in OpenSent.
+    let mut reconnect = earlier.connect_again(&server).await;
+    poll_while(
+        || async {
+            server
+                .client
+                .get_peers()
+                .await
+                .is_ok_and(|peers| peers[0].state == BgpState::OpenSent as i32)
+        },
+        Duration::from_millis(500),
+        "peer left OpenSent",
+    )
+    .await;
+    // The first connection completes the handshake.
+    earlier
+        .send_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300)
+        .await;
+    earlier.send_keepalive().await;
+    earlier.read_keepalive().await;
+    poll_peer_state(&server, BgpState::Established).await;
+
+    // An OPEN on the new connection now gets it closed.
+    reconnect
+        .send_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300)
+        .await;
+    assert_conn_closed(reconnect.stream.as_mut().unwrap()).await;
+    poll_peer_state(&server, BgpState::Established).await;
+}
+
 /// RFC 4271 6.8 allows at most two connections per peer. A third connection
 /// arriving while a collision candidate is already held is dropped, and the
 /// collision still resolves normally.
