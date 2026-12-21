@@ -939,7 +939,7 @@ pub fn propagate_routes_to_peer(
 mod tests {
     use super::super::PendingRoute;
     use super::*;
-    use crate::bgp::policy::statement::{Action, Condition};
+    use crate::bgp::policy::statement::Condition;
     use crate::bgp::policy::Statement;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::{PathAttrs, Rib, RouteKey, RoutePath, RouteSource};
@@ -2241,8 +2241,7 @@ mod tests {
         // RFC 4271 Section 9.2: a route that doesn't fit is not advertised
         let (tx, _rx) = mpsc::unbounded_channel();
         let peer_addr = test_ip(1);
-        let policy =
-            Arc::new(Policy::new("test".to_string()).with(Statement::new().then(Action::Accept)));
+        let policy = Arc::new(Policy::new("test".to_string()).with(Statement::new().accept()));
 
         // Create huge AS_PATH to make UPDATE message exceed 4096 bytes
         // Multiple AS_SEQUENCE segments with 255 ASNs each = ~4000 bytes total
@@ -2770,9 +2769,9 @@ mod tests {
                 .with(
                     Statement::new()
                         .when(Condition::Neighbor(test_ip(2)))
-                        .then(Action::Reject),
+                        .reject(),
                 )
-                .with(Statement::new().then(Action::Accept)),
+                .with(Statement::new().accept()),
         )];
         let export_policies = test_export_policies(policies);
         let rs_ctx = PeerExportContext {

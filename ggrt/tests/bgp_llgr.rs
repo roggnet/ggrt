@@ -1068,6 +1068,7 @@ async fn test_import_policy_change_applies_to_stale_routes() {
     // RFC 9494 Section 4.2: a route tagged NO_LLGR by policy is not retained.
     let no_llgr = ActionsConfig {
         add_communities: vec![NO_LLGR.to_string()],
+        accept: Some(true),
         ..Default::default()
     };
     let cases = [

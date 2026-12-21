@@ -17,6 +17,7 @@ use crate::bgp::policy::set::{
     PrefixSet,
 };
 use crate::bgp::policy::set_tunnel::TunnelSet;
+use crate::bgp::policy::PolicyResult;
 use crate::bgp::rpki::vrp::rpki_validation_to_config;
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::{Path, PathAttrs, RouteKey, RouteSource};
@@ -104,11 +105,13 @@ pub enum LsProtocolIdMatch {
 // Statement - the main type
 // ============================================================================
 
-/// A policy statement: if conditions match, apply actions
+/// A policy statement: if conditions match, apply actions, then accept,
+/// reject, or continue to the next statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Statement {
     conditions: Vec<Condition>,
     actions: Vec<Action>,
+    result: PolicyResult,
 }
 
 impl Statement {
@@ -116,6 +119,7 @@ impl Statement {
         Self {
             conditions: Vec::new(),
             actions: Vec::new(),
+            result: PolicyResult::Continue,
         }
     }
 
@@ -128,6 +132,18 @@ impl Statement {
     /// Add an action to apply if all conditions match
     pub fn then(mut self, action: Action) -> Self {
         self.actions.push(action);
+        self
+    }
+
+    /// Accept the route if all conditions match.
+    pub fn accept(mut self) -> Self {
+        self.result = PolicyResult::Accept;
+        self
+    }
+
+    /// Reject the route if all conditions match.
+    pub fn reject(mut self) -> Self {
+        self.result = PolicyResult::Reject;
         self
     }
 
@@ -254,16 +270,15 @@ impl Statement {
         }
 
         let mut actions = ActionsConfig::default();
+        match self.result {
+            PolicyResult::Accept => actions.accept = Some(true),
+            PolicyResult::Reject => actions.reject = Some(true),
+            PolicyResult::Continue => {}
+        }
 
         // Extract actions
         for action in &self.actions {
             match action {
-                Action::Accept => {
-                    actions.accept = Some(true);
-                }
-                Action::Reject => {
-                    actions.reject = Some(true);
-                }
                 Action::SetLocalPref(value) => {
                     actions.local_pref = Some(*value);
                 }
@@ -394,19 +409,15 @@ impl Statement {
         self.conditions.is_empty() || self.conditions.iter().all(|c| c.matches(route_key, path))
     }
 
-    /// Apply all actions if conditions match
-    /// Returns None if no match, Some(accept) if matched
-    pub(super) fn apply(&self, route_key: &RouteKey, path: &mut Path) -> Option<bool> {
+    /// Apply all actions if conditions match. Returns Continue if they don't.
+    pub(super) fn apply(&self, route_key: &RouteKey, path: &mut Path) -> PolicyResult {
         if !self.matches(route_key, path) {
-            return None; // Didn't match, try next statement
+            return PolicyResult::Continue;
         }
-        let mut accept = true;
         // Actions edit one copy of the attributes, shared once at the end.
         let mut attrs: Option<PathAttrs> = None;
         for action in &self.actions {
             match action {
-                Action::Accept => {}
-                Action::Reject => accept = false,
                 Action::SetRpkiState(state) => path.rpki_state = *state,
                 _ => action.edit(attrs.get_or_insert_with(|| PathAttrs::clone(&path.attrs))),
             }
@@ -414,7 +425,7 @@ impl Statement {
         if let Some(attrs) = attrs {
             path.set_attrs(attrs);
         }
-        Some(accept)
+        self.result
     }
 }
 
@@ -431,8 +442,6 @@ impl Default for Statement {
 /// Action enum - all possible action types
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    Accept,
-    Reject,
     SetLocalPref(u32),
     SetMed(Option<u32>),
     SetCommunity(CommunityOp),
@@ -448,11 +457,10 @@ pub enum Action {
 }
 
 impl Action {
-    /// Apply the action to `attrs`. Accept, Reject and SetRpkiState don't
-    /// change attributes.
+    /// Apply the action to `attrs`. SetRpkiState doesn't change attributes.
     fn edit(&self, attrs: &mut PathAttrs) {
         match self {
-            Action::Accept | Action::Reject | Action::SetRpkiState(_) => {}
+            Action::SetRpkiState(_) => {}
             Action::SetLocalPref(value) => attrs.local_pref = Some(*value),
             Action::SetMed(value) => attrs.med = *value,
             Action::SetCommunity(op) => match op {
@@ -1118,12 +1126,10 @@ fn add_actions(
         stmt = stmt.then(action);
     }
 
-    // Accept/Reject (should be last)
-    if actions.accept == Some(true) {
-        stmt = stmt.then(Action::Accept);
-    }
     if actions.reject == Some(true) {
-        stmt = stmt.then(Action::Reject);
+        stmt = stmt.reject();
+    } else if actions.accept == Some(true) {
+        stmt = stmt.accept();
     }
 
     Ok(stmt)
@@ -1212,14 +1218,17 @@ mod tests {
 
     #[test]
     fn test_statement_no_conditions() {
-        let statement = Statement::new().then(Action::SetLocalPref(100));
+        let statement = Statement::new().then(Action::SetLocalPref(100)).accept();
         let mut path = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
         });
         // Overwrites a LOCAL_PREF the route already has
         path.update_attrs(|attrs| attrs.local_pref = Some(50));
-        assert_eq!(statement.apply(&test_prefix_key(), &mut path), Some(true));
+        assert_eq!(
+            statement.apply(&test_prefix_key(), &mut path),
+            PolicyResult::Accept
+        );
         assert_eq!(path.local_pref(), Some(100));
     }
 
@@ -1232,22 +1241,29 @@ mod tests {
         });
         let statement = Statement::new()
             .when(Condition::Prefix(prefix))
-            .then(Action::SetLocalPref(200));
+            .then(Action::SetLocalPref(200))
+            .accept();
         let mut path = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
         });
 
-        assert_eq!(statement.apply(&prefix_key(prefix), &mut path), Some(true));
+        assert_eq!(
+            statement.apply(&prefix_key(prefix), &mut path),
+            PolicyResult::Accept
+        );
         assert_eq!(path.local_pref(), Some(200));
 
         path.update_attrs(|attrs| attrs.local_pref = None);
-        assert_eq!(statement.apply(&prefix_key(other_prefix), &mut path), None);
+        assert_eq!(
+            statement.apply(&prefix_key(other_prefix), &mut path),
+            PolicyResult::Continue
+        );
         assert_eq!(path.local_pref(), None);
 
         // Prefix conditions ignore LS routes
         let ls_key = make_ls_route_key(LsNlriType::Node, 4, 0, None, None);
-        assert_eq!(statement.apply(&ls_key, &mut path), None);
+        assert_eq!(statement.apply(&ls_key, &mut path), PolicyResult::Continue);
     }
 
     #[test]
@@ -1256,20 +1272,27 @@ mod tests {
         let statement = Statement::new()
             .when(Condition::Prefix(prefix))
             .when(Condition::Neighbor(test_ip(1)))
-            .then(Action::SetLocalPref(200));
+            .then(Action::SetLocalPref(200))
+            .accept();
 
         let mut path1 = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
         });
-        assert_eq!(statement.apply(&prefix_key(prefix), &mut path1), Some(true));
+        assert_eq!(
+            statement.apply(&prefix_key(prefix), &mut path1),
+            PolicyResult::Accept
+        );
         assert_eq!(path1.local_pref(), Some(200));
 
         let mut path2 = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(2),
             bgp_id: std::net::Ipv4Addr::new(2, 2, 2, 2),
         });
-        assert_eq!(statement.apply(&prefix_key(prefix), &mut path2), None);
+        assert_eq!(
+            statement.apply(&prefix_key(prefix), &mut path2),
+            PolicyResult::Continue
+        );
         assert_eq!(path2.local_pref(), None);
     }
 
@@ -1283,24 +1306,50 @@ mod tests {
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
         });
         path.update_attrs(|attrs| attrs.med = Some(100));
-        assert_eq!(statement.apply(&test_prefix_key(), &mut path), Some(true));
+        assert_eq!(
+            statement.apply(&test_prefix_key(), &mut path),
+            PolicyResult::Continue
+        );
         assert_eq!(path.local_pref(), Some(200));
         assert_eq!(path.med(), None);
     }
 
     #[test]
-    fn test_statement_reject() {
-        let statement = Statement::new().then(Action::Reject);
+    fn test_set_only_statement_continues_to_next_statement() {
+        let policy = Policy::new("test".to_string())
+            .with(Statement::new().then(Action::SetLocalPref(200)))
+            .with(Statement::new().reject());
         let mut path = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
         });
-        assert_eq!(statement.apply(&test_prefix_key(), &mut path), Some(false));
+        assert!(!policy.accept(&test_prefix_key(), &mut path));
+        assert_eq!(path.local_pref(), Some(200));
+
+        let set_only =
+            Policy::new("set".to_string()).with(Statement::new().then(Action::SetLocalPref(200)));
+        assert_eq!(
+            set_only.evaluate(&test_prefix_key(), &mut path),
+            PolicyResult::Continue
+        );
+    }
+
+    #[test]
+    fn test_statement_reject() {
+        let statement = Statement::new().reject();
+        let mut path = create_path(RouteSource::Ebgp {
+            peer_ip: test_ip(1),
+            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
+        });
+        assert_eq!(
+            statement.apply(&test_prefix_key(), &mut path),
+            PolicyResult::Reject
+        );
     }
 
     #[test]
     fn test_policy_accept_all() {
-        let policy = Policy::new("test".to_string()).with(Statement::new().then(Action::Accept));
+        let policy = Policy::new("test".to_string()).with(Statement::new().accept());
         let mut path = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
@@ -1329,9 +1378,10 @@ mod tests {
             .with(
                 Statement::new()
                     .when(Condition::Prefix(prefix))
-                    .then(Action::SetLocalPref(200)),
+                    .then(Action::SetLocalPref(200))
+                    .accept(),
             )
-            .with(Statement::new().then(Action::SetLocalPref(100)));
+            .with(Statement::new().then(Action::SetLocalPref(100)).accept());
 
         let mut path1 = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
@@ -1409,12 +1459,12 @@ mod tests {
                 Statement::new()
                     .when(Condition::Prefix("10.0.0.0/8".parse().unwrap()))
                     .then(Action::SetLocalPref(200))
-                    .then(Action::Accept),
+                    .accept(),
             )
             .with(
                 Statement::new()
                     .when(Condition::Prefix("192.168.0.0/16".parse().unwrap()))
-                    .then(Action::Reject),
+                    .reject(),
             );
 
         // Now we can directly compare policies!
@@ -1452,9 +1502,9 @@ mod tests {
             .with(
                 Statement::new()
                     .when(Condition::AfiSafi(AfiSafiMatch::BgpLs))
-                    .then(Action::Accept),
+                    .accept(),
             )
-            .with(Statement::new().then(Action::Reject));
+            .with(Statement::new().reject());
 
         assert!(policy.accept(&ls_key, &mut path));
         assert!(!policy.accept(&ipv4_key, &mut path));
@@ -1623,7 +1673,7 @@ mod tests {
                 .when(Condition::AfiSafi(AfiSafiMatch::BgpLs))
                 .when(Condition::LsNlriType(LsNlriTypeMatch::Node))
                 .when(Condition::LsNodeAs(65001))
-                .then(Action::Accept),
+                .accept(),
         );
 
         // All three conditions match
