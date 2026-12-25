@@ -21,8 +21,7 @@ ggsh.
    +-----------+  best routes   +-----------+
    |    BGP    |--------------->|   krib    |---> kernel
    |   tasks   |<---------------|   task    |<--- kernel events
-   +-----------+  interfaces,   +-----------+
-                  next hops
+   +-----------+  interfaces    +-----------+
 ```
 
 - **BGP** runs sessions, applies policy and picks its best paths. It
@@ -425,7 +424,7 @@ protocol. Nothing else talks to the kernel.
    bgp
      |  best routes   ^  interfaces
      v                |
-   krib: interfaces, installs
+   krib: interfaces, next hop resolution, installs
      |
    kernel (netlink on Linux, routing socket on FreeBSD)
 ```
@@ -434,21 +433,22 @@ protocol. Nothing else talks to the kernel.
   kernel events. BGP asks krib for an interface when it needs one, and
   keeps no copy of its own.
 - **Installs** are on with a `service krib { }` block. BGP's best route
-  for each prefix goes into the kernel as a plain route with one next
-  hop. A next hop must be on a connected subnet, so single-hop eBGP
-  routes install; an iBGP route whose next hop is further away fails and
-  is not installed.
+  for each prefix goes into the kernel as a plain route.
+- **Next hops.** A next hop from a `multihop false` peer must be on a
+  connected subnet. One from a `multihop true` peer (iBGP, multihop
+  eBGP) is looked up in the kernel's routes and ours, and we install the
+  gateway we find, never through the default route. If the route to a
+  next hop changes, we rewrite our routes through it to match.
 - **Our routes in the kernel** all use protocol 210 and one metric (20 by
   default, configurable), in the main table. The metric is ours: we may
   replace or delete any route at it. We never change routes at other
   metrics. When another route for the same prefix has a lower
   metric, the kernel uses that one. If someone else deletes or changes
   one of ours, we install it again.
-- **The kernel's routes**, ours and others', connected subnets included,
-  krib keeps a copy of from kernel events, on Linux. It checks our routes
-  against it, and next hop resolution, which comes later, will look in
-  it. Others' routes never take part in choosing ours: the kernel picks
-  between theirs and ours by metric.
+- **The kernel's routes**, connected subnets included, sit in the same
+  table as ours, kept up to date from kernel events on Linux. krib resolves
+  next hops through them. They never take part in choosing ours: the kernel
+  picks between theirs and ours by metric.
 - **Stop and start.** We delete our routes when we stop, and any left
   from a crash when we start.
 - **Link down.** The kernel deletes routes through a link that goes down,

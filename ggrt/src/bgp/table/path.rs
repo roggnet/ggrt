@@ -544,6 +544,7 @@ impl<P: Borrow<Path>> Eq for Group<P> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::test_helpers::{ebgp_source, ibgp_source};
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::net::IpNetwork;
     use std::net::{IpAddr, Ipv4Addr};
@@ -565,10 +566,7 @@ mod tests {
                 asn_list: vec![65001],
             }],
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
-            source: RouteSource::Ebgp {
-                peer_ip: test_ip(1),
-                bgp_id: test_bgp_id(1),
-            },
+            source: ebgp_source(test_ip(1), test_bgp_id(1)),
             local_pref: Some(100),
             med: None,
             atomic_aggregate: false,
@@ -623,10 +621,7 @@ mod tests {
                 .map(|(bgp_id, asn, med, local_pref)| {
                     let mut path = make_base_path();
                     path.update_attrs(|attrs| {
-                        attrs.source = RouteSource::Ebgp {
-                            peer_ip: test_ip(bgp_id),
-                            bgp_id: test_bgp_id(bgp_id),
-                        };
+                        attrs.source = ebgp_source(test_ip(bgp_id), test_bgp_id(bgp_id));
                         attrs.as_path[0].asn_list = vec![asn];
                         attrs.med = Some(med);
                         attrs.local_pref = Some(local_pref);
@@ -784,12 +779,7 @@ mod tests {
         let mut path1 = make_base_path();
         let mut path2 = make_base_path();
         path1.update_attrs(|attrs| attrs.source = RouteSource::Local);
-        path2.update_attrs(|attrs| {
-            attrs.source = RouteSource::Ebgp {
-                peer_ip: test_ip(1),
-                bgp_id: test_bgp_id(1),
-            }
-        });
+        path2.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(1), test_bgp_id(1)));
 
         assert_eq!(path1.best_path_cmp(&path2), Ordering::Greater);
     }
@@ -799,13 +789,7 @@ mod tests {
         let mut path1 = make_base_path();
         let mut path2 = make_base_path();
         path1.update_attrs(|attrs| attrs.source = RouteSource::Local);
-        path2.update_attrs(|attrs| {
-            attrs.source = RouteSource::Ibgp {
-                peer_ip: test_ip(1),
-                bgp_id: test_bgp_id(1),
-                rr_client: false,
-            }
-        });
+        path2.update_attrs(|attrs| attrs.source = ibgp_source(test_ip(1), test_bgp_id(1)));
 
         assert_eq!(path1.best_path_cmp(&path2), Ordering::Greater);
     }
@@ -814,19 +798,8 @@ mod tests {
     fn test_ebgp_vs_ibgp_ordering() {
         let mut path1 = make_base_path();
         let mut path2 = make_base_path();
-        path1.update_attrs(|attrs| {
-            attrs.source = RouteSource::Ebgp {
-                peer_ip: test_ip(1),
-                bgp_id: test_bgp_id(1),
-            }
-        });
-        path2.update_attrs(|attrs| {
-            attrs.source = RouteSource::Ibgp {
-                peer_ip: test_ip(2),
-                bgp_id: test_bgp_id(2),
-                rr_client: false,
-            }
-        });
+        path1.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(1), test_bgp_id(1)));
+        path2.update_attrs(|attrs| attrs.source = ibgp_source(test_ip(2), test_bgp_id(2)));
 
         assert_eq!(path1.best_path_cmp(&path2), Ordering::Greater);
     }
@@ -835,18 +808,8 @@ mod tests {
     fn test_peer_bgp_id_tiebreaker() {
         let mut path1 = make_base_path();
         let mut path2 = make_base_path();
-        path1.update_attrs(|attrs| {
-            attrs.source = RouteSource::Ebgp {
-                peer_ip: test_ip(1),
-                bgp_id: test_bgp_id(1),
-            }
-        });
-        path2.update_attrs(|attrs| {
-            attrs.source = RouteSource::Ebgp {
-                peer_ip: test_ip(2),
-                bgp_id: test_bgp_id(2),
-            }
-        });
+        path1.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(1), test_bgp_id(1)));
+        path2.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(2), test_bgp_id(2)));
 
         // Lower BGP ID should win
         assert_eq!(path1.best_path_cmp(&path2), Ordering::Greater);
@@ -886,11 +849,7 @@ mod tests {
             let [path1, path2] = [spec1, spec2].map(|(bgp_id, originator_id, cluster_len)| {
                 let mut path = make_base_path();
                 path.update_attrs(|attrs| {
-                    attrs.source = RouteSource::Ibgp {
-                        peer_ip: test_ip(bgp_id),
-                        bgp_id: test_bgp_id(bgp_id),
-                        rr_client: false,
-                    };
+                    attrs.source = ibgp_source(test_ip(bgp_id), test_bgp_id(bgp_id));
                     attrs.originator_id = originator_id.map(test_bgp_id);
                     attrs.cluster_list = (0..cluster_len).map(|i| test_bgp_id(100 + i)).collect();
                 });
@@ -902,10 +861,7 @@ mod tests {
 
     #[test]
     fn test_from_update_msg() {
-        let source = RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: test_bgp_id(1),
-        };
+        let source = ebgp_source(test_ip(1), test_bgp_id(1));
 
         // Valid UPDATE with all required attrs
         let path = Path::new(PathAttrs {
@@ -989,19 +945,13 @@ mod tests {
         let tests = [
             (
                 "same AS - lower MED wins",
-                RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001],
                 }],
                 Some(50),
-                RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001],
@@ -1011,19 +961,13 @@ mod tests {
             ),
             (
                 "different AS - MED not compared",
-                RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001],
                 }],
                 Some(100),
-                RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65002],
@@ -1046,10 +990,7 @@ mod tests {
                 RouteSource::Local,
                 vec![],
                 Some(100),
-                RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001],
@@ -1087,12 +1028,7 @@ mod tests {
         assert!(path1.matches_remote(&path2));
 
         // Different source -> no match
-        path2.update_attrs(|attrs| {
-            attrs.source = RouteSource::Ebgp {
-                peer_ip: test_ip(2),
-                bgp_id: test_bgp_id(2),
-            }
-        });
+        path2.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(2), test_bgp_id(2)));
         assert!(!path1.matches_remote(&path2));
 
         // Same source, different remote_path_id -> no match
@@ -1108,12 +1044,7 @@ mod tests {
         assert!(path3.matches_remote(&path4));
 
         // Same remote_path_id, different source -> no match
-        path4.update_attrs(|attrs| {
-            attrs.source = RouteSource::Ebgp {
-                peer_ip: test_ip(2),
-                bgp_id: test_bgp_id(2),
-            }
-        });
+        path4.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(2), test_bgp_id(2)));
         assert!(!path3.matches_remote(&path4));
     }
 

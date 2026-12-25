@@ -89,14 +89,20 @@ impl RoutePath {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy)]
 pub enum RouteSource {
     /// Route learned from an EBGP peer (external AS)
-    /// Contains peer IP and peer's BGP Router ID
-    Ebgp { peer_ip: IpAddr, bgp_id: Ipv4Addr },
+    /// Contains peer IP, peer's BGP Router ID, and whether the peer is multihop
+    Ebgp {
+        peer_ip: IpAddr,
+        bgp_id: Ipv4Addr,
+        multihop: bool,
+    },
     /// Route learned from an IBGP peer (same AS)
-    /// Contains peer IP, peer's BGP Router ID, and whether peer is an RR client
+    /// Contains peer IP, peer's BGP Router ID, and whether the peer is an RR
+    /// client and multihop
     Ibgp {
         peer_ip: IpAddr,
         bgp_id: Ipv4Addr,
         rr_client: bool,
+        multihop: bool,
     },
     /// Route originated locally by this router
     Local,
@@ -105,19 +111,34 @@ pub enum RouteSource {
 impl RouteSource {
     /// Create a RouteSource based on BGP session type
     /// rr_client: For iBGP sessions, whether the peer is configured as an RR client
+    /// multihop: Whether the peer may be several hops away
     pub fn from_session(
         session_type: SessionType,
         peer_ip: IpAddr,
         bgp_id: Ipv4Addr,
         rr_client: bool,
+        multihop: bool,
     ) -> Self {
         match session_type {
-            SessionType::Ebgp => RouteSource::Ebgp { peer_ip, bgp_id },
+            SessionType::Ebgp => RouteSource::Ebgp {
+                peer_ip,
+                bgp_id,
+                multihop,
+            },
             SessionType::Ibgp => RouteSource::Ibgp {
                 peer_ip,
                 bgp_id,
                 rr_client,
+                multihop,
             },
+        }
+    }
+
+    /// Whether the peer may be several hops away. False for local routes.
+    pub fn is_multihop(&self) -> bool {
+        match self {
+            RouteSource::Ebgp { multihop, .. } | RouteSource::Ibgp { multihop, .. } => *multihop,
+            RouteSource::Local => false,
         }
     }
 
@@ -175,6 +196,7 @@ pub struct Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::test_helpers::{ebgp_source, ibgp_source};
 
     #[test]
     fn test_route_source_from_session() {
@@ -183,26 +205,29 @@ mod tests {
         let bgp_id1 = Ipv4Addr::new(1, 1, 1, 1);
         let bgp_id2 = Ipv4Addr::new(2, 2, 2, 2);
         assert_eq!(
-            RouteSource::from_session(SessionType::Ebgp, ip1, bgp_id1, false),
+            RouteSource::from_session(SessionType::Ebgp, ip1, bgp_id1, false, false),
             RouteSource::Ebgp {
                 peer_ip: ip1,
-                bgp_id: bgp_id1
+                bgp_id: bgp_id1,
+                multihop: false
             }
         );
         assert_eq!(
-            RouteSource::from_session(SessionType::Ibgp, ip2, bgp_id2, true),
+            RouteSource::from_session(SessionType::Ibgp, ip2, bgp_id2, true, true),
             RouteSource::Ibgp {
                 peer_ip: ip2,
                 bgp_id: bgp_id2,
-                rr_client: true
+                rr_client: true,
+                multihop: true
             }
         );
         assert_eq!(
-            RouteSource::from_session(SessionType::Ibgp, ip2, bgp_id2, false),
+            RouteSource::from_session(SessionType::Ibgp, ip2, bgp_id2, false, true),
             RouteSource::Ibgp {
                 peer_ip: ip2,
                 bgp_id: bgp_id2,
-                rr_client: false
+                rr_client: false,
+                multihop: true
             }
         );
     }
@@ -212,17 +237,8 @@ mod tests {
         let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let bgp_id = Ipv4Addr::new(1, 1, 1, 1);
-        assert!(RouteSource::Ibgp {
-            peer_ip: ip1,
-            bgp_id,
-            rr_client: false
-        }
-        .is_ibgp());
-        assert!(!RouteSource::Ebgp {
-            peer_ip: ip2,
-            bgp_id
-        }
-        .is_ibgp());
+        assert!(ibgp_source(ip1, bgp_id).is_ibgp());
+        assert!(!ebgp_source(ip2, bgp_id).is_ibgp());
         assert!(!RouteSource::Local.is_ibgp());
     }
 
@@ -231,17 +247,8 @@ mod tests {
         let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let bgp_id = Ipv4Addr::new(1, 1, 1, 1);
-        assert!(RouteSource::Ebgp {
-            peer_ip: ip1,
-            bgp_id
-        }
-        .is_ebgp());
-        assert!(!RouteSource::Ibgp {
-            peer_ip: ip2,
-            bgp_id,
-            rr_client: false
-        }
-        .is_ebgp());
+        assert!(ebgp_source(ip1, bgp_id).is_ebgp());
+        assert!(!ibgp_source(ip2, bgp_id).is_ebgp());
         assert!(!RouteSource::Local.is_ebgp());
     }
 
@@ -251,33 +258,16 @@ mod tests {
         let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let bgp_id = Ipv4Addr::new(1, 1, 1, 1);
         assert!(RouteSource::Local.is_local());
-        assert!(!RouteSource::Ebgp {
-            peer_ip: ip1,
-            bgp_id
-        }
-        .is_local());
-        assert!(!RouteSource::Ibgp {
-            peer_ip: ip2,
-            bgp_id,
-            rr_client: false
-        }
-        .is_local());
+        assert!(!ebgp_source(ip1, bgp_id).is_local());
+        assert!(!ibgp_source(ip2, bgp_id).is_local());
     }
 
     #[test]
     fn test_bgp_id() {
         let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let bgp_id = Ipv4Addr::new(1, 1, 1, 1);
-        assert_eq!(RouteSource::Ebgp { peer_ip, bgp_id }.bgp_id(), Some(bgp_id));
-        assert_eq!(
-            RouteSource::Ibgp {
-                peer_ip,
-                bgp_id,
-                rr_client: false
-            }
-            .bgp_id(),
-            Some(bgp_id)
-        );
+        assert_eq!(ebgp_source(peer_ip, bgp_id).bgp_id(), Some(bgp_id));
+        assert_eq!(ibgp_source(peer_ip, bgp_id).bgp_id(), Some(bgp_id));
         assert_eq!(RouteSource::Local.bgp_id(), None);
     }
 
@@ -285,20 +275,23 @@ mod tests {
     fn test_peer_ip() {
         let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let bgp_id = Ipv4Addr::new(1, 1, 1, 1);
-        assert_eq!(
-            RouteSource::Ebgp { peer_ip, bgp_id }.peer_ip(),
-            Some(peer_ip)
-        );
-        assert_eq!(
-            RouteSource::Ibgp {
-                peer_ip,
-                bgp_id,
-                rr_client: false
-            }
-            .peer_ip(),
-            Some(peer_ip)
-        );
+        assert_eq!(ebgp_source(peer_ip, bgp_id).peer_ip(), Some(peer_ip));
+        assert_eq!(ibgp_source(peer_ip, bgp_id).peer_ip(), Some(peer_ip));
         assert_eq!(RouteSource::Local.peer_ip(), None);
+    }
+
+    #[test]
+    fn test_is_multihop() {
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let bgp_id = Ipv4Addr::new(1, 1, 1, 1);
+        for session_type in [SessionType::Ebgp, SessionType::Ibgp] {
+            for multihop in [false, true] {
+                let source =
+                    RouteSource::from_session(session_type, peer_ip, bgp_id, false, multihop);
+                assert_eq!(source.is_multihop(), multihop, "{:?}", source);
+            }
+        }
+        assert!(!RouteSource::Local.is_multihop());
     }
 
     #[test]
@@ -308,16 +301,12 @@ mod tests {
         assert!(RouteSource::Ibgp {
             peer_ip,
             bgp_id,
-            rr_client: true
+            rr_client: true,
+            multihop: true
         }
         .is_rr_client());
-        assert!(!RouteSource::Ibgp {
-            peer_ip,
-            bgp_id,
-            rr_client: false
-        }
-        .is_rr_client());
-        assert!(!RouteSource::Ebgp { peer_ip, bgp_id }.is_rr_client());
+        assert!(!ibgp_source(peer_ip, bgp_id).is_rr_client());
+        assert!(!ebgp_source(peer_ip, bgp_id).is_rr_client());
         assert!(!RouteSource::Local.is_rr_client());
     }
 }

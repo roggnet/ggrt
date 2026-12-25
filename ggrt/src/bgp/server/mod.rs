@@ -48,7 +48,7 @@ use crate::conf::bgp::{
 use crate::conf::fs::read_service_block;
 use crate::conf::language::parse;
 use crate::conf::language_bgp::BgpServiceBody;
-use crate::krib::{self, KribClient, RouteProtocol, RunMode, SystemKernel};
+use crate::krib::{self, InterfaceIndex, KribClient, RouteProtocol, RunMode, SystemKernel};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::apply_gtsm;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -278,9 +278,9 @@ pub struct ConnectionState {
     pub established_at: Option<SystemTime>,
     /// The peer task's session number.
     pub session: u64,
-    /// Kernel index of the interface the last session ran on. Kept after
-    /// the session goes down, for its stale routes.
-    pub interface_index: Option<u32>,
+    /// The interface the last session ran on. Kept after the session goes
+    /// down, for its stale routes.
+    pub interface_index: Option<InterfaceIndex>,
 }
 
 impl ConnectionState {
@@ -724,7 +724,7 @@ impl BgpServer {
             return true;
         };
         match self.krib.interface(name).await {
-            Some(interface) => interface.index == remote_v6.scope_id(),
+            Some(interface) => interface.index.get() == remote_v6.scope_id(),
             None => {
                 warn!(peer = %remote, interface = %name, "peer interface not found");
                 false
@@ -1598,7 +1598,7 @@ mod tests {
     async fn test_session_next_hops_come_from_peer_interface() {
         // eth0.10 and eth0.20 share eth0's MAC, so their link-local address.
         let vlan = |index, name: &str, v4: &str| InterfaceInfo {
-            index,
+            index: InterfaceIndex::new(index).unwrap(),
             name: name.to_string(),
             addrs: vec!["fe80::1".parse().unwrap(), v4.parse().unwrap()],
             up: true,
@@ -1643,7 +1643,7 @@ mod tests {
     async fn test_should_accept_peer() {
         let kernel = MemoryKernel::new();
         kernel.set_interfaces(vec![InterfaceInfo {
-            index: 2,
+            index: InterfaceIndex::new(2).unwrap(),
             name: "eth0".to_string(),
             addrs: vec![],
             up: true,

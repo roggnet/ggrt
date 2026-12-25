@@ -125,6 +125,7 @@ impl<K: Prefix, V> PrefixTrie<K, V> {
     }
 
     /// Exact prefix lookup.
+    #[cfg(test)]
     pub fn get(&self, key: &K) -> Option<&V> {
         let idx = self.find_exact(key)?;
         self.node(idx).value.as_ref()
@@ -195,7 +196,8 @@ impl<K: Prefix, V> PrefixTrie<K, V> {
         }
     }
 
-    /// All entries whose prefix contains (is a supernet of, or equal to) `key`.
+    /// All entries whose prefix contains (is a supernet of, or equal to) `key`,
+    /// shortest first.
     pub fn covering(&self, key: &K) -> Vec<(&K, &V)> {
         let mut results = Vec::new();
         let mut current = match self.root {

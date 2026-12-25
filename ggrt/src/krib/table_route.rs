@@ -1,0 +1,409 @@
+// Copyright 2026 ggrt Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The route table: per prefix, the protocols' routes and the kernel's.
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError};
+use super::{InterfaceIndex, NextHop, RouteProtocol, Weight};
+use crate::net::prefix::PrefixMap;
+use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
+
+/// Next hops shared by every route with the same ones.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct NextHopGroup {
+    /// Each next hop's weight. Several for ECMP.
+    pub nhs: BTreeMap<NextHop, Weight>,
+}
+
+/// A route for a prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// From a protocol. We select among these and install one.
+    Protocol {
+        protocol: RouteProtocol,
+        metric: u32,
+        group: Arc<NextHopGroup>,
+    },
+    /// Already in the kernel, from the OS or another program. Only used to
+    /// resolve next hops.
+    Kernel {
+        metric: u32,
+        kind: FibRouteKind,
+        nhs: Vec<FibNextHop>,
+    },
+}
+
+impl Route {
+    /// Lowest first: by metric, then protocols' routes before the kernel's.
+    fn rank(&self) -> (u32, bool, Option<RouteProtocol>) {
+        match self {
+            Route::Protocol {
+                protocol, metric, ..
+            } => (*metric, false, Some(*protocol)),
+            Route::Kernel { metric, .. } => (*metric, true, None),
+        }
+    }
+
+    fn is_kernel(&self) -> bool {
+        matches!(self, Route::Kernel { .. })
+    }
+}
+
+impl From<FibRoute> for Route {
+    fn from(route: FibRoute) -> Self {
+        Route::Kernel {
+            metric: route.metric,
+            kind: route.kind,
+            nhs: route.nhs,
+        }
+    }
+}
+
+/// Whether the kernel has our route for a prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FibState {
+    #[default]
+    NotInstalled,
+    Installed,
+    /// The kernel refused it.
+    Failed(KernelError),
+}
+
+/// Everything about a prefix.
+#[derive(Default)]
+pub struct Destination {
+    /// Lowest metric first, ours before the kernel's when equal.
+    routes: Vec<Route>,
+    pub fib_state: FibState,
+}
+
+impl Destination {
+    pub fn routes(&self) -> &[Route] {
+        &self.routes
+    }
+
+    /// Adds a route. A protocol's replaces the one it had. The kernel can have
+    /// several with one metric, e.g. a subnet on two interfaces. Returns false
+    /// if it was there already.
+    pub fn insert(&mut self, route: Route) -> bool {
+        if self.routes.contains(&route) {
+            return false;
+        }
+        let rank = route.rank();
+        if !route.is_kernel() {
+            self.routes.retain(|existing| existing.rank() != rank);
+        }
+        let position = self
+            .routes
+            .partition_point(|existing| existing.rank() <= rank);
+        // Most prefixes have one route.
+        self.routes.reserve_exact(1);
+        self.routes.insert(position, route);
+        true
+    }
+
+    /// Removes a protocol's route. Returns its group.
+    pub fn remove_protocol(&mut self, removed: RouteProtocol) -> Option<Arc<NextHopGroup>> {
+        let position = self.routes.iter().position(
+            |route| matches!(route, Route::Protocol { protocol, .. } if *protocol == removed),
+        )?;
+        match self.routes.remove(position) {
+            Route::Protocol { group, .. } => Some(group),
+            Route::Kernel { .. } => None,
+        }
+    }
+
+    /// Removes the kernel's routes with this metric. Returns false if there
+    /// is none.
+    pub fn remove_kernel(&mut self, removed: u32) -> bool {
+        let before = self.routes.len();
+        self.routes
+            .retain(|route| !matches!(route, Route::Kernel { metric, .. } if *metric == removed));
+        self.routes.len() != before
+    }
+
+    /// Replaces the kernel's routes with those of `other`. Returns false if
+    /// they are the same.
+    pub fn replace_kernel(&mut self, other: Destination) -> bool {
+        if self.kernel_routes().eq(other.kernel_routes()) {
+            return false;
+        }
+        self.routes.retain(|route| !route.is_kernel());
+        for route in other.routes {
+            self.insert(route);
+        }
+        true
+    }
+
+    /// The kernel's routes with this metric.
+    pub fn kernel_routes_at(&self, wanted: u32) -> Vec<&Route> {
+        self.kernel_routes()
+            .filter(|route| matches!(route, Route::Kernel { metric, .. } if *metric == wanted))
+            .collect()
+    }
+
+    pub fn kernel_routes(&self) -> impl Iterator<Item = &Route> {
+        self.routes.iter().filter(|route| route.is_kernel())
+    }
+
+    /// Protocols' routes, the selected one first.
+    pub fn protocol_routes(&self) -> impl Iterator<Item = (RouteProtocol, &Arc<NextHopGroup>)> {
+        self.routes.iter().filter_map(|route| match route {
+            Route::Protocol {
+                protocol, group, ..
+            } => Some((*protocol, group)),
+            Route::Kernel { .. } => None,
+        })
+    }
+
+    /// The protocol and group of the route we install.
+    pub fn selected(&self) -> Option<(RouteProtocol, &Arc<NextHopGroup>)> {
+        self.protocol_routes().next()
+    }
+
+    /// The kernel refused our route.
+    pub fn is_refused(&self) -> bool {
+        matches!(self.fib_state, FibState::Failed(_))
+    }
+
+    /// Interfaces the kernel's routes go through.
+    pub fn interfaces(&self) -> HashSet<InterfaceIndex> {
+        self.routes
+            .iter()
+            .flat_map(|route| match route {
+                Route::Kernel { nhs, .. } => nhs.as_slice(),
+                Route::Protocol { .. } => &[],
+            })
+            .map(|next_hop| next_hop.via.ifindex())
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.routes.is_empty() && self.fib_state == FibState::NotInstalled
+    }
+}
+
+/// Every route, ours and the kernel's, by prefix.
+#[derive(Default)]
+pub struct RouteTable {
+    ipv4: PrefixMap<Ipv4Net, Destination>,
+    ipv6: PrefixMap<Ipv6Net, Destination>,
+}
+
+impl RouteTable {
+    pub fn get(&self, prefix: &IpNetwork) -> Option<&Destination> {
+        match prefix {
+            IpNetwork::V4(net) => self.ipv4.get(net),
+            IpNetwork::V6(net) => self.ipv6.get(net),
+        }
+    }
+
+    pub fn get_mut(&mut self, prefix: &IpNetwork) -> Option<&mut Destination> {
+        match prefix {
+            IpNetwork::V4(net) => self.ipv4.get_mut(net),
+            IpNetwork::V6(net) => self.ipv6.get_mut(net),
+        }
+    }
+
+    pub fn get_or_insert(&mut self, prefix: IpNetwork) -> &mut Destination {
+        match prefix {
+            IpNetwork::V4(net) => self.ipv4.get_or_insert_with(net, Destination::default),
+            IpNetwork::V6(net) => self.ipv6.get_or_insert_with(net, Destination::default),
+        }
+    }
+
+    /// Removes a prefix with nothing left in it.
+    pub fn remove_if_empty(&mut self, prefix: &IpNetwork) {
+        if !self.get(prefix).is_some_and(Destination::is_empty) {
+            return;
+        }
+        match prefix {
+            IpNetwork::V4(net) => {
+                self.ipv4.remove(net);
+            }
+            IpNetwork::V6(net) => {
+                self.ipv6.remove(net);
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (IpNetwork, &Destination)> {
+        let ipv4 = self
+            .ipv4
+            .iter()
+            .map(|(net, dest)| (IpNetwork::V4(*net), dest));
+        let ipv6 = self
+            .ipv6
+            .iter()
+            .map(|(net, dest)| (IpNetwork::V6(*net), dest));
+        ipv4.chain(ipv6)
+    }
+
+    /// Every prefix that covers `addr`, longest first.
+    pub fn covering(&self, addr: IpAddr) -> impl Iterator<Item = (IpNetwork, &Destination)> {
+        let prefixes: Vec<_> = match IpNetwork::host(addr) {
+            IpNetwork::V4(host) => {
+                let found = self.ipv4.covering(&host).into_iter();
+                found
+                    .map(|(net, dest)| (IpNetwork::V4(*net), dest))
+                    .collect()
+            }
+            IpNetwork::V6(host) => {
+                let found = self.ipv6.covering(&host).into_iter();
+                found
+                    .map(|(net, dest)| (IpNetwork::V6(*net), dest))
+                    .collect()
+            }
+        };
+        prefixes.into_iter().rev()
+    }
+
+    /// The kernel's route `addr` goes through, skipping ours: longest match,
+    /// then lowest metric.
+    pub fn kernel_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
+        self.covering(addr)
+            .find_map(|(prefix, dest)| match dest.kernel_routes().next()? {
+                Route::Kernel { metric, kind, nhs } => Some(FibRoute {
+                    prefix,
+                    metric: *metric,
+                    ours: false,
+                    kind: *kind,
+                    nhs: nhs.clone(),
+                }),
+                Route::Protocol { .. } => None,
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::krib::interface::interface_index;
+    use crate::krib::kernel::{Neighbor, Via};
+
+    fn kernel_route(metric: u32, gateway: &str) -> Route {
+        Route::Kernel {
+            metric,
+            kind: FibRouteKind::Unicast,
+            nhs: vec![FibNextHop {
+                via: Via::Gateway(Neighbor {
+                    addr: gateway.parse().unwrap(),
+                    ifindex: interface_index(1),
+                    onlink: false,
+                }),
+                weight: Weight::ONE,
+            }],
+        }
+    }
+
+    fn protocol_route(metric: u32, gateway: &str) -> Route {
+        Route::Protocol {
+            protocol: RouteProtocol::Bgp,
+            metric,
+            group: Arc::new(NextHopGroup {
+                nhs: BTreeMap::from([(NextHop::Direct(gateway.parse().unwrap()), Weight::ONE)]),
+            }),
+        }
+    }
+
+    #[test]
+    fn test_route_order() {
+        let mut dest = Destination::default();
+        // (route, whether it changed anything)
+        let inserts = [
+            (kernel_route(20, "192.0.2.1"), true),
+            (kernel_route(50, "192.0.2.2"), true),
+            (protocol_route(20, "192.0.2.3"), true),
+            (kernel_route(0, "192.0.2.4"), true),
+            (kernel_route(50, "192.0.2.2"), false),
+            (kernel_route(50, "192.0.2.5"), true),
+            (protocol_route(20, "192.0.2.6"), true),
+        ];
+        for (step, (route, changed)) in inserts.into_iter().enumerate() {
+            assert_eq!(dest.insert(route), changed, "step {}", step);
+        }
+        assert_eq!(
+            dest.routes(),
+            [
+                kernel_route(0, "192.0.2.4"),
+                protocol_route(20, "192.0.2.6"),
+                kernel_route(20, "192.0.2.1"),
+                kernel_route(50, "192.0.2.2"),
+                kernel_route(50, "192.0.2.5"),
+            ]
+        );
+
+        assert!(dest.remove_kernel(20));
+        assert!(!dest.remove_kernel(20));
+        assert!(dest.remove_protocol(RouteProtocol::Bgp).is_some());
+        assert!(dest.remove_protocol(RouteProtocol::Bgp).is_none());
+        assert_eq!(
+            dest.routes(),
+            [
+                kernel_route(0, "192.0.2.4"),
+                kernel_route(50, "192.0.2.2"),
+                kernel_route(50, "192.0.2.5"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_kernel_lookup() {
+        let mut table = RouteTable::default();
+        let routes = [
+            ("0.0.0.0/0", kernel_route(0, "192.0.2.1")),
+            ("10.0.0.0/8", kernel_route(100, "192.0.2.2")),
+            ("10.0.0.0/8", kernel_route(10, "192.0.2.3")),
+            ("10.1.0.0/16", kernel_route(0, "192.0.2.4")),
+            ("2001:db8::/32", kernel_route(0, "fe80::1")),
+            ("10.1.2.0/24", protocol_route(20, "192.0.2.5")),
+            (
+                "10.9.0.0/16",
+                Route::Kernel {
+                    metric: 0,
+                    kind: FibRouteKind::Blackhole,
+                    nhs: Vec::new(),
+                },
+            ),
+        ];
+        for (prefix, route) in routes {
+            table.get_or_insert(prefix.parse().unwrap()).insert(route);
+        }
+        let cases = [
+            ("default route", "198.51.100.1", Some("192.0.2.1")),
+            ("lowest metric", "10.2.0.1", Some("192.0.2.3")),
+            ("longest match", "10.1.0.1", Some("192.0.2.4")),
+            ("ours skipped", "10.1.2.1", Some("192.0.2.4")),
+            ("IPv6", "2001:db8::5", Some("fe80::1")),
+            ("no route", "2001:db9::5", None),
+            ("blackhole", "10.9.0.1", Some("blackhole")),
+        ];
+        for (name, addr, expected) in cases {
+            let found = table
+                .kernel_lookup(addr.parse().unwrap())
+                .map(|route| match route.kind {
+                    FibRouteKind::Blackhole => "blackhole".to_string(),
+                    _ => match route.nhs[0].via {
+                        Via::Gateway(neighbor) => neighbor.addr.to_string(),
+                        Via::Interface(_) => "interface".to_string(),
+                    },
+                });
+            assert_eq!(found.as_deref(), expected, "{}", name);
+        }
+    }
+}

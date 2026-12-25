@@ -17,7 +17,7 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     add_route_request, remove_route_request, route, AddIpRouteRequest, AddRouteRequest, BgpState,
-    Hops, ListRoutesRequest, Origin, RemoveRouteRequest, RibType, Route, SessionConfig,
+    ListRoutesRequest, Origin, RemoveRouteRequest, RibType, Route, SessionConfig,
 };
 use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
@@ -1177,7 +1177,7 @@ async fn test_gtsm_matching_both_peers() {
 }
 
 // Rejection path: server1 sets ttl_min=255 (IP_MINTTL=255), server2 sends
-// with TTL 1 (hops direct). Over loopback the kernel does not decrement TTL, so
+// with TTL 1 (multihop false). Over loopback the kernel does not decrement TTL, so
 // server1 receives packets with TTL 1 < 255 and drops them. The session never
 // establishes.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1202,7 +1202,7 @@ async fn test_gtsm_rejects_low_ttl() {
         .add_peer_with_config(
             &server1,
             SessionConfig {
-                hops: Some(Hops::Direct as i32),
+                multihop: Some(false),
                 ..Default::default()
             },
         )

@@ -25,7 +25,7 @@ use crate::bgp::wire::msg_update::{
 };
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
-    AddPathSend, AfiSafiConfig, Hops, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerAddr,
+    AddPathSend, AfiSafiConfig, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerAddr,
     PeerConfig, RpkiCacheConfig, TransportType,
 };
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
@@ -380,12 +380,7 @@ fn proto_to_peer_config(proto: Option<ProtoSessionConfig>) -> Result<PeerConfig,
             .tunnel_encap_accept
             .unwrap_or(defaults.tunnel_encap_accept),
         tunnel_encap_send: cfg.tunnel_encap_send.unwrap_or(defaults.tunnel_encap_send),
-        hops: match cfg.hops.map(proto::Hops::try_from) {
-            None => defaults.hops,
-            Some(Ok(proto::Hops::Direct)) => Some(Hops::Direct),
-            Some(Ok(proto::Hops::Multiple)) => Some(Hops::Multiple),
-            Some(Err(_)) => return Err(format!("invalid hops: {:?}", cfg.hops)),
-        },
+        multihop: cfg.multihop.or(defaults.multihop),
         afi_safis: proto_to_afi_safis(&cfg.afi_safis)?,
         admin_down: defaults.admin_down,
     })
@@ -518,10 +513,7 @@ fn peer_config_to_proto(config: &PeerConfig) -> ProtoSessionConfig {
         extended_next_hop: Some(config.extended_next_hop),
         tunnel_encap_accept: Some(config.tunnel_encap_accept),
         tunnel_encap_send: Some(config.tunnel_encap_send),
-        hops: config.hops.map(|hops| match hops {
-            Hops::Direct => proto::Hops::Direct as i32,
-            Hops::Multiple => proto::Hops::Multiple as i32,
-        }),
+        multihop: config.multihop,
         interface: config.interface().map(String::from),
         afi_safis: config
             .afi_safis
@@ -1392,31 +1384,15 @@ mod tests {
     }
 
     #[test]
-    fn test_hops_to_and_from_proto() {
-        // (proto, config, or None for an error)
-        let cases = [
-            (None, Some(None)),
-            (Some(proto::Hops::Direct as i32), Some(Some(Hops::Direct))),
-            (
-                Some(proto::Hops::Multiple as i32),
-                Some(Some(Hops::Multiple)),
-            ),
-            (Some(9), None),
-        ];
-        for (input, expected) in cases {
+    fn test_multihop_to_and_from_proto() {
+        for multihop in [None, Some(false), Some(true)] {
             let config = proto_to_peer_config(Some(SessionConfig {
-                hops: input,
+                multihop,
                 ..Default::default()
-            }));
-            assert_eq!(
-                config.as_ref().ok().map(|config| config.hops),
-                expected,
-                "{:?}",
-                input
-            );
-            if let Ok(config) = config {
-                assert_eq!(peer_config_to_proto(&config).hops, input);
-            }
+            }))
+            .unwrap();
+            assert_eq!(config.multihop, multihop);
+            assert_eq!(peer_config_to_proto(&config).multihop, multihop);
         }
     }
 

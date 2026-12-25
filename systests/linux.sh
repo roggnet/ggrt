@@ -345,11 +345,11 @@ CONF
 }
 
 # NS1 and NS2 peer over eBGP through a router in NS3, two hops apart.
-# Unset, `hops` is direct for eBGP: we send with TTL 1, the router drops
-# it, and the session stays down. With `hops multiple` it comes up.
-test_hops() {
-    local hops=$1 established=$2
-    echo "=== eBGP two hops away, hops '$hops' ==="
+# Unset, `multihop` is false for eBGP: we send with TTL 1, the router drops
+# it, and the session stays down. With `multihop true` it comes up.
+test_multihop() {
+    local multihop=$1 established=$2
+    echo "=== eBGP two hops away, multihop '$multihop' ==="
     local p1_grpc=unix:$TMPDIR/peer1.sock
     mkdir -p "$TMPDIR"
 
@@ -377,8 +377,8 @@ test_hops() {
     ip netns exec "$NS1" ip route add 10.201.2.0/24 via 10.201.1.254
     ip netns exec "$NS2" ip route add 10.201.1.0/24 via 10.201.2.254
 
-    local hops_line=
-    [ -n "$hops" ] && hops_line="hops $hops"
+    local multihop_line=
+    [ -n "$multihop" ] && multihop_line="multihop $multihop"
     cat > "$TMPDIR/peer1.conf" <<CONF
 service bgp {
   asn 65001
@@ -388,7 +388,7 @@ service bgp {
     addr 10.201.2.2
     remote-as 65002
     port 13179
-    $hops_line
+    $multihop_line
   }
 }
 CONF
@@ -402,7 +402,7 @@ service bgp {
     addr 10.201.1.1
     remote-as 65001
     port 13179
-    $hops_line
+    $multihop_line
   }
 }
 CONF
@@ -645,6 +645,106 @@ CONF
     cleanup
 }
 
+# NS1 sends NS2 an iBGP route whose next hop 10.255.0.1 is not on their
+# link. NS2's krib installs it only once a route other than the default
+# reaches the next hop, through that route's gateway, and follows the route
+# as it changes. Then the route to the next hop comes from BGP itself.
+test_krib_recursive_next_hop() {
+    echo "=== krib resolves an iBGP next hop ==="
+    local p1_grpc=unix:$TMPDIR/peer1.sock
+    mkdir -p "$TMPDIR"
+
+    ip netns add "$NS1"
+    ip netns add "$NS2"
+    ip link add "$VETH1" type veth peer name "$VETH2"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$VETH2" netns "$NS2"
+    ip netns exec "$NS1" ip addr add 10.200.0.1/24 dev "$VETH1"
+    ip netns exec "$NS2" ip addr add 10.200.0.2/24 dev "$VETH2"
+    for ns in "$NS1" "$NS2"; do
+        ip netns exec "$ns" ip link set lo up
+    done
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS2" ip link set "$VETH2" up
+    ip netns exec "$NS2" ip route add default via 10.200.0.1
+
+    cat > "$TMPDIR/peer1.conf" <<CONF
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 0.0.0.0:13179
+  originate 10.99.0.0/24 nexthop 10.255.0.1
+  peer peer2 {
+    addr 10.200.0.2
+    remote-as 65001
+    port 13179
+  }
+}
+CONF
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service krib {}
+
+service bgp {
+  asn 65001
+  router-id 2.2.2.2
+  listen-addr 0.0.0.0:13179
+  peer peer1 {
+    addr 10.200.0.1
+    remote-as 65001
+    port 13179
+  }
+}
+CONF
+
+    ip netns exec "$NS2" "$RTD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+
+    local ours="ip netns exec $NS2 ip route show proto 210"
+    local via="$ours | grep -qE '^10\\.99\\.0\\.0/24 via"
+    poll_until "session did not establish" 30 \
+        "ip netns exec $NS1 $GGSH --bgp-addr $p1_grpc show bgp summary | grep -q Established"
+    poll_until "route not received" 15 \
+        "ip netns exec $NS2 $GGSH --bgp-addr unix:$TMPDIR/peer2.sock show bgp routes | grep -q 10.99.0.0/24"
+    poll_while "installed through the default route" 5 "! $ours | grep -q 10.99.0.0/24"
+    echo "  not installed through the default route"
+
+    ip netns exec "$NS2" ip route add 10.255.0.0/16 via 10.200.0.3
+    poll_until "route not installed via 10.200.0.3" 15 "$via 10\\.200\\.0\\.3 dev $VETH2 '"
+    echo "  installed via the IGP route's gateway"
+
+    ip netns exec "$NS2" ip route add 10.255.0.1/32 via 10.200.0.4
+    poll_until "route did not move to 10.200.0.4" 15 "$via 10\\.200\\.0\\.4 dev $VETH2 '"
+    echo "  follows a more specific IGP route"
+
+    ip netns exec "$NS2" ip route del 10.255.0.1/32
+    ip netns exec "$NS2" ip route del 10.255.0.0/16
+    poll_until "route not deleted" 15 "! $ours | grep -q 10.99.0.0/24"
+    echo "  deleted when its next hop is gone"
+
+    ggsh_configure "$NS1" "$p1_grpc" "originate 10.255.0.0/16 nexthop 10.200.0.5"
+    poll_until "route not installed through a BGP route" 15 "$via 10\\.200\\.0\\.5 dev $VETH2 '"
+    echo "  installed through a BGP route"
+
+    # The same subnet on a second interface, without carrier.
+    ip netns exec "$NS2" ip link add nocarrier0 type veth peer name nocarrier1
+    ip netns exec "$NS2" ip addr add 10.200.0.6/24 dev nocarrier0
+    ip netns exec "$NS2" ip link set nocarrier0 up
+    # Not grep -q: it stops reading early, which fails `ip` with pipefail.
+    poll_while "lost to an interface without carrier" 5 \
+        "${via/-qE/-E} 10\\.200\\.0\\.5 dev $VETH2 ' >/dev/null"
+    echo "  stays with its subnet on a second interface"
+
+    ip netns exec "$NS2" ip route add 10.255.0.1/32 via 198.51.100.1 dev "$VETH2" onlink
+    poll_until "route not installed via an onlink gateway" 15 \
+        "$via 198\\.51\\.100\\.1 dev $VETH2 .*onlink'"
+    echo "  installed via an onlink gateway"
+
+    cleanup
+}
+
 test_link_local_peering
 test_link_local_other_link
 test_local_next_hop "IPv6 route over IPv4 session" 0.0.0.0:13179 \
@@ -653,12 +753,13 @@ test_local_next_hop "IPv4 route over IPv6 session" "[::]:13179" \
     2001:db8:200::1 2001:db8:200::2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
 test_local_next_hop "IPv4 peers on a dual-stack listener" "[::]:13179" \
     ::ffff:10.200.0.1 ::ffff:10.200.0.2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
-test_hops "" no
-test_hops multiple yes
+test_multihop "" no
+test_multihop true yes
 test_krib_install "$RTD" 20 ""
 test_krib_install "$BGPD" 30 "
   metric 30
 "
 test_krib_link_local_next_hop
+test_krib_recursive_next_hop
 
 echo "All Linux system tests passed"

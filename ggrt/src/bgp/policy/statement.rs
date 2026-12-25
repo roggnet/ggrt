@@ -1165,6 +1165,7 @@ mod tests {
     use crate::bgp::policy::test_helpers::{create_path, test_prefix};
     use crate::bgp::policy::Policy;
     use crate::bgp::table::RouteSource;
+    use crate::bgp::test_helpers::ebgp_source;
     use crate::bgp::wire::bgpls_nlri::{
         LsDescriptors, LsNlri, LsNlriBody, LsNlriType, NodeDescriptor,
     };
@@ -1219,10 +1220,7 @@ mod tests {
     #[test]
     fn test_statement_no_conditions() {
         let statement = Statement::new().then(Action::SetLocalPref(100)).accept();
-        let mut path = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         // Overwrites a LOCAL_PREF the route already has
         path.update_attrs(|attrs| attrs.local_pref = Some(50));
         assert_eq!(
@@ -1243,10 +1241,7 @@ mod tests {
             .when(Condition::Prefix(prefix))
             .then(Action::SetLocalPref(200))
             .accept();
-        let mut path = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
 
         assert_eq!(
             statement.apply(&prefix_key(prefix), &mut path),
@@ -1275,20 +1270,14 @@ mod tests {
             .then(Action::SetLocalPref(200))
             .accept();
 
-        let mut path1 = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path1 = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         assert_eq!(
             statement.apply(&prefix_key(prefix), &mut path1),
             PolicyResult::Accept
         );
         assert_eq!(path1.local_pref(), Some(200));
 
-        let mut path2 = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(2),
-            bgp_id: std::net::Ipv4Addr::new(2, 2, 2, 2),
-        });
+        let mut path2 = create_path(ebgp_source(test_ip(2), Ipv4Addr::new(2, 2, 2, 2)));
         assert_eq!(
             statement.apply(&prefix_key(prefix), &mut path2),
             PolicyResult::Continue
@@ -1301,10 +1290,7 @@ mod tests {
         let statement = Statement::new()
             .then(Action::SetLocalPref(200))
             .then(Action::SetMed(None));
-        let mut path = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         path.update_attrs(|attrs| attrs.med = Some(100));
         assert_eq!(
             statement.apply(&test_prefix_key(), &mut path),
@@ -1319,10 +1305,7 @@ mod tests {
         let policy = Policy::new("test".to_string())
             .with(Statement::new().then(Action::SetLocalPref(200)))
             .with(Statement::new().reject());
-        let mut path = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         assert!(!policy.accept(&test_prefix_key(), &mut path));
         assert_eq!(path.local_pref(), Some(200));
 
@@ -1337,10 +1320,7 @@ mod tests {
     #[test]
     fn test_statement_reject() {
         let statement = Statement::new().reject();
-        let mut path = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         assert_eq!(
             statement.apply(&test_prefix_key(), &mut path),
             PolicyResult::Reject
@@ -1350,20 +1330,14 @@ mod tests {
     #[test]
     fn test_policy_accept_all() {
         let policy = Policy::new("test".to_string()).with(Statement::new().accept());
-        let mut path = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         assert!(policy.accept(&test_prefix_key(), &mut path));
     }
 
     #[test]
     fn test_policy_empty_rejects() {
         let policy = Policy::new("test".to_string());
-        let mut path = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         assert!(!policy.accept(&test_prefix_key(), &mut path));
     }
 
@@ -1383,17 +1357,11 @@ mod tests {
             )
             .with(Statement::new().then(Action::SetLocalPref(100)).accept());
 
-        let mut path1 = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path1 = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         assert!(policy.accept(&prefix_key(prefix), &mut path1));
         assert_eq!(path1.local_pref(), Some(200));
 
-        let mut path2 = create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-        });
+        let mut path2 = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         assert!(policy.accept(&prefix_key(other_prefix), &mut path2));
         assert_eq!(path2.local_pref(), Some(100));
     }
@@ -1776,10 +1744,7 @@ mod tests {
     }
 
     fn ebgp_path() -> Path {
-        create_path(RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: Ipv4Addr::new(1, 1, 1, 1),
-        })
+        create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)))
     }
 
     fn ip_in_ip(last: u8) -> Tunnel {

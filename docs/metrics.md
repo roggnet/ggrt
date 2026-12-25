@@ -109,10 +109,11 @@ Sampled on the server timer every 60 seconds.
 | `KribRoutesInstalled` | Routes we have in the kernel, with `service krib` | Count | |
 | `KribInstallFailuresTotal` | Cumulative failed route installs, with `service krib` | Count | Reason |
 
-`KribInstallFailuresTotal` `Reason` values: `Unreachable` (the gateway is
-not on a connected subnet), `Permission`, `Unsupported` (the OS can't
-install routes) and `Io` (any other kernel error), lowercase as Prometheus
-label values.
+`KribInstallFailuresTotal` `Reason` values: `Unreachable` (the kernel
+can't reach the gateway, e.g. its interface just went down), `Permission`,
+`Unsupported` (the OS can't install routes) and `Io` (any other kernel
+error), lowercase as Prometheus label values. A route whose next hop can't
+be resolved isn't tried, so it doesn't count.
 
 `MessageType` values: `Open`, `Keepalive`, `Update`, `Notification`,
 `RouteRefresh` (lowercase `open`, `keepalive`, ... as Prometheus label values).

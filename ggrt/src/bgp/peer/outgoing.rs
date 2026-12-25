@@ -944,6 +944,7 @@ mod tests {
     use crate::bgp::policy::Statement;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::{PathAttrs, Rib, RouteKey, RoutePath, RouteSource};
+    use crate::bgp::test_helpers::{ebgp_source, ibgp_source};
     use crate::bgp::wire::ext_community::{
         from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
     };
@@ -1097,10 +1098,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001, 65002],
                 }],
-                path_source: RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65000,
                 peer_asn: 65001,
                 rs_client: false,
@@ -1112,11 +1110,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65003],
                 }],
-                path_source: RouteSource::Ibgp {
-                    peer_ip: test_ip(2),
-                    bgp_id: test_bgp_id(2),
-                    rr_client: false,
-                },
+                path_source: ibgp_source(test_ip(2), test_bgp_id(2)),
                 local_asn: 65000,
                 peer_asn: 65000,
                 rs_client: false,
@@ -1128,10 +1122,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001, 65002],
                 }],
-                path_source: RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65000,
                 peer_asn: 65003,
                 rs_client: true,
@@ -1227,10 +1218,7 @@ mod tests {
     fn test_as_set_preservation_ebgp() {
         // Route with AS_SET should be preserved when exporting to eBGP
         let path_with_as_set = make_path(
-            RouteSource::Ebgp {
-                peer_ip: test_ip(1),
-                bgp_id: test_bgp_id(1),
-            },
+            ebgp_source(test_ip(1), test_bgp_id(1)),
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
@@ -1258,10 +1246,7 @@ mod tests {
     fn test_as_set_first_segment_ebgp() {
         // Route starting with AS_SET should create new AS_SEQUENCE for local ASN
         let path_starting_with_as_set = make_path(
-            RouteSource::Ebgp {
-                peer_ip: test_ip(1),
-                bgp_id: test_bgp_id(1),
-            },
+            ebgp_source(test_ip(1), test_bgp_id(1)),
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
@@ -1291,10 +1276,7 @@ mod tests {
     fn test_as_set_preservation_ibgp() {
         // Route with AS_SET should be preserved unchanged when exporting to iBGP
         let path_with_as_set = make_path(
-            RouteSource::Ebgp {
-                peer_ip: test_ip(1),
-                bgp_id: test_bgp_id(1),
-            },
+            ebgp_source(test_ip(1), test_bgp_id(1)),
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
@@ -1410,11 +1392,7 @@ mod tests {
             TestCase {
                 name: "iBGP: learned route -> preserve NH",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 2, 1)),
-                path_source: RouteSource::Ibgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                    rr_client: false,
-                },
+                path_source: ibgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65000,
                 peer_asn: 65000,
                 rs_client: false,
@@ -1444,10 +1422,7 @@ mod tests {
             TestCase {
                 name: "eBGP: learned route -> rewrite to local",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1)),
-                path_source: RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65000,
                 peer_asn: 65001,
                 rs_client: false,
@@ -1457,10 +1432,7 @@ mod tests {
             TestCase {
                 name: "RS client: preserve original NH",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1)),
-                path_source: RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65000,
                 peer_asn: 65001,
                 rs_client: true,
@@ -1470,10 +1442,7 @@ mod tests {
             TestCase {
                 name: "iBGP + next_hop_self: learned route -> rewrite to local",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 9, 1)),
-                path_source: RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65000,
                 peer_asn: 65000,
                 rs_client: false,
@@ -1487,6 +1456,7 @@ mod tests {
                     peer_ip: test_ip(1),
                     bgp_id: test_bgp_id(1),
                     rr_client: true,
+                    multihop: true,
                 },
                 local_asn: 65000,
                 peer_asn: 65000,
@@ -1558,10 +1528,7 @@ mod tests {
             },
             TestCase {
                 name: "next_hop_self: eBGP-learned -> local",
-                path_source: RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
                 peer_asn: 65000,
                 next_hop_self: true,
                 expected: local,
@@ -1572,6 +1539,7 @@ mod tests {
                     peer_ip: test_ip(1),
                     bgp_id: test_bgp_id(1),
                     rr_client: true,
+                    multihop: true,
                 },
                 peer_asn: 65000,
                 next_hop_self: true,
@@ -1595,15 +1563,8 @@ mod tests {
 
     #[test]
     fn test_build_export_next_hop_cross_family() {
-        let ebgp_learned = RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: test_bgp_id(1),
-        };
-        let ibgp_learned = RouteSource::Ibgp {
-            peer_ip: test_ip(1),
-            bgp_id: test_bgp_id(1),
-            rr_client: false,
-        };
+        let ebgp_learned = ebgp_source(test_ip(1), test_bgp_id(1));
+        let ibgp_learned = ibgp_source(test_ip(1), test_bgp_id(1));
         let v4_nh = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
         let v6_nh = NextHopAddr::Ipv6("2001:db8::9".parse().unwrap());
         let local_v6 = NextHopAddr::Ipv6("2001:db8::1".parse().unwrap());
@@ -1810,10 +1771,7 @@ mod tests {
 
     #[test]
     fn test_build_export_next_hop_interface_addr() {
-        let ebgp_learned = RouteSource::Ebgp {
-            peer_ip: test_ip(1),
-            bgp_id: test_bgp_id(1),
-        };
+        let ebgp_learned = ebgp_source(test_ip(1), test_bgp_id(1));
         let path_v4_nh = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
         let path_v6_nh = NextHopAddr::Ipv6("2001:db8::9".parse().unwrap());
         let session_v4 = Ipv4Addr::new(1, 1, 1, 1);
@@ -2090,11 +2048,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001],
                 }],
-                source: RouteSource::Ibgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                    rr_client: false,
-                },
+                source: ibgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65001,
                 peer_asn: 65001,
                 rs_client: false,
@@ -2106,11 +2060,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65001],
                 }],
-                source: RouteSource::Ibgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                    rr_client: false,
-                },
+                source: ibgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65001,
                 peer_asn: 65002,
                 rs_client: false,
@@ -2123,11 +2073,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65000],
                 }],
-                source: RouteSource::Ibgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                    rr_client: false,
-                },
+                source: ibgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65001,
                 peer_asn: 65001,
                 rs_client: false,
@@ -2139,11 +2085,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65000],
                 }],
-                source: RouteSource::Ibgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                    rr_client: false,
-                },
+                source: ibgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65001,
                 peer_asn: 65002,
                 rs_client: false,
@@ -2156,11 +2098,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSet,
                     asn_list: vec![65001, 65003],
                 }],
-                source: RouteSource::Ibgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                    rr_client: false,
-                },
+                source: ibgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65001,
                 peer_asn: 65002,
                 rs_client: false,
@@ -2172,11 +2110,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSet,
                     asn_list: vec![65001, 65003],
                 }],
-                source: RouteSource::Ibgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                    rr_client: false,
-                },
+                source: ibgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65001,
                 peer_asn: 65001,
                 rs_client: false,
@@ -2189,10 +2123,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsSequence,
                     asn_list: vec![65000],
                 }],
-                source: RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                source: ebgp_source(test_ip(1), test_bgp_id(1)),
                 local_asn: 65001,
                 peer_asn: 65002,
                 rs_client: true,
@@ -2259,10 +2190,7 @@ mod tests {
         }
 
         let path = make_path(
-            RouteSource::Ebgp {
-                peer_ip: test_ip(2),
-                bgp_id: test_bgp_id(2),
-            },
+            ebgp_source(test_ip(2), test_bgp_id(2)),
             as_path,
             NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
         );
@@ -2581,10 +2509,7 @@ mod tests {
 
         for test_case in test_cases {
             let mut path = make_path(
-                RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![],
                 NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
             );
@@ -2630,10 +2555,7 @@ mod tests {
         ];
         for (name, local_asn, peer_asn, rs_client, tunnel_encap_send) in cases {
             let mut path = make_path(
-                RouteSource::Ebgp {
-                    peer_ip: test_ip(1),
-                    bgp_id: test_bgp_id(1),
-                },
+                ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![],
                 NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
             );
@@ -2666,11 +2588,7 @@ mod tests {
 
         // Sets ORIGINATOR_ID from source when not present
         let mut path = make_path(
-            RouteSource::Ibgp {
-                peer_ip: test_ip(1),
-                bgp_id: peer_bgp_id,
-                rr_client: false,
-            },
+            ibgp_source(test_ip(1), peer_bgp_id),
             vec![],
             NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
         );
@@ -2737,19 +2655,13 @@ mod tests {
         // path1 (best, bgp_id 1.1.1.1): rejected by policy (sourced from test_ip(2))
         // path2 (second-best, bgp_id 1.1.1.2): accepted
         let path1 = make_path(
-            RouteSource::Ebgp {
-                peer_ip: test_ip(2),
-                bgp_id: test_bgp_id(1),
-            },
+            ebgp_source(test_ip(2), test_bgp_id(1)),
             vec![as_seq(vec![65001])],
             nh1,
         );
 
         let path2 = make_path(
-            RouteSource::Ebgp {
-                peer_ip: test_ip(3),
-                bgp_id: test_bgp_id(2),
-            },
+            ebgp_source(test_ip(3), test_bgp_id(2)),
             vec![as_seq(vec![65002])],
             nh2,
         );

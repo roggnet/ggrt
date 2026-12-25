@@ -122,12 +122,13 @@ impl<K: Prefix + Eq + Hash, V> PrefixMap<K, V> {
         self.trie.subtree(key).into_iter().map(|(k, _)| k).collect()
     }
 
-    /// All keys whose prefix contains (is a supernet of, or equal to) `key`.
-    pub fn covering(&self, key: &K) -> Vec<&K> {
+    /// All entries whose prefix contains (is a supernet of, or equal to)
+    /// `key`, shortest first.
+    pub fn covering(&self, key: &K) -> Vec<(&K, &V)> {
         self.trie
             .covering(key)
             .into_iter()
-            .map(|(k, _)| k)
+            .filter_map(|(k, _)| self.map.get_key_value(k))
             .collect()
     }
 }
@@ -200,9 +201,11 @@ mod tests {
         let subtree = table.subtree(&ipv4net(10, 0, 0, 0, 8));
         assert_eq!(subtree.len(), 3);
 
-        // Covering: all supernets of /24
+        // Covering: all supernets of /24, shortest first
         let covering = table.covering(&ipv4net(10, 1, 2, 0, 24));
-        assert_eq!(covering.len(), 3);
+        let values: Vec<i32> = covering.iter().map(|(_, value)| **value).collect();
+        assert_eq!(values, vec![8, 16, 24]);
+        assert!(table.covering(&ipv4net(11, 0, 0, 0, 24)).is_empty());
 
         // Subtree after remove stays in sync
         table.remove(&ipv4net(10, 1, 0, 0, 16));

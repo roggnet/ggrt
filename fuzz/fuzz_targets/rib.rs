@@ -112,12 +112,14 @@ fn source(peer: u8) -> RouteSource {
         RouteSource::Ebgp {
             peer_ip: peer_ip(peer),
             bgp_id,
+            multihop: false,
         }
     } else {
         RouteSource::Ibgp {
             peer_ip: peer_ip(peer),
             bgp_id,
             rr_client: false,
+            multihop: true,
         }
     }
 }

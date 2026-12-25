@@ -21,8 +21,8 @@ use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath
 use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, PeerConfig};
-use crate::krib::{KribChange, ProtocolNextHop, ProtocolRoute, RouteProtocol, WeightedNextHop};
-use std::collections::HashMap;
+use crate::krib::{InterfaceIndex, KribChange, NextHop, ProtocolRoute, RouteProtocol, Weight};
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -56,7 +56,7 @@ impl BgpServer {
     }
 
     /// Kernel index of the interface a peer's last session ran on.
-    fn session_interface(&self, peer_ip: IpAddr) -> Option<u32> {
+    fn session_interface(&self, peer_ip: IpAddr) -> Option<InterfaceIndex> {
         self.peers
             .get(&peer_ip)
             .and_then(|peer| peer.conn.interface_index)
@@ -286,49 +286,57 @@ fn local_next_hops(
     }
 }
 
+/// A path's next hop. From a multihop peer, the global one if there is one:
+/// a link-local address works only on the peer's own link. Else the
+/// link-local one if we know its `interface`, then the global one.
+fn protocol_next_hop(path: &Path, interface: Option<InterfaceIndex>) -> Option<NextHop> {
+    let (global, link_local) = match *path.next_hop() {
+        NextHopAddr::Ipv4(addr) => (Some(IpAddr::V4(addr)), None),
+        NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => (None, Some(addr)),
+        NextHopAddr::Ipv6(addr) => (Some(IpAddr::V6(addr)), None),
+        NextHopAddr::Ipv6WithLinkLocal(global, link_local) => {
+            let global = Some(IpAddr::V6(global)).filter(|addr| !addr.is_unspecified());
+            (global, Some(link_local))
+        }
+    };
+    let link_local = link_local
+        .zip(interface)
+        .map(|(addr, interface)| NextHop::LinkLocal(addr, interface));
+    if path.source().is_multihop() {
+        global.map(NextHop::Recursive).or(link_local)
+    } else {
+        link_local.or(global.map(NextHop::Direct))
+    }
+}
+
 /// The krib change for a prefix's best path in BGP's Loc-RIB. No best path,
-/// or a locally originated one, is a remove. Keys other than prefixes are
-/// skipped. A link-local next hop goes through `interface`, the source
-/// session's. Without one we use the global next hop, or remove the route
-/// if there is none.
+/// a locally originated one, or one without a usable next hop is a remove.
+/// Keys other than prefixes are skipped. `interface` is the source session's.
 fn krib_change(
     key: &RouteKey,
     best: Option<&Arc<Path>>,
-    interface: Option<u32>,
+    interface: Option<InterfaceIndex>,
 ) -> Option<KribChange> {
     let RouteKey::Prefix(prefix) = *key else {
         return None;
     };
-    let Some(path) = best.filter(|path| !path.source().is_local()) else {
-        return Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
-    };
-    let link_local = |link_local: Ipv6Addr, global: Option<Ipv6Addr>| match (interface, global) {
-        (Some(interface), _) => Some(ProtocolNextHop::LinkLocal(link_local, interface)),
-        (None, Some(global)) => Some(ProtocolNextHop::Global(IpAddr::V6(global))),
-        (None, None) => None,
-    };
-    let next_hop = match *path.next_hop() {
-        NextHopAddr::Ipv4(addr) => Some(ProtocolNextHop::Global(IpAddr::V4(addr))),
-        NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => link_local(addr, None),
-        NextHopAddr::Ipv6(addr) => Some(ProtocolNextHop::Global(IpAddr::V6(addr))),
-        NextHopAddr::Ipv6WithLinkLocal(global, addr) => {
-            link_local(addr, Some(global).filter(|global| !global.is_unspecified()))
-        }
-    };
+    let next_hop = best
+        .filter(|path| !path.source().is_local())
+        .and_then(|path| protocol_next_hop(path, interface));
     let Some(next_hop) = next_hop else {
         return Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
     };
     Some(KribChange::Set(ProtocolRoute {
         protocol: RouteProtocol::Bgp,
         prefix,
-        next_hops: vec![WeightedNextHop::new(next_hop)],
+        nhs: BTreeMap::from([(next_hop, Weight::ONE)]),
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::table::PathAttrs;
+    use crate::bgp::table::{PathAttrs, RouteSource};
     use crate::bgp::test_helpers::create_test_path_with;
     use crate::net::IpNetwork;
 
@@ -337,20 +345,27 @@ mod tests {
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
-        let eth1 = || Some(3);
-        let on_eth1 = ProtocolNextHop::LinkLocal(link_local, 3);
-        let path = |next_hop| {
-            Some(create_test_path_with(
-                "192.0.2.9".parse().unwrap(),
-                Ipv4Addr::new(192, 0, 2, 9),
-                |path| path.update_attrs(|attrs| attrs.next_hop = next_hop),
-            ))
+        let eth1 = || InterfaceIndex::new(3);
+        let on_eth1 = NextHop::LinkLocal(link_local, InterfaceIndex::new(3).unwrap());
+        let path = |next_hop, multihop| {
+            let peer_ip = "192.0.2.9".parse().unwrap();
+            let bgp_id = Ipv4Addr::new(192, 0, 2, 9);
+            Some(create_test_path_with(peer_ip, bgp_id, |path| {
+                path.update_attrs(|attrs| {
+                    attrs.next_hop = next_hop;
+                    attrs.source = RouteSource::Ebgp {
+                        peer_ip,
+                        bgp_id,
+                        multihop,
+                    };
+                })
+            }))
         };
         let set = |next_hop| {
             Some(KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
                 prefix,
-                next_hops: vec![WeightedNextHop::new(next_hop)],
+                nhs: BTreeMap::from([(next_hop, Weight::ONE)]),
             }))
         };
         let remove = Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
@@ -358,62 +373,96 @@ mod tests {
             Ipv4Addr::new(192, 0, 2, 1),
         ))));
 
+        // (name, best path, interface, change)
         let cases = vec![
             ("no best path", None, None, remove.clone()),
             ("local", Some(local), None, remove.clone()),
             (
                 "ipv4",
-                path(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1))),
+                path(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)), false),
                 None,
-                set(ProtocolNextHop::Global("192.0.2.1".parse().unwrap())),
+                set(NextHop::Direct("192.0.2.1".parse().unwrap())),
             ),
             (
                 "ipv6",
-                path(NextHopAddr::Ipv6(global)),
+                path(NextHopAddr::Ipv6(global), false),
                 eth1(),
-                set(ProtocolNextHop::Global(IpAddr::V6(global))),
+                set(NextHop::Direct(IpAddr::V6(global))),
             ),
             (
                 "link-local on the session's interface",
-                path(NextHopAddr::Ipv6WithLinkLocal(global, link_local)),
+                path(NextHopAddr::Ipv6WithLinkLocal(global, link_local), false),
                 eth1(),
-                set(on_eth1.clone()),
+                set(on_eth1),
             ),
             (
                 "link-local without an interface uses the global",
-                path(NextHopAddr::Ipv6WithLinkLocal(global, link_local)),
+                path(NextHopAddr::Ipv6WithLinkLocal(global, link_local), false),
                 None,
-                set(ProtocolNextHop::Global(IpAddr::V6(global))),
+                set(NextHop::Direct(IpAddr::V6(global))),
             ),
             (
                 "link-local with an unspecified global",
-                path(NextHopAddr::Ipv6WithLinkLocal(
-                    Ipv6Addr::UNSPECIFIED,
-                    link_local,
-                )),
+                path(
+                    NextHopAddr::Ipv6WithLinkLocal(Ipv6Addr::UNSPECIFIED, link_local),
+                    false,
+                ),
                 eth1(),
-                set(on_eth1.clone()),
+                set(on_eth1),
             ),
             (
                 "link-local and unspecified global without an interface",
-                path(NextHopAddr::Ipv6WithLinkLocal(
-                    Ipv6Addr::UNSPECIFIED,
-                    link_local,
-                )),
+                path(
+                    NextHopAddr::Ipv6WithLinkLocal(Ipv6Addr::UNSPECIFIED, link_local),
+                    false,
+                ),
                 None,
                 remove.clone(),
             ),
             (
                 "only link-local",
-                path(NextHopAddr::Ipv6(link_local)),
+                path(NextHopAddr::Ipv6(link_local), false),
                 eth1(),
-                set(on_eth1.clone()),
+                set(on_eth1),
             ),
             (
                 "only link-local without an interface",
-                path(NextHopAddr::Ipv6(link_local)),
+                path(NextHopAddr::Ipv6(link_local), false),
                 None,
                 remove,
+            ),
+            (
+                "ipv4 from a multihop peer",
+                path(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)), true),
+                None,
+                set(NextHop::Recursive("192.0.2.1".parse().unwrap())),
+            ),
+            (
+                "ipv6 from a multihop peer",
+                path(NextHopAddr::Ipv6(global), true),
+                eth1(),
+                set(NextHop::Recursive(IpAddr::V6(global))),
+            ),
+            (
+                "global and link-local from a multihop peer",
+                path(NextHopAddr::Ipv6WithLinkLocal(global, link_local), true),
+                eth1(),
+                set(NextHop::Recursive(IpAddr::V6(global))),
+            ),
+            (
+                "only link-local from a multihop peer",
+                path(NextHopAddr::Ipv6(link_local), true),
+                eth1(),
+                set(on_eth1),
+            ),
+            (
+                "link-local with an unspecified global from a multihop peer",
+                path(
+                    NextHopAddr::Ipv6WithLinkLocal(Ipv6Addr::UNSPECIFIED, link_local),
+                    true,
+                ),
+                eth1(),
+                set(on_eth1),
             ),
         ];
         for (name, best, interface, expected) in cases {

@@ -17,6 +17,8 @@ pub mod route_generator;
 pub mod sender;
 
 #[cfg(test)]
+mod krib_test;
+#[cfg(test)]
 mod load_test;
 #[cfg(test)]
 mod memory_test;
@@ -299,7 +301,11 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
         IpAddr::V4(v4) => v4,
         IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
     };
-    let source = RouteSource::Ebgp { peer_ip, bgp_id };
+    let source = RouteSource::Ebgp {
+        peer_ip,
+        bgp_id,
+        multihop: false,
+    };
 
     // Convert communities
     let communities: Vec<u32> = proto_path.communities.clone();

@@ -15,7 +15,6 @@
 //! krib: the kernel's interfaces, routes from every protocol, selection
 //! between them, and route installs in the kernel.
 
-mod fib;
 mod interface;
 mod kernel;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
@@ -25,24 +24,32 @@ mod kernel_linux;
 mod kernel_memory;
 #[cfg(target_os = "linux")]
 mod netlink;
+mod resolve;
 mod rib;
+mod table_nh;
+mod table_route;
 mod task;
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
 
 use tokio::sync::{mpsc, oneshot};
 
-pub use interface::{InterfaceInfo, InterfaceName};
-pub use kernel::{FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent};
+pub use interface::{InterfaceIndex, InterfaceInfo, InterfaceName};
+pub use kernel::{
+    FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, KernelEventSender,
+    Neighbor, Via,
+};
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub use kernel_bsd::BsdKernel;
 #[cfg(target_os = "linux")]
 pub use kernel_linux::LinuxKernel;
 pub use kernel_memory::MemoryKernel;
-pub use rib::{FibState, KribChange, NextHopGroup, Rib, RibRoute};
+pub use rib::KribChange;
 pub use task::start;
 
 use crate::net::IpNetwork;
+use kernel::fib_route;
 
 /// Source of a route. Earlier variants win full ties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,32 +57,56 @@ pub enum RouteProtocol {
     Bgp,
 }
 
-/// A next hop as a protocol gives it: a gateway.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ProtocolNextHop {
-    /// Not link-local, e.g. `192.0.2.1`. The kernel finds the interface.
-    Global(IpAddr),
-    /// `fe80::2` on `eth1`. A link-local address names a neighbor only on
-    /// its link. The interface is a kernel index, which a rename keeps.
-    LinkLocal(Ipv6Addr, u32),
-}
+/// A next hop's share of traffic against the others, 1 to 256: the range
+/// Linux accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Weight(u16);
 
-/// A next hop of a protocol's route, with its share of the traffic.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WeightedNextHop {
-    pub next_hop: ProtocolNextHop,
-    /// 1 to 256, against the route's other next hops.
-    pub weight: u16,
-}
+impl Weight {
+    pub const ONE: Weight = Weight(1);
+    pub const MAX: Weight = Weight(256);
 
-impl WeightedNextHop {
-    /// A next hop with weight 1.
-    pub fn new(next_hop: ProtocolNextHop) -> Self {
-        WeightedNextHop {
-            next_hop,
-            weight: 1,
-        }
+    /// None if `weight` isn't 1 to 256.
+    pub fn new(weight: u16) -> Option<Self> {
+        (Self::ONE.0..=Self::MAX.0)
+            .contains(&weight)
+            .then_some(Weight(weight))
     }
+
+    pub fn get(self) -> u16 {
+        self.0
+    }
+
+    /// The closest weight to `weight`.
+    pub(crate) fn clamped(weight: u64) -> Self {
+        Weight(weight.clamp(Self::ONE.0.into(), Self::MAX.0.into()) as u16)
+    }
+
+    /// From the kernel's encoding: the weight minus one.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_kernel(hops: u8) -> Self {
+        Weight(u16::from(hops) + 1)
+    }
+
+    /// The kernel's encoding: the weight minus one.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn to_kernel(self) -> u8 {
+        (self.0 - 1) as u8
+    }
+}
+
+/// A next hop as a protocol gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NextHop {
+    /// On a connected subnet, e.g. a single-hop eBGP peer's `192.0.2.1`.
+    /// Dropped if it isn't directly connected.
+    Direct(IpAddr),
+    /// Reached through other routes. Resolved through the longest
+    /// match among the kernel's routes and ours, never a default route.
+    Recursive(IpAddr),
+    /// `fe80::2` on `eth1`. A link-local address names a neighbor only on
+    /// its link.
+    LinkLocal(Ipv6Addr, InterfaceIndex),
 }
 
 /// A protocol's route, as it gives it.
@@ -84,7 +115,7 @@ pub struct ProtocolRoute {
     pub protocol: RouteProtocol,
     pub prefix: IpNetwork,
     /// Several for ECMP. None removes the route.
-    pub next_hops: Vec<WeightedNextHop>,
+    pub nhs: BTreeMap<NextHop, Weight>,
 }
 
 /// A route as we write it to the kernel.
@@ -92,26 +123,28 @@ pub struct ProtocolRoute {
 pub struct KernelRoute {
     pub prefix: IpNetwork,
     /// Several for ECMP.
-    pub next_hops: Vec<KernelNextHop>,
+    pub nhs: Vec<KernelNextHop>,
 }
 
 /// A next hop as we write it to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelNextHop {
-    pub gateway: IpAddr,
-    /// Kernel index of a link-local gateway's interface.
-    pub ifindex: Option<u32>,
-    /// 1 to 256.
-    pub weight: u16,
+    pub neighbor: Neighbor,
+    pub weight: Weight,
 }
 
-impl KernelNextHop {
-    /// Whether the kernel's next hop is this one. The kernel adds the
-    /// interface to a next hop we wrote without one.
-    fn matches(&self, in_kernel: &FibNextHop) -> bool {
-        in_kernel.gateway == Some(self.gateway)
-            && (self.ifindex.is_none() || in_kernel.ifindex == self.ifindex)
-            && in_kernel.weight == self.weight
+impl KernelRoute {
+    /// Whether the kernel's route has our marking and exactly these next
+    /// hops, in any order.
+    fn matches(&self, in_kernel: &FibRoute) -> bool {
+        if !in_kernel.ours {
+            return false;
+        }
+        let mut ours = fib_route(self, in_kernel.metric).nhs;
+        let mut theirs = in_kernel.nhs.clone();
+        ours.sort_unstable();
+        theirs.sort_unstable();
+        ours == theirs
     }
 }
 
@@ -123,6 +156,16 @@ pub enum RunMode {
     InterfacesOnly,
     /// Also selects routes and installs them with this kernel metric.
     InstallRoutes { metric: u32 },
+}
+
+impl RunMode {
+    /// Kernel metric of our routes. 0 if we install none.
+    fn metric(self) -> u32 {
+        match self {
+            RunMode::InterfacesOnly => 0,
+            RunMode::InstallRoutes { metric } => metric,
+        }
+    }
 }
 
 /// An operation on krib.
@@ -138,6 +181,8 @@ pub enum KribOp {
     InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
+    /// Something changed in the kernel.
+    KernelEvent(KernelEvent),
     /// Counts for metrics. None without installs.
     Stats(oneshot::Sender<Option<KribStats>>),
     /// Deletes every installed route and stops krib.
@@ -227,5 +272,83 @@ impl KribClient {
         if self.tx.send(KribOp::Shutdown(reply_tx)).is_ok() {
             let _ = reply_rx.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::krib::interface::interface_index;
+
+    #[test]
+    fn test_route_matches_kernel() {
+        // A route through each gateway: its last octet, interface and weight.
+        let route = |nhs: &[(u8, u32, u16)]| KernelRoute {
+            prefix: "10.0.0.0/24".parse().unwrap(),
+            nhs: nhs
+                .iter()
+                .map(|(host, ifindex, weight)| KernelNextHop {
+                    neighbor: Neighbor {
+                        addr: IpAddr::from([192, 0, 2, *host]),
+                        ifindex: interface_index(*ifindex),
+                        onlink: false,
+                    },
+                    weight: Weight::new(*weight).unwrap(),
+                })
+                .collect(),
+        };
+        let ours = route(&[(1, 2, 1), (2, 2, 3), (3, 3, 1)]);
+        // (name, next hops in the kernel, whether they match)
+        let cases = [
+            ("same", route(&[(1, 2, 1), (2, 2, 3), (3, 3, 1)]), true),
+            (
+                "another order",
+                route(&[(3, 3, 1), (1, 2, 1), (2, 2, 3)]),
+                true,
+            ),
+            (
+                "another gateway",
+                route(&[(1, 2, 1), (2, 2, 3), (4, 3, 1)]),
+                false,
+            ),
+            (
+                "another interface",
+                route(&[(1, 2, 1), (2, 2, 3), (3, 2, 1)]),
+                false,
+            ),
+            (
+                "weights swapped",
+                route(&[(1, 2, 3), (2, 2, 1), (3, 3, 1)]),
+                false,
+            ),
+            ("one missing", route(&[(1, 2, 1), (2, 2, 3)]), false),
+            (
+                "one twice",
+                route(&[(1, 2, 1), (2, 2, 3), (2, 2, 3)]),
+                false,
+            ),
+        ];
+        for (name, in_kernel, expected) in cases {
+            let in_kernel = fib_route(&in_kernel, 20);
+            assert_eq!(ours.matches(&in_kernel), expected, "{}", name);
+        }
+        let other = FibRoute {
+            ours: false,
+            ..fib_route(&ours, 20)
+        };
+        assert!(!ours.matches(&other), "another program's");
+    }
+
+    #[test]
+    fn test_weight() {
+        let cases = [(0, false), (1, true), (256, true), (257, false)];
+        for (weight, valid) in cases {
+            assert_eq!(Weight::new(weight).is_some(), valid, "{}", weight);
+        }
+        let weight = |weight: u16| Weight::new(weight).unwrap();
+        assert_eq!(weight(3).get(), 3);
+        assert_eq!(Weight::clamped(0), Weight::ONE);
+        assert_eq!(Weight::clamped(5), weight(5));
+        assert_eq!(Weight::clamped(300), Weight::MAX);
     }
 }
