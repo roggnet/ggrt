@@ -1,0 +1,27 @@
+name: Docs
+
+# Rebuilds https://ggrt.roggnet.com when docs/ changes: its /docs/dev/ has
+# master's docs. Release does the same for new releases.
+on:
+  push:
+    branches: [ master ]
+    paths: [ 'docs/**' ]
+
+permissions: {}
+
+jobs:
+  rebuild-website:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: website-token
+        with:
+          app-id: ${{ vars.WEBSITE_APP_ID }}
+          private-key: ${{ secrets.WEBSITE_APP_KEY }}
+          owner: roggnet
+          repositories: website-ggrt
+
+      - name: Rebuild website
+        env:
+          GH_TOKEN: ${{ steps.website-token.outputs.token }}
+        run: gh api repos/roggnet/website-ggrt/dispatches -f event_type=ggrt-docs

@@ -188,3 +188,18 @@ jobs:
               --title "$VERSION" \
               --generate-notes
           fi
+
+      - uses: actions/create-github-app-token@v2
+        if: env.IS_NIGHTLY == 'false'
+        id: website-token
+        with:
+          app-id: ${{ vars.WEBSITE_APP_ID }}
+          private-key: ${{ secrets.WEBSITE_APP_KEY }}
+          owner: roggnet
+          repositories: website-ggrt
+
+      - name: Rebuild website
+        if: env.IS_NIGHTLY == 'false'
+        env:
+          GH_TOKEN: ${{ steps.website-token.outputs.token }}
+        run: gh api repos/roggnet/website-ggrt/dispatches -f event_type=ggrt-release
