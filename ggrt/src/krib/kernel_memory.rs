@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::interface::InterfaceInfo;
+use super::iface::InterfaceInfo;
 use super::kernel::{fib_route, FibRoute, Kernel, KernelError, KernelEvent, KernelEventSender};
 use super::KernelRoute;
 use crate::net::IpNetwork;
@@ -29,7 +29,7 @@ struct MemoryState {
     /// Other programs' routes, by prefix and metric.
     others: HashMap<(IpNetwork, u32), FibRoute>,
     errors: HashMap<IpNetwork, KernelError>,
-    interfaces: Vec<InterfaceInfo>,
+    ifaces: Vec<InterfaceInfo>,
     subscribers: Vec<KernelEventSender>,
 }
 
@@ -113,9 +113,9 @@ impl MemoryKernel {
     }
 
     /// Replaces the interfaces and tells subscribers.
-    pub fn set_interfaces(&self, interfaces: Vec<InterfaceInfo>) {
+    pub fn set_ifaces(&self, ifaces: Vec<InterfaceInfo>) {
         let mut state = self.lock();
-        state.interfaces = interfaces;
+        state.ifaces = ifaces;
         state.notify(KernelEvent::InterfacesChanged);
     }
 
@@ -193,8 +193,8 @@ impl Kernel for MemoryKernel {
         Ok(ours.chain(state.others.values().cloned()).collect())
     }
 
-    async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
-        Ok(self.lock().interfaces.clone())
+    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
+        Ok(self.lock().ifaces.clone())
     }
 
     fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {

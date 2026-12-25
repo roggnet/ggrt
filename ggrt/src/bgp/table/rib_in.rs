@@ -184,7 +184,7 @@ mod tests {
                     &mut routes,
                     &HashMap::new(),
                     |_| {},
-                    |_, _| false,
+                    |_, _| None,
                 );
             }
             let adj_rib_in = rib.adj_in(peer(1));
@@ -233,7 +233,13 @@ mod tests {
             }),
         ];
         let mut rib = Rib::default();
-        rib.apply_update(peer(1), &mut routes, &HashMap::new(), |_| {}, |_, _| true);
+        rib.apply_update(
+            peer(1),
+            &mut routes,
+            &HashMap::new(),
+            |_| {},
+            |_, _| Some(0),
+        );
 
         let adj_rib_in = rib.adj_in(peer(1));
         let cases = vec![

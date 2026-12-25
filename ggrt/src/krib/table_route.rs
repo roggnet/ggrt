@@ -59,6 +59,12 @@ impl Route {
         }
     }
 
+    pub fn metric(&self) -> u32 {
+        match self {
+            Route::Protocol { metric, .. } | Route::Kernel { metric, .. } => *metric,
+        }
+    }
+
     fn is_kernel(&self) -> bool {
         matches!(self, Route::Kernel { .. })
     }
@@ -182,7 +188,7 @@ impl Destination {
     }
 
     /// Interfaces the kernel's routes go through.
-    pub fn interfaces(&self) -> HashSet<InterfaceIndex> {
+    pub fn ifaces(&self) -> HashSet<InterfaceIndex> {
         self.routes
             .iter()
             .flat_map(|route| match route {
@@ -293,7 +299,7 @@ impl RouteTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::krib::interface::interface_index;
+    use crate::krib::iface::iface_index;
     use crate::krib::kernel::{Neighbor, Via};
 
     fn kernel_route(metric: u32, gateway: &str) -> Route {
@@ -303,7 +309,7 @@ mod tests {
             nhs: vec![FibNextHop {
                 via: Via::Gateway(Neighbor {
                     addr: gateway.parse().unwrap(),
-                    ifindex: interface_index(1),
+                    ifindex: iface_index(1),
                     onlink: false,
                 }),
                 weight: Weight::ONE,

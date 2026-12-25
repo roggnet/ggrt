@@ -64,14 +64,14 @@ impl InterfaceInfo {
 }
 
 /// Every interface, with its addresses in the kernel's order.
-pub(super) fn read_interfaces() -> io::Result<Vec<InterfaceInfo>> {
+pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
     let mut list: *mut ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs fills `list`, freed below.
     if unsafe { getifaddrs(&mut list) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
-    let mut interfaces: Vec<InterfaceInfo> = Vec::new();
+    let mut ifaces: Vec<InterfaceInfo> = Vec::new();
     let mut current = list;
     while !current.is_null() {
         // SAFETY: `current` is an entry of the list getifaddrs returned.
@@ -82,7 +82,7 @@ pub(super) fn read_interfaces() -> io::Result<Vec<InterfaceInfo>> {
         let Ok(name_str) = name.to_str() else {
             continue;
         };
-        let position = match interfaces.iter().position(|iface| iface.name == name_str) {
+        let position = match ifaces.iter().position(|iface| iface.name == name_str) {
             Some(position) => position,
             None => {
                 // SAFETY: `name` is a NUL-terminated string.
@@ -91,24 +91,24 @@ pub(super) fn read_interfaces() -> io::Result<Vec<InterfaceInfo>> {
                     continue;
                 };
                 let up_flags = (IFF_UP | IFF_RUNNING) as c_uint;
-                interfaces.push(InterfaceInfo {
+                ifaces.push(InterfaceInfo {
                     index,
                     name: name_str.to_string(),
                     addrs: Vec::new(),
                     up: entry.ifa_flags & up_flags == up_flags,
                 });
-                interfaces.len() - 1
+                ifaces.len() - 1
             }
         };
         // SAFETY: a non-null `ifa_addr` points to a sockaddr of its family.
         if let Some(addr) = unsafe { ip_addr(entry) } {
-            interfaces[position].addrs.push(addr);
+            ifaces[position].addrs.push(addr);
         }
     }
 
     // SAFETY: `list` came from getifaddrs and isn't used after this.
     unsafe { freeifaddrs(list) };
-    Ok(interfaces)
+    Ok(ifaces)
 }
 
 /// The entry's IPv4 or IPv6 address.
@@ -136,7 +136,7 @@ unsafe fn ip_addr(entry: &ifaddrs) -> Option<IpAddr> {
 
 /// The index, which must be valid.
 #[cfg(test)]
-pub(super) fn interface_index(index: u32) -> InterfaceIndex {
+pub(super) fn iface_index(index: u32) -> InterfaceIndex {
     InterfaceIndex::new(index).unwrap()
 }
 
@@ -145,9 +145,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_read_interfaces_has_loopback() {
-        let interfaces = read_interfaces().unwrap();
-        let loopback = interfaces
+    fn test_read_ifaces_has_loopback() {
+        let ifaces = read_ifaces().unwrap();
+        let loopback = ifaces
             .iter()
             .find(|iface| iface.addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)))
             .expect("loopback interface");
@@ -155,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn test_interface_index() {
+    fn test_iface_index() {
         assert_eq!(InterfaceIndex::new(0), None);
         for index in [1, u32::MAX] {
             assert_eq!(InterfaceIndex::new(index).unwrap().get(), index);
@@ -164,8 +164,8 @@ mod tests {
 
     #[test]
     fn test_link_local() {
-        let interface = |addrs: &[&str]| InterfaceInfo {
-            index: interface_index(2),
+        let iface = |addrs: &[&str]| InterfaceInfo {
+            index: iface_index(2),
             name: "eth0".to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
             up: true,
@@ -176,7 +176,7 @@ mod tests {
         ];
         for (addrs, expected) in cases {
             let expected = expected.map(|addr| addr.parse::<Ipv6Addr>().unwrap());
-            assert_eq!(interface(&addrs).link_local(), expected, "{:?}", addrs);
+            assert_eq!(iface(&addrs).link_local(), expected, "{:?}", addrs);
         }
     }
 }

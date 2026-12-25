@@ -18,7 +18,7 @@
 use ggrt::krib::{
     self, FibNextHop, FibRoute, FibRouteKind, InterfaceIndex, InterfaceInfo, Kernel, KernelError,
     KernelEvent, KernelEventSender, KernelRoute, KribChange, Neighbor, NextHop, ProtocolRoute,
-    RouteProtocol, RunMode, Via, Weight,
+    RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::collections::BTreeMap;
@@ -71,7 +71,7 @@ impl Kernel for CountingKernel {
         ])
     }
 
-    async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
+    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
         Ok(vec![InterfaceInfo {
             index: eth0_index(),
             name: "eth0".to_string(),
@@ -148,7 +148,7 @@ async fn run(next_hops: usize) {
         writes: Arc::clone(&writes),
         subscribers,
     };
-    let krib = krib::start(kernel, RunMode::InstallRoutes { metric: 20 })
+    let krib = krib::start(kernel, RouteInstall::On { metric: 20 })
         .await
         .unwrap();
     let events: KernelEventSender = subscribed.recv().await.unwrap();

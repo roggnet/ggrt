@@ -20,10 +20,10 @@ use crate::bgp::table::rib_loc::{LocRib, LocRibConfig, LocRibError};
 use crate::bgp::table::rib_out::AdjRibOut;
 use crate::bgp::table::stale::filter_and_mark_llgr_stale;
 use crate::bgp::table::{
-    rank_paths, Path, PathAttrs, PerFamily, RouteKey, RoutePath, RouteSource, RouteTable,
-    DEFAULT_LOCAL_PREF,
+    rank_paths, AcceptedPath, Path, PathAttrs, PerFamily, RouteKey, RoutePath, RouteSource,
+    RouteTable, DEFAULT_LOCAL_PREF,
 };
-use crate::bgp::wire::msg_update_types::PathId;
+use crate::bgp::wire::msg_update_types::{NextHopAddr, PathId};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
@@ -38,7 +38,7 @@ pub struct Destination {
     /// Every peer's paths, accepted or not (Adj-RIB-In).
     pub received: Vec<Arc<Path>>,
     /// Paths import policy accepted, and local routes, best first (Loc-RIB).
-    pub accepted: Vec<Arc<Path>>,
+    pub accepted: Vec<AcceptedPath>,
 }
 
 impl Destination {
@@ -52,6 +52,10 @@ impl Destination {
 
     fn is_empty(&self) -> bool {
         self.received.is_empty() && self.accepted.is_empty()
+    }
+
+    pub fn best(&self) -> Option<&Arc<Path>> {
+        self.accepted.first().map(|accepted| &accepted.path)
     }
 
     /// The paths `peer_ip` sent.
@@ -79,25 +83,33 @@ impl Destination {
     }
 
     /// Insert or update an accepted path.
-    /// - Same peer path with the same attrs: update rpki_state in place, to
-    ///   keep the Arc (ADD-PATH propagation relies on ptr_eq).
+    /// - Same peer path with the same attrs: update rpki_state and igp_metric,
+    ///   and keep the Arc if the path didn't change. RouteDelta relies on it.
     /// - Same peer path, new attrs: replace it, keeping its local_path_id.
     /// - Otherwise: append it with a new local_path_id.
-    fn upsert_path(&mut self, mut path: Arc<Path>, path_ids: &mut impl PathIdAllocator) {
-        match self.accepted.iter_mut().find(|p| p.matches_remote(&path)) {
-            Some(existing) if existing.attrs == path.attrs => {
-                if existing.rpki_state != path.rpki_state {
-                    Arc::make_mut(existing).rpki_state = path.rpki_state;
+    fn upsert_path(&mut self, mut new: AcceptedPath, path_ids: &mut impl PathIdAllocator) {
+        match self
+            .accepted
+            .iter_mut()
+            .find(|existing| existing.path.matches_remote(&new.path))
+        {
+            Some(existing) if existing.path.attrs == new.path.attrs => {
+                if existing.path.rpki_state != new.path.rpki_state {
+                    Arc::make_mut(&mut existing.path).rpki_state = new.path.rpki_state;
+                }
+                if existing.igp_metric != new.igp_metric {
+                    existing.igp_metric = new.igp_metric;
+                    rank_paths(&mut self.accepted);
                 }
             }
             Some(existing) => {
-                Arc::make_mut(&mut path).local_path_id = existing.local_path_id;
-                *existing = path;
+                Arc::make_mut(&mut new.path).local_path_id = existing.path.local_path_id;
+                *existing = new;
                 rank_paths(&mut self.accepted);
             }
             None => {
-                Arc::make_mut(&mut path).local_path_id = Some(path_ids.alloc());
-                self.accepted.push(path);
+                Arc::make_mut(&mut new.path).local_path_id = Some(path_ids.alloc());
+                self.accepted.push(new);
                 rank_paths(&mut self.accepted);
             }
         }
@@ -111,7 +123,7 @@ impl Destination {
         remove: impl Fn(&Path) -> bool,
     ) -> bool {
         let mut freed = Vec::new();
-        self.accepted.retain(|path| {
+        self.accepted.retain(|AcceptedPath { path, .. }| {
             if remove(path) {
                 freed.extend(path.local_path_id);
                 return false;
@@ -153,7 +165,7 @@ impl RouteDelta {
     /// Record a change at `dest` whose best path was `old_best`.
     fn record(&mut self, dest: &Destination, old_best: Option<&Arc<Path>>) {
         self.changed.push(dest.key.clone());
-        if best_changed(old_best, dest.accepted.first()) {
+        if best_changed(old_best, dest.best()) {
             self.best_changed.push(dest.key.clone());
         }
     }
@@ -164,6 +176,39 @@ fn best_changed(old: Option<&Arc<Path>>, new: Option<&Arc<Path>>) -> bool {
         (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
         (None, None) => false,
         _ => true,
+    }
+}
+
+/// The routes received with each next hop, per source. Only prefixes.
+pub type RoutesByNextHop = HashMap<(RouteSource, NextHopAddr), HashSet<RouteKey>>;
+
+/// The sources and next hops of the paths `peer_ip` sent at `dest`.
+fn received_nhs(dest: &Destination, peer_ip: IpAddr) -> HashSet<(RouteSource, NextHopAddr)> {
+    if !matches!(dest.key, RouteKey::Prefix(_)) {
+        return HashSet::new();
+    }
+    dest.received_from(peer_ip)
+        .map(|path| (path.source(), *path.next_hop()))
+        .collect()
+}
+
+/// Move `key` from the next hops it had `before` to those it has `after`.
+fn index_nhs(
+    routes_by_nh: &mut RoutesByNextHop,
+    key: &RouteKey,
+    before: &HashSet<(RouteSource, NextHopAddr)>,
+    after: &HashSet<(RouteSource, NextHopAddr)>,
+) {
+    for nh in after.difference(before) {
+        routes_by_nh.entry(*nh).or_default().insert(key.clone());
+    }
+    for nh in before.difference(after) {
+        if let Some(keys) = routes_by_nh.get_mut(nh) {
+            keys.remove(key);
+            if keys.is_empty() {
+                routes_by_nh.remove(nh);
+            }
+        }
     }
 }
 
@@ -206,12 +251,15 @@ fn index_key(
 /// Adj-RIB-Out. Every peer path in the Loc-RIB is also in the
 /// destination's received paths.
 pub struct Rib<A: PathIdAllocator = BitmapPathIdAllocator> {
-    table: RouteTable,
+    routes: RouteTable,
     /// ADD-PATH local path IDs of Loc-RIB paths (RFC 7911).
     pub(super) path_ids: A,
     config: LocRibConfig,
     /// The keys each peer sent paths for.
     peer_keys: HashMap<IpAddr, PeerKeys>,
+    /// Whether to keep `routes_by_nh`.
+    track_nhs: bool,
+    routes_by_nh: RoutesByNextHop,
     adj_rib_out: HashMap<IpAddr, AdjRibOut>,
 }
 
@@ -230,21 +278,33 @@ impl Rib {
 impl<A: PathIdAllocator> Rib<A> {
     pub(super) fn with(path_ids: A, config: LocRibConfig) -> Self {
         Self {
-            table: RouteTable::new(),
+            routes: RouteTable::new(),
             path_ids,
             config,
             peer_keys: HashMap::new(),
+            track_nhs: false,
+            routes_by_nh: HashMap::new(),
             adj_rib_out: HashMap::new(),
         }
     }
 
+    /// Whether to keep `routes_by_nh` for routes received from now on.
+    pub fn set_track_nhs(&mut self, track_nhs: bool) {
+        self.track_nhs = track_nhs;
+    }
+
+    /// Empty unless next hops are tracked.
+    pub fn routes_by_nh(&self) -> &RoutesByNextHop {
+        &self.routes_by_nh
+    }
+
     pub fn loc(&self) -> LocRib<'_> {
-        LocRib::new(&self.table)
+        LocRib::new(&self.routes)
     }
 
     /// The paths the peer sent us.
     pub fn adj_in(&self, peer_ip: IpAddr) -> AdjRibIn<'_> {
-        AdjRibIn::new(&self.table, peer_ip, self.peer_keys.get(&peer_ip))
+        AdjRibIn::new(&self.routes, peer_ip, self.peer_keys.get(&peer_ip))
     }
 
     /// The peer's Adj-RIB-Out. None if we sent it nothing.
@@ -256,7 +316,7 @@ impl<A: PathIdAllocator> Rib<A> {
     /// what was sent.
     pub fn export_tables(&mut self, peer_ip: IpAddr) -> (LocRib<'_>, &mut AdjRibOut) {
         (
-            LocRib::new(&self.table),
+            LocRib::new(&self.routes),
             self.adj_rib_out.entry(peer_ip).or_default(),
         )
     }
@@ -269,7 +329,7 @@ impl<A: PathIdAllocator> Rib<A> {
     /// Prefixes with any path, received or accepted, that are subnets of
     /// (or equal to) `prefix`.
     pub fn subtree(&self, prefix: &IpNetwork) -> Vec<IpNetwork> {
-        self.table.subtree(prefix)
+        self.routes.subtree(prefix)
     }
 
     /// Run `edit` on the destination at `key`, added first if missing and
@@ -283,21 +343,28 @@ impl<A: PathIdAllocator> Rib<A> {
         edit: impl FnOnce(&mut Destination, &mut A) -> R,
     ) -> R {
         let dest = if add {
-            Some(self.table.entry(key, || Destination::new(key.clone())))
+            Some(self.routes.entry(key, || Destination::new(key.clone())))
         } else {
-            self.table.get_mut(key)
+            self.routes.get_mut(key)
         };
         let Some(dest) = dest else {
             return R::default();
         };
+        let nhs_before = peer_ip
+            .filter(|_| self.track_nhs)
+            .map(|peer_ip| received_nhs(dest, peer_ip));
         let result = edit(dest, &mut self.path_ids);
+        if let Some((peer_ip, before)) = peer_ip.zip(nhs_before) {
+            let after = received_nhs(dest, peer_ip);
+            index_nhs(&mut self.routes_by_nh, key, &before, &after);
+        }
         let empty = dest.is_empty();
         if let Some(peer_ip) = peer_ip {
             let sent = dest.received_from(peer_ip).next().is_some();
             index_key(&mut self.peer_keys, peer_ip, key, sent);
         }
         if empty {
-            self.table.remove(key);
+            self.routes.remove(key);
         }
         result
     }
@@ -338,7 +405,13 @@ impl<A: PathIdAllocator> Rib<A> {
             local_pref: path_attrs.local_pref.or(Some(DEFAULT_LOCAL_PREF)),
             ..path_attrs
         }));
-        if !self.upsert_path(&key, path) {
+        if !self.upsert_path(
+            &key,
+            AcceptedPath {
+                path,
+                igp_metric: 0,
+            },
+        ) {
             return Err(LocRibError::MaxLsEntriesReached {
                 limit: self.config.max_ls_entries,
             });
@@ -373,7 +446,7 @@ impl<A: PathIdAllocator> Rib<A> {
     /// `limit`. Replacing a prefix the peer already sent never does.
     fn exceeds_limit(&self, peer_ip: IpAddr, key: &RouteKey, limit: usize) -> bool {
         let sent = self
-            .table
+            .routes
             .get(key)
             .is_some_and(|dest| dest.received_from(peer_ip).next().is_some());
         !sent && self.adj_in(peer_ip).family_count(&key.afi_safi()) >= limit
@@ -390,7 +463,7 @@ impl<A: PathIdAllocator> Rib<A> {
         routes: &mut Vec<PendingRoute>,
         limits: &HashMap<AfiSafi, usize>,
         check: impl FnOnce(&mut [PendingRoute]),
-        import: impl Fn(&RouteKey, &mut Path) -> bool,
+        import: impl Fn(&RouteKey, &mut Path) -> Option<u32>,
     ) -> (RouteDelta, HashSet<AfiSafi>) {
         let mut over_limit = HashSet::new();
         routes.retain(|route| match route {
@@ -421,24 +494,24 @@ impl<A: PathIdAllocator> Rib<A> {
     }
 
     /// Run `check` and `import` again on the peer's paths at `keys`, or on
-    /// all of them.
+    /// all of them. The delta has only keys whose Loc-RIB paths changed.
     pub fn reimport(
         &mut self,
         peer_ip: IpAddr,
         keys: Option<&[RouteKey]>,
         check: impl FnOnce(&mut [PendingRoute]),
-        import: impl Fn(&RouteKey, &mut Path) -> bool,
+        import: impl Fn(&RouteKey, &mut Path) -> Option<u32>,
     ) -> RouteDelta {
         let mut routes: Vec<PendingRoute> = match keys {
             Some(keys) => keys
                 .iter()
-                .filter_map(|key| self.table.get(key))
+                .filter_map(|key| self.routes.get(key))
                 .flat_map(|dest| announcements(dest, peer_ip))
                 .collect(),
             None => self
                 .peer_keys(peer_ip, None)
                 .iter()
-                .filter_map(|key| self.table.get(key))
+                .filter_map(|key| self.routes.get(key))
                 .flat_map(|dest| announcements(dest, peer_ip))
                 .collect(),
         };
@@ -446,16 +519,34 @@ impl<A: PathIdAllocator> Rib<A> {
             return RouteDelta::new();
         }
         check(&mut routes);
-        self.import(peer_ip, &routes, import)
+        let loc_rib = self.loc();
+        let before: HashMap<RouteKey, Vec<Arc<Path>>> = routes
+            .iter()
+            .map(|route| route.route_key())
+            .map(|key| (key.clone(), loc_rib.get_all_paths(&key)))
+            .collect();
+        let mut delta = self.import(peer_ip, &routes, import);
+        let loc_rib = self.loc();
+        delta.changed.retain(|key| {
+            let before = before.get(key).map_or(&[][..], Vec::as_slice);
+            let after = loc_rib.get_all_paths(key);
+            before.len() != after.len()
+                || before
+                    .iter()
+                    .zip(&after)
+                    .any(|(before, after)| !Arc::ptr_eq(before, after))
+        });
+        delta
     }
 
     /// Apply the peer's routes to the Loc-RIB in order, so a later route
-    /// for the same key wins.
+    /// for the same key wins. `import` returns a path's IGP metric, or None to
+    /// reject it.
     fn import(
         &mut self,
         peer_ip: IpAddr,
         routes: &[PendingRoute],
-        import: impl Fn(&RouteKey, &mut Path) -> bool,
+        import: impl Fn(&RouteKey, &mut Path) -> Option<u32>,
     ) -> RouteDelta {
         let affected: Vec<RouteKey> = routes
             .iter()
@@ -485,10 +576,13 @@ impl<A: PathIdAllocator> Rib<A> {
                     path: received,
                 }) => {
                     let mut path = (**received).clone();
-                    if !import(key, &mut path) {
-                        debug!(route_key = ?key, peer_ip = %peer_ip, "route rejected by import policy");
+                    let Some(igp_metric) = import(key, &mut path) else {
+                        debug!(route_key = ?key, peer_ip = %peer_ip, "route rejected on import");
                         self.remove_peer_path(key, peer_ip, received.remote_path_id);
-                    } else if self.upsert_path(key, Arc::new(path)) {
+                        continue;
+                    };
+                    let path = Arc::new(path);
+                    if self.upsert_path(key, AcceptedPath { path, igp_metric }) {
                         info!(route_key = ?key, peer_ip = %peer_ip, "adding route to Loc-RIB");
                     } else {
                         warn!(route_key = ?key, peer_ip = %peer_ip, "route rejected: max LS entries reached");
@@ -516,7 +610,7 @@ impl<A: PathIdAllocator> Rib<A> {
 
     /// Insert or update an accepted path. Returns false if the Loc-RIB is at
     /// its BGP-LS limit.
-    fn upsert_path(&mut self, key: &RouteKey, path: Arc<Path>) -> bool {
+    fn upsert_path(&mut self, key: &RouteKey, path: AcceptedPath) -> bool {
         if let RouteKey::LinkState(nlri) = key {
             let limit = self.config.max_ls_entries as usize;
             let family = AfiSafi::new(Afi::LinkState, nlri.safi());
@@ -565,13 +659,15 @@ impl<A: PathIdAllocator> Rib<A> {
     pub fn remove_peer(&mut self, peer_ip: IpAddr) -> RouteDelta {
         let mut delta = RouteDelta::new();
         let Rib {
-            table, path_ids, ..
+            routes, path_ids, ..
         } = self;
-        table.retain(None, |dest| {
+        routes.retain(None, |dest| {
             remove_peer_paths(dest, peer_ip, path_ids, &mut delta);
             !dest.is_empty()
         });
         self.peer_keys.remove(&peer_ip);
+        self.routes_by_nh
+            .retain(|(source, _), _| source.peer_ip() != Some(peer_ip));
         delta
     }
 
@@ -595,7 +691,7 @@ impl<A: PathIdAllocator> Rib<A> {
             return HashSet::new();
         };
         keys.keys(None)
-            .filter_map(|key| self.table.get(key))
+            .filter_map(|key| self.routes.get(key))
             .filter(|dest| dest.received_from(peer_ip).any(|path| path.stale))
             .map(|dest| dest.key.afi_safi())
             .collect()
@@ -633,10 +729,10 @@ impl<A: PathIdAllocator> Rib<A> {
                     stale_ids.push(path.remote_path_id);
                     keep(path)
                 });
-                let old_best = dest.accepted.first().cloned();
+                let old_best = dest.best().cloned();
                 let mut visited = false;
                 let mut freed = Vec::new();
-                dest.accepted.retain_mut(|path| {
+                dest.accepted.retain_mut(|AcceptedPath { path, .. }| {
                     if !path.is_from_peer(peer_ip) || !stale_ids.contains(&path.remote_path_id) {
                         return true;
                     }
@@ -667,7 +763,7 @@ fn remove_peer_paths(
     delta: &mut RouteDelta,
 ) {
     dest.received.retain(|path| !path.is_from_peer(peer_ip));
-    let old_best = dest.accepted.first().cloned();
+    let old_best = dest.best().cloned();
     if dest.remove_paths(path_ids, |path| path.is_from_peer(peer_ip)) {
         delta.record(dest, old_best.as_ref());
     }
@@ -689,10 +785,9 @@ mod tests {
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::community;
-    use crate::bgp::wire::msg_update_types::PathId;
     use crate::bgp::wire::multiprotocol::Safi;
     use crate::net::{Ipv4Net, Ipv6Net};
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     type PathIds = Vec<(RouteKey, Option<PathId>)>;
 
@@ -731,8 +826,13 @@ mod tests {
 
     fn update(rib: &mut Rib, mut routes: Vec<PendingRoute>, accept: bool) -> HashSet<AfiSafi> {
         let limits = HashMap::from([(v4(), 2)]);
-        let (_, over_limit) =
-            rib.apply_update(test_peer_ip(), &mut routes, &limits, |_| {}, |_, _| accept);
+        let (_, over_limit) = rib.apply_update(
+            test_peer_ip(),
+            &mut routes,
+            &limits,
+            |_| {},
+            |_, _| accept.then_some(0),
+        );
         over_limit
     }
 
@@ -746,6 +846,7 @@ mod tests {
         let paths = rib.loc().routes(None).flat_map(|dest| {
             dest.accepted
                 .iter()
+                .map(|accepted| &accepted.path)
                 .filter(|path| path.is_from_peer(test_peer_ip()))
                 .map(|path| (dest.key.clone(), path.remote_path_id))
         });
@@ -766,6 +867,131 @@ mod tests {
                     .collect::<Vec<_>>()
             });
         sorted(paths.collect())
+    }
+
+    #[test]
+    fn test_reimport_reports_only_changes() {
+        // Another peer's path for 10.0.1.0/24, with metric 10 and the higher
+        // BGP ID.
+        let other_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let other = create_test_path(other_ip, Ipv4Addr::new(192, 0, 2, 9));
+        let mut rib = Rib::default();
+        let mut routes = vec![PendingRoute::Announce(RoutePath {
+            key: key(1),
+            path: other,
+        })];
+        rib.apply_update(
+            other_ip,
+            &mut routes,
+            &HashMap::new(),
+            |_| {},
+            |_, _| Some(10),
+        );
+        update(&mut rib, vec![announce(1, None)], true);
+
+        // (name, IGP metric of the peer's path, None if unusable, is it best,
+        // reported in changed and best_changed)
+        let steps = [
+            ("metric changes, still best", Some(5), true, false),
+            ("same metric", Some(5), true, false),
+            ("metric is higher", Some(20), false, true),
+            ("metric changes, still not best", Some(30), false, false),
+            ("metric is lower", Some(5), true, true),
+            ("unusable", None, false, true),
+            ("still unusable", None, false, false),
+            ("usable", Some(5), true, true),
+        ];
+        for (name, igp_metric, is_best, reported) in steps {
+            let delta = rib.reimport(test_peer_ip(), Some(&[key(1)]), |_| {}, |_, _| igp_metric);
+            let loc = rib.loc();
+            let best = loc.get_best_path(&key(1)).unwrap();
+            assert_eq!(best.is_from_peer(test_peer_ip()), is_best, "{}", name);
+            let expected = if reported { vec![key(1)] } else { vec![] };
+            assert_eq!(delta.changed, expected, "{}", name);
+            assert_eq!(delta.best_changed, expected, "{}", name);
+        }
+    }
+
+    #[test]
+    fn test_routes_by_nh() {
+        let peer_ip = test_peer_ip();
+        let bgp_id = Ipv4Addr::new(192, 0, 2, 1);
+        let global = |last| Ipv4Addr::new(192, 0, 2, last);
+        let link_local: Ipv6Addr = "fe80::2".parse().unwrap();
+        let via = |octet, path_id: u32, addr| {
+            let path = create_test_path_with(peer_ip, bgp_id, |path| {
+                path.remote_path_id = Some(PathId::from(path_id));
+                path.update_attrs(|attrs| {
+                    attrs.next_hop = addr;
+                    attrs.source = ebgp_source(peer_ip, bgp_id);
+                });
+            });
+            PendingRoute::Announce(RoutePath {
+                key: key(octet),
+                path,
+            })
+        };
+        let via_global =
+            |octet, path_id, last| via(octet, path_id, NextHopAddr::Ipv4(global(last)));
+        let ipv4 = |last| NextHopAddr::Ipv4(global(last));
+        let withdraw =
+            |octet, path_id: u32| PendingRoute::Withdraw((key(octet), Some(PathId::from(path_id))));
+        let check = |rib: &Rib, name: &str, expected: Vec<(NextHopAddr, Vec<RouteKey>)>| {
+            let source = ebgp_source(peer_ip, bgp_id);
+            let expected: RoutesByNextHop = expected
+                .into_iter()
+                .map(|(nh, keys)| ((source, nh), keys.into_iter().collect()))
+                .collect();
+            assert_eq!(*rib.routes_by_nh(), expected, "{}", name);
+        };
+
+        let mut rib = Rib::default();
+        update(&mut rib, vec![via_global(1, 1, 1)], false);
+        check(&rib, "not tracked", vec![]);
+
+        let mut rib = Rib::default();
+        rib.set_track_nhs(true);
+        // (name, routes, prefixes per next hop)
+        let steps = [
+            (
+                "two paths of a prefix with one next hop, and a rejected one",
+                vec![
+                    via_global(1, 1, 1),
+                    via_global(1, 2, 1),
+                    via_global(2, 1, 2),
+                ],
+                vec![(ipv4(1), vec![key(1)]), (ipv4(2), vec![key(2)])],
+            ),
+            (
+                "one of the two goes",
+                vec![withdraw(1, 2)],
+                vec![(ipv4(1), vec![key(1)]), (ipv4(2), vec![key(2)])],
+            ),
+            (
+                "the other moves",
+                vec![via_global(1, 1, 2)],
+                vec![(ipv4(2), vec![key(1), key(2)])],
+            ),
+            (
+                "one is withdrawn",
+                vec![withdraw(1, 1)],
+                vec![(ipv4(2), vec![key(2)])],
+            ),
+            (
+                "link-local",
+                vec![via(3, 1, NextHopAddr::Ipv6(link_local))],
+                vec![
+                    (ipv4(2), vec![key(2)]),
+                    (NextHopAddr::Ipv6(link_local), vec![key(3)]),
+                ],
+            ),
+        ];
+        for (name, routes, expected) in steps {
+            update(&mut rib, routes, false);
+            check(&rib, name, expected);
+        }
+        rib.remove_peer(peer_ip);
+        check(&rib, "peer removed", vec![]);
     }
 
     #[test]
@@ -815,12 +1041,7 @@ mod tests {
             (
                 "reimport rejects",
                 |rib| {
-                    rib.reimport(
-                        test_peer_ip(),
-                        Some(&[key(1), key(3)]),
-                        |_| {},
-                        |_, _| false,
-                    );
+                    rib.reimport(test_peer_ip(), Some(&[key(1), key(3)]), |_| {}, |_, _| None);
                 },
                 vec![(key(2), None)],
                 all.clone(),
@@ -828,9 +1049,9 @@ mod tests {
             (
                 "reimport all rejects, then accepts",
                 |rib| {
-                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| false);
+                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| None);
                     assert!(rib.loc().is_empty());
-                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| true);
+                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| Some(0));
                 },
                 all.clone(),
                 all.clone(),
@@ -898,7 +1119,7 @@ mod tests {
                 "{name}: received count"
             );
             assert_eq!(
-                rib.table.len(),
+                rib.routes.len(),
                 keys(&want_received),
                 "{name}: destinations"
             );
@@ -934,7 +1155,7 @@ mod tests {
                 path.attrs.communities.contains(&community::LLGR_STALE),
             )
         };
-        let dest = rib.table.get(&key(1)).unwrap();
+        let dest = rib.routes.get(&key(1)).unwrap();
         let mut received: Vec<_> = dest.received.iter().map(tagged).collect();
         received.sort();
         assert_eq!(
@@ -944,7 +1165,11 @@ mod tests {
                 (Some(PathId::from(2)), true)
             ]
         );
-        let mut accepted: Vec<_> = dest.accepted.iter().map(tagged).collect();
+        let mut accepted: Vec<_> = dest
+            .accepted
+            .iter()
+            .map(|accepted| tagged(&accepted.path))
+            .collect();
         accepted.sort();
         assert_eq!(
             accepted,
@@ -956,19 +1181,23 @@ mod tests {
     }
 
     #[test]
-    fn test_upsert_path_updates_rpki_state_in_place() {
+    fn test_upsert_path_in_place() {
         let mut dest = Destination::new(key(1));
         let mut path_ids = FakeAllocator::new();
         let bgp_id = Ipv4Addr::new(192, 0, 2, 1);
-        dest.upsert_path(create_test_path(test_peer_ip(), bgp_id), &mut path_ids);
-        let before = Arc::as_ptr(&dest.accepted[0]);
+        let path = create_test_path(test_peer_ip(), bgp_id);
+        let mut upsert = |path, igp_metric| {
+            dest.upsert_path(AcceptedPath { path, igp_metric }, &mut path_ids);
+            let accepted = &dest.accepted[0];
+            let ptr = Arc::as_ptr(&accepted.path);
+            (ptr, accepted.path.rpki_state, accepted.igp_metric)
+        };
+        let (before, _, _) = upsert(path, 0);
 
         let valid = create_test_path_with(test_peer_ip(), bgp_id, |p| {
             p.rpki_state = RpkiValidation::Valid;
         });
-        dest.upsert_path(valid, &mut path_ids);
-        assert_eq!(dest.accepted[0].rpki_state, RpkiValidation::Valid);
-        assert_eq!(before, Arc::as_ptr(&dest.accepted[0]));
+        assert_eq!(upsert(valid, 10), (before, RpkiValidation::Valid, 10));
     }
 
     #[test]

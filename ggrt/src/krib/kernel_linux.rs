@@ -29,7 +29,7 @@ use libc::{
 use tokio::time::sleep;
 use tracing::warn;
 
-use super::interface::{read_interfaces, InterfaceIndex, InterfaceInfo};
+use super::iface::{read_ifaces, InterfaceIndex, InterfaceInfo};
 use super::kernel::{
     FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, KernelEventSender,
     Neighbor, Via, WATCH_RETRY,
@@ -203,8 +203,8 @@ impl Kernel for LinuxKernel {
         self.dump_routes().await
     }
 
-    async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
-        read_interfaces().map_err(io_error)
+    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
+        read_ifaces().map_err(io_error)
     }
 
     fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
@@ -271,10 +271,10 @@ async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: Kernel
 /// address messages, and a route event for each route message.
 fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     let mut events = Vec::new();
-    let mut interfaces_changed = false;
+    let mut ifaces_changed = false;
     for message in parse_nlmsgs(buf) {
         match message.msg_type {
-            RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => interfaces_changed = true,
+            RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => ifaces_changed = true,
             RTM_NEWROUTE => {
                 let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
                     KernelEvent::RouteReplaced
@@ -289,7 +289,7 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
             _ => {}
         }
     }
-    if interfaces_changed {
+    if ifaces_changed {
         events.insert(0, KernelEvent::InterfacesChanged);
     }
     events
@@ -515,7 +515,7 @@ fn ipv6(data: &[u8]) -> Option<Ipv6Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::krib::interface::interface_index;
+    use crate::krib::iface::iface_index;
     use crate::krib::kernel::fib_route;
     use libc::RTPROT_STATIC;
     use std::slice;
@@ -541,7 +541,7 @@ mod tests {
                 .map(|(gateway, ifindex)| KernelNextHop {
                     neighbor: Neighbor {
                         addr: gateway.parse().unwrap(),
-                        ifindex: interface_index(*ifindex),
+                        ifindex: iface_index(*ifindex),
                         onlink: false,
                     },
                     weight: Weight::ONE,
@@ -600,7 +600,7 @@ mod tests {
                     KernelNextHop {
                         neighbor: Neighbor {
                             addr: "192.0.2.1".parse().unwrap(),
-                            ifindex: interface_index(2),
+                            ifindex: iface_index(2),
                             onlink: false,
                         },
                         weight: Weight::ONE,
@@ -608,7 +608,7 @@ mod tests {
                     KernelNextHop {
                         neighbor: Neighbor {
                             addr: "192.0.2.2".parse().unwrap(),
-                            ifindex: interface_index(3),
+                            ifindex: iface_index(3),
                             onlink: false,
                         },
                         weight: Weight::MAX,
@@ -653,7 +653,7 @@ mod tests {
     }
 
     fn next_hop(gateway: Option<&str>, ifindex: u32) -> FibNextHop {
-        let ifindex = interface_index(ifindex);
+        let ifindex = iface_index(ifindex);
         FibNextHop {
             via: gateway.map_or(Via::Interface(ifindex), |gateway| {
                 Via::Gateway(Neighbor {
@@ -683,7 +683,7 @@ mod tests {
         FibNextHop {
             via: Via::Gateway(Neighbor {
                 addr: gateway.parse().unwrap(),
-                ifindex: interface_index(ifindex),
+                ifindex: iface_index(ifindex),
                 onlink: true,
             }),
             weight: Weight::ONE,

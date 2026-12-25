@@ -14,6 +14,7 @@
 
 pub(crate) mod config;
 mod handle;
+mod krib;
 pub(crate) mod metrics;
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
@@ -48,7 +49,10 @@ use crate::conf::bgp::{
 use crate::conf::fs::read_service_block;
 use crate::conf::language::parse;
 use crate::conf::language_bgp::BgpServiceBody;
-use crate::krib::{self, InterfaceIndex, KribClient, RouteProtocol, RunMode, SystemKernel};
+use crate::krib::{
+    start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
+    SystemKernel,
+};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::apply_gtsm;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -59,6 +63,7 @@ use crate::net::{create_tcp_listener, IpNetwork};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
+use krib::Krib;
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
 use std::collections::{HashMap, HashSet};
@@ -278,9 +283,6 @@ pub struct ConnectionState {
     pub established_at: Option<SystemTime>,
     /// The peer task's session number.
     pub session: u64,
-    /// The interface the last session ran on. Kept after the session goes
-    /// down, for its stale routes.
-    pub interface_index: Option<InterfaceIndex>,
 }
 
 impl ConnectionState {
@@ -390,6 +392,9 @@ pub struct PeerInfo {
     /// The last established session. Kept when it drops, for the routes it
     /// left in adj-rib-in.
     pub last_session: Option<LastSession>,
+    /// The interface of the last session. Kept when it drops, for its stale
+    /// routes.
+    pub last_iface: Option<InterfaceIndex>,
 }
 
 /// Peer ASN and local address of a peer's last established session.
@@ -481,6 +486,7 @@ impl PeerInfo {
             gr_stale_afi_safis: HashSet::new(),
             bmp_session: None,
             last_session: None,
+            last_iface: None,
         }
     }
 
@@ -585,8 +591,8 @@ pub struct BgpServer {
     pub telemetry: Telemetry,
     /// Prometheus scrape listener: its config and task.
     pub(crate) prometheus_listener: Option<(PrometheusConfig, JoinHandle<()>)>,
-    /// Interfaces come from krib, and best routes go to it.
-    krib: KribClient,
+    /// The krib client, and what krib sent us.
+    krib: Krib,
 }
 
 /// The `service` block this daemon owns in ggrt.conf.
@@ -662,7 +668,7 @@ impl BgpServer {
             config_path: None,
             telemetry,
             prometheus_listener: None,
-            krib: KribClient::disconnected(),
+            krib: Krib::disconnected(),
         })
     }
 
@@ -674,7 +680,7 @@ impl BgpServer {
     /// Uses this krib. Without one, the server starts its own, which
     /// installs no routes.
     pub fn set_krib(&mut self, krib: KribClient) {
-        self.krib = krib;
+        self.krib.client = krib;
     }
 
     /// Resolve policies for a peer: user-configured first, then session-type fallback.
@@ -723,8 +729,8 @@ impl BgpServer {
         else {
             return true;
         };
-        match self.krib.interface(name).await {
-            Some(interface) => interface.index.get() == remote_v6.scope_id(),
+        match self.krib.iface(name).await {
+            Some(iface) => iface.index.get() == remote_v6.scope_id(),
             None => {
                 warn!(peer = %remote, interface = %name, "peer interface not found");
                 false
@@ -751,7 +757,8 @@ impl BgpServer {
     /// Run the server until the future is dropped. `ggbgpd` and tests use
     /// this; library code should use `start`.
     pub async fn run(mut self) -> Result<(), Error> {
-        let listener = self.bind().await?;
+        let listener = self.bind()?;
+        self.init().await?;
         ServerThread::spawn(self.serve(listener)).wait().await;
         Ok(())
     }
@@ -763,7 +770,8 @@ impl BgpServer {
     /// dropped.
     pub async fn start(mut self) -> Result<Server, Error> {
         let bgp = self.handle();
-        let listener = self.bind().await?;
+        let listener = self.bind()?;
+        self.init().await?;
         // Swap out the server's own sender so only handles keep the
         // management channel open.
         let (unused_tx, _) = mpsc::channel(1);
@@ -772,7 +780,7 @@ impl BgpServer {
         Ok(bgp)
     }
 
-    async fn bind(&mut self) -> Result<TcpListener, Error> {
+    fn bind(&mut self) -> Result<TcpListener, Error> {
         info!(listen_addr = %self.config.listen_addr, "BGP server starting");
 
         let listener = create_tcp_listener(SocketAddr::new(self.local_addr, self.local_port))
@@ -792,20 +800,25 @@ impl BgpServer {
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         self.setup_listener_tcp_md5(&listener);
+        Ok(listener)
+    }
 
+    /// Starts krib if we have none, and the configured peers and services.
+    async fn init(&mut self) -> Result<(), Error> {
         if !self.krib.is_connected() {
-            let krib_error = |e: krib::KernelError| Error::Internal(format!("krib: {}", e));
+            let krib_error = |e: KernelError| Error::Internal(format!("krib: {}", e));
             let kernel = SystemKernel::new().map_err(krib_error)?;
-            self.krib = krib::start(kernel, RunMode::InterfacesOnly)
+            self.krib.client = start_krib(kernel, RouteInstall::Off)
                 .await
                 .map_err(krib_error)?;
         }
+        self.start_nh_tracking();
         self.init_configured_peers();
         self.init_configured_bmp_servers();
         self.init_configured_rpki_caches();
         self.init_configured_originate_routes();
         self.init_configured_prometheus();
-        Ok(listener)
+        Ok(())
     }
 
     async fn serve(mut self, listener: TcpListener) {
@@ -837,6 +850,10 @@ impl BgpServer {
                 // Handle server operations from peers
                 Some(op) = self.op_rx.recv() => {
                     self.handle_server_op(op).await;
+                }
+
+                Some(event) = self.krib.events_rx.recv() => {
+                    self.handle_krib_event(event).await;
                 }
 
                 _ = metrics_interval.tick() => {
@@ -1301,7 +1318,7 @@ impl BgpServer {
             self.op_tx.clone(),
             local_config,
             config,
-            self.krib.clone(),
+            self.krib.client.clone(),
         );
 
         tokio::spawn(async move {
@@ -1595,7 +1612,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_session_next_hops_come_from_peer_interface() {
+    async fn test_session_next_hops_come_from_peer_iface() {
         // eth0.10 and eth0.20 share eth0's MAC, so their link-local address.
         let vlan = |index, name: &str, v4: &str| InterfaceInfo {
             index: InterfaceIndex::new(index).unwrap(),
@@ -1604,11 +1621,11 @@ mod tests {
             up: true,
         };
         let kernel = MemoryKernel::new();
-        kernel.set_interfaces(vec![
+        kernel.set_ifaces(vec![
             vlan(3, "eth0.10", "10.0.10.1"),
             vlan(4, "eth0.20", "10.0.20.1"),
         ]);
-        let krib = krib::start(kernel, RunMode::InterfacesOnly).await.unwrap();
+        let krib = start_krib(kernel, RouteInstall::Off).await.unwrap();
 
         let cases = [
             ("fe80::2%eth0.10", "10.0.10.1"),
@@ -1624,8 +1641,8 @@ mod tests {
                 .insert_peer(PeerConfig::new(addr, 65001))
                 .unwrap();
             let local_addr = "fe80::1".parse().unwrap();
-            let interface = server.find_session_interface(peer_ip, local_addr).await;
-            let next_hops = server.session_next_hops(peer_ip, local_addr, interface.as_ref());
+            let iface = server.find_session_iface(peer_ip, local_addr).await;
+            let next_hops = server.session_next_hops(peer_ip, local_addr, iface.as_ref());
             assert_eq!(
                 next_hops,
                 LocalNextHops {
@@ -1642,13 +1659,13 @@ mod tests {
     #[tokio::test]
     async fn test_should_accept_peer() {
         let kernel = MemoryKernel::new();
-        kernel.set_interfaces(vec![InterfaceInfo {
+        kernel.set_ifaces(vec![InterfaceInfo {
             index: InterfaceIndex::new(2).unwrap(),
             name: "eth0".to_string(),
             addrs: vec![],
             up: true,
         }]);
-        let krib = krib::start(kernel, RunMode::InterfacesOnly).await.unwrap();
+        let krib = start_krib(kernel, RouteInstall::Off).await.unwrap();
         let eth0_index = 2;
         let ll_v6: Ipv6Addr = "fe80::1".parse().unwrap();
         let v4: IpAddr = "10.0.0.1".parse().unwrap();

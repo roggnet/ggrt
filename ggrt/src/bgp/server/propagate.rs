@@ -12,16 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::krib::forwarding_nh;
 use super::{bmp_route_format, BgpServer, BmpOp, ConnectionInfo};
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::outgoing::{
     batch_announcements, propagate_routes_to_peer, PeerExportContext,
 };
 use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath, Withdrawal};
-use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
+use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, PeerConfig};
-use crate::krib::{InterfaceIndex, KribChange, NextHop, ProtocolRoute, RouteProtocol, Weight};
+use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -37,29 +38,31 @@ impl BgpServer {
 
     /// Installs best route changes and propagates them to peers.
     pub(crate) async fn apply_delta(&mut self, delta: RouteDelta) {
+        self.install_best_routes(&delta.best_changed);
+        self.propagate_routes(delta).await;
+    }
+
+    /// Tells krib the best routes for `keys`.
+    pub(super) fn install_best_routes(&self, keys: &[RouteKey]) {
         let loc = self.rib.loc();
-        let changes: Vec<KribChange> = delta
-            .best_changed
+        let changes: Vec<KribChange> = keys
             .iter()
             .filter_map(|key| {
                 let best = loc.get_best_path(key);
-                let interface = best
+                let iface = best
                     .and_then(|path| path.source().peer_ip())
-                    .and_then(|peer_ip| self.session_interface(peer_ip));
-                krib_change(key, best, interface)
+                    .and_then(|peer_ip| self.session_iface(peer_ip));
+                krib_change(key, best, iface)
             })
             .collect();
         if !changes.is_empty() {
             self.krib.update(changes);
         }
-        self.propagate_routes(delta).await;
     }
 
     /// Kernel index of the interface a peer's last session ran on.
-    fn session_interface(&self, peer_ip: IpAddr) -> Option<InterfaceIndex> {
-        self.peers
-            .get(&peer_ip)
-            .and_then(|peer| peer.conn.interface_index)
+    pub(super) fn session_iface(&self, peer_ip: IpAddr) -> Option<InterfaceIndex> {
+        self.peers.get(&peer_ip)?.last_iface
     }
 
     /// Propagate route changes to all established peers.
@@ -286,50 +289,25 @@ fn local_next_hops(
     }
 }
 
-/// A path's next hop. From a multihop peer, the global one if there is one:
-/// a link-local address works only on the peer's own link. Else the
-/// link-local one if we know its `interface`, then the global one.
-fn protocol_next_hop(path: &Path, interface: Option<InterfaceIndex>) -> Option<NextHop> {
-    let (global, link_local) = match *path.next_hop() {
-        NextHopAddr::Ipv4(addr) => (Some(IpAddr::V4(addr)), None),
-        NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => (None, Some(addr)),
-        NextHopAddr::Ipv6(addr) => (Some(IpAddr::V6(addr)), None),
-        NextHopAddr::Ipv6WithLinkLocal(global, link_local) => {
-            let global = Some(IpAddr::V6(global)).filter(|addr| !addr.is_unspecified());
-            (global, Some(link_local))
-        }
-    };
-    let link_local = link_local
-        .zip(interface)
-        .map(|(addr, interface)| NextHop::LinkLocal(addr, interface));
-    if path.source().is_multihop() {
-        global.map(NextHop::Recursive).or(link_local)
-    } else {
-        link_local.or(global.map(NextHop::Direct))
-    }
-}
-
 /// The krib change for a prefix's best path in BGP's Loc-RIB. No best path,
 /// a locally originated one, or one without a usable next hop is a remove.
-/// Keys other than prefixes are skipped. `interface` is the source session's.
+/// Keys other than prefixes are skipped. `iface` is the source session's.
 fn krib_change(
     key: &RouteKey,
     best: Option<&Arc<Path>>,
-    interface: Option<InterfaceIndex>,
+    iface: Option<InterfaceIndex>,
 ) -> Option<KribChange> {
     let RouteKey::Prefix(prefix) = *key else {
         return None;
     };
-    let next_hop = best
-        .filter(|path| !path.source().is_local())
-        .and_then(|path| protocol_next_hop(path, interface));
-    let Some(next_hop) = next_hop else {
+    let nh = best.and_then(|path| forwarding_nh(path.source(), *path.next_hop(), iface));
+    let Some(nh) = nh else {
         return Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
     };
     Some(KribChange::Set(ProtocolRoute {
         protocol: RouteProtocol::Bgp,
         prefix,
-        nhs: BTreeMap::from([(next_hop, Weight::ONE)]),
+        nhs: BTreeMap::from([(nh, Weight::ONE)]),
     }))
 }
 
@@ -338,6 +316,8 @@ mod tests {
     use super::*;
     use crate::bgp::table::{PathAttrs, RouteSource};
     use crate::bgp::test_helpers::create_test_path_with;
+    use crate::bgp::wire::msg_update::NextHopAddr;
+    use crate::krib::NextHop;
     use crate::net::IpNetwork;
 
     #[test]
@@ -465,9 +445,9 @@ mod tests {
                 set(on_eth1),
             ),
         ];
-        for (name, best, interface, expected) in cases {
+        for (name, best, iface, expected) in cases {
             assert_eq!(
-                krib_change(&RouteKey::Prefix(prefix), best.as_ref(), interface),
+                krib_change(&RouteKey::Prefix(prefix), best.as_ref(), iface),
                 expected,
                 "{}",
                 name

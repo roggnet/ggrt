@@ -346,8 +346,8 @@ impl BgpServer {
         received_open: OpenMessage,
         negotiated_capabilities: PeerCapabilities,
     ) {
-        let interface = self.find_session_interface(peer_ip, local_addr).await;
-        let next_hops = self.session_next_hops(peer_ip, local_addr, interface.as_ref());
+        let iface = self.find_session_iface(peer_ip, local_addr).await;
+        let next_hops = self.session_next_hops(peer_ip, local_addr, iface.as_ref());
 
         if let Some(peer) = self.peers.get_mut(&peer_ip) {
             peer.conn.bgp_id = Some(received_open.bgp_identifier);
@@ -360,7 +360,9 @@ impl BgpServer {
                 next_hops,
             });
             peer.conn.capabilities = Some(negotiated_capabilities);
-            peer.conn.interface_index = interface.map(|interface| interface.index);
+        }
+        if let Some(iface) = iface {
+            self.set_session_iface(peer_ip, iface.index).await;
         }
     }
 
@@ -368,7 +370,7 @@ impl BgpServer {
     /// The peer's interface (`fe80::2%eth1`) comes first: our link-local
     /// address can be on several links. Else the interface that has our
     /// address.
-    pub(super) async fn find_session_interface(
+    pub(super) async fn find_session_iface(
         &self,
         peer_ip: IpAddr,
         local_addr: IpAddr,
@@ -378,28 +380,28 @@ impl BgpServer {
             .find_peer(peer_ip)
             .and_then(|cfg| cfg.interface())
         {
-            Some(name) => self.krib.interface(name).await,
-            None => self.krib.interface_with_addr(local_addr).await,
+            Some(name) => self.krib.iface(name).await,
+            None => self.krib.iface_with_addr(local_addr).await,
         }
     }
 
     /// Our next hops for a session to `peer_ip` from our `local_addr` over
-    /// `interface`.
+    /// `iface`.
     pub(super) fn session_next_hops(
         &self,
         peer_ip: IpAddr,
         local_addr: IpAddr,
-        interface: Option<&InterfaceInfo>,
+        iface: Option<&InterfaceInfo>,
     ) -> LocalNextHops {
-        let on_named_interface = self
+        let on_named_iface = self
             .config
             .find_peer(peer_ip)
             .is_some_and(|cfg| cfg.interface().is_some());
-        let link_local = interface
-            .filter(|_| on_named_interface)
+        let link_local = iface
+            .filter(|_| on_named_iface)
             .and_then(InterfaceInfo::link_local);
-        let addrs = interface
-            .map(|interface| interface.addrs.as_slice())
+        let addrs = iface
+            .map(|iface| iface.addrs.as_slice())
             .unwrap_or_default();
         let (ipv4, ipv6) = match local_addr {
             IpAddr::V4(local) => (Some(local), ipv6_next_hop(addrs)),
@@ -892,48 +894,19 @@ impl BgpServer {
         // AFI/SAFI validation (RFC 4760 Section 7)
         drop_unnegotiated_routes(peer_ip, &mut routes, &negotiated_afi_safis);
 
-        let local_asn = self.config.asn;
-        let peer_cfg = self.config.find_peer(peer_ip).cloned().unwrap_or_default();
-        let max_prefix_for_family: HashMap<AfiSafi, MaxPrefixSetting> = routes
-            .iter()
-            .map(|route| route.route_key().afi_safi())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .filter_map(|af| peer_cfg.effective_max_prefix(&af).map(|s| (af, s)))
-            .collect();
-        let limits: HashMap<AfiSafi, usize> = max_prefix_for_family
-            .iter()
-            .map(|(family, setting)| (*family, setting.limit as usize))
-            .collect();
+        let max_prefix = self.max_prefix_settings(peer_ip, &routes);
         // Treat-as-withdraw routes that fail a check, so they neither stay in
         // adj-rib-in nor count toward max-prefix
         checks.withdraw_invalid(&mut routes);
 
-        // Store routes in adj-rib-in in arrival order (RFC 4271 3.2:
-        // "unprocessed"), scrub eBGP attributes, then apply import policy.
-        let import_policies = peer.import_policies.clone();
-        let vrp_table = &self.vrp_table;
-        let (delta, over_limit) = self.rib.apply_update(
-            peer_ip,
-            &mut routes,
-            &limits,
-            |routes| checks.scrub(routes),
-            |route_key, path| apply_import(vrp_table, local_asn, &import_policies, route_key, path),
-        );
-
-        // Max-prefix: each family uses its own override or falls back to the
-        // peer-level setting.
-        for family in &over_limit {
-            let Some(setting) = max_prefix_for_family.get(family) else {
-                continue;
-            };
-            warn!(%peer_ip, %family, limit = setting.limit, "max prefix limit exceeded");
-            if matches!(setting.action, MaxPrefixAction::Terminate) && peer_cfg.allow_automatic_stop
-            {
-                self.handle_max_prefix_terminate(peer_ip).await;
-                return;
-            }
-            warn!(%peer_ip, %family, "discarding new prefixes over the limit");
+        let (delta, over_limit) = self
+            .import_update(peer_ip, &mut routes, &checks, &max_prefix)
+            .await;
+        if self
+            .enforce_max_prefix(peer_ip, &over_limit, &max_prefix)
+            .await
+        {
+            return;
         }
 
         info!(%peer_ip, "UPDATE processing complete");
@@ -944,6 +917,89 @@ impl BgpServer {
             let (bmp_announced, bmp_withdrawn) = PendingRoute::split(&routes);
             self.send_bmp_route_monitoring(peer_ip, asn, bgp_id, &bmp_withdrawn, &bmp_announced);
         }
+    }
+
+    /// The max-prefix setting of each family in `routes`: its own, or else the
+    /// peer's.
+    fn max_prefix_settings(
+        &self,
+        peer_ip: IpAddr,
+        routes: &[PendingRoute],
+    ) -> HashMap<AfiSafi, MaxPrefixSetting> {
+        let Some(peer_cfg) = self.config.find_peer(peer_ip) else {
+            return HashMap::new();
+        };
+        let families: HashSet<AfiSafi> = routes
+            .iter()
+            .map(|route| route.route_key().afi_safi())
+            .collect();
+        families
+            .into_iter()
+            .filter_map(|family| Some((family, peer_cfg.effective_max_prefix(&family)?)))
+            .collect()
+    }
+
+    /// Log the families over their limit, and terminate the session if
+    /// configured to. Returns true if it was terminated.
+    async fn enforce_max_prefix(
+        &mut self,
+        peer_ip: IpAddr,
+        over_limit: &HashSet<AfiSafi>,
+        max_prefix: &HashMap<AfiSafi, MaxPrefixSetting>,
+    ) -> bool {
+        let allow_automatic_stop = self
+            .config
+            .find_peer(peer_ip)
+            .is_some_and(|peer_cfg| peer_cfg.allow_automatic_stop);
+        for family in over_limit {
+            let Some(setting) = max_prefix.get(family) else {
+                continue;
+            };
+            warn!(%peer_ip, %family, limit = setting.limit, "max prefix limit exceeded");
+            if matches!(setting.action, MaxPrefixAction::Terminate) && allow_automatic_stop {
+                self.handle_max_prefix_terminate(peer_ip).await;
+                return true;
+            }
+            warn!(%peer_ip, %family, "discarding new prefixes over the limit");
+        }
+        false
+    }
+
+    /// Store routes in adj-rib-in in arrival order (RFC 4271 Section 3.2:
+    /// "unprocessed"), scrub eBGP attributes, then apply import policy and
+    /// the next hop check. Routes that are rejected stay in adj-rib-in only.
+    /// Returns the delta and the families over their limit.
+    async fn import_update(
+        &mut self,
+        peer_ip: IpAddr,
+        routes: &mut Vec<PendingRoute>,
+        checks: &IngressChecks,
+        max_prefix: &HashMap<AfiSafi, MaxPrefixSetting>,
+    ) -> (RouteDelta, HashSet<AfiSafi>) {
+        let limits: HashMap<AfiSafi, usize> = max_prefix
+            .iter()
+            .map(|(family, setting)| (*family, setting.limit as usize))
+            .collect();
+        self.track_announced(peer_ip, routes).await;
+        let Some(peer) = self.peers.get(&peer_ip) else {
+            return (RouteDelta::new(), HashSet::new());
+        };
+        let iface = self.session_iface(peer_ip);
+        let local_asn = self.config.asn;
+        let vrp_table = &self.vrp_table;
+        let krib = &self.krib;
+        self.rib.apply_update(
+            peer_ip,
+            routes,
+            &limits,
+            |routes| checks.scrub(routes),
+            |route_key, path| {
+                if !apply_import(vrp_table, local_asn, &peer.import_policies, route_key, path) {
+                    return None;
+                }
+                krib.igp_metric(iface, route_key, path)
+            },
+        )
     }
 
     /// Handle VRP table update from RtrManager. Apply diff to VrpTable and
@@ -980,9 +1036,9 @@ impl BgpServer {
         }
     }
 
-    /// Re-run import policy on one peer's adj-rib-in, on the routes at
-    /// `keys` or on all of them. Stale paths of families in the LLGR phase
-    /// get the LLGR treatment again (RFC 9494 Section 4.2).
+    /// Re-run import policy and the next hop check on one peer's adj-rib-in,
+    /// on the routes at `keys` or on all of them. Stale paths of families in
+    /// the LLGR phase get the LLGR treatment again (RFC 9494 Section 4.2).
     pub(super) fn reapply_import_policy(
         &mut self,
         peer_ip: IpAddr,
@@ -990,6 +1046,8 @@ impl BgpServer {
     ) -> RouteDelta {
         let local_asn = self.config.asn;
         let vrp_table = &self.vrp_table;
+        let krib = &self.krib;
+        let iface = self.session_iface(peer_ip);
         let Some(peer) = self.peers.get(&peer_ip) else {
             return RouteDelta::new();
         };
@@ -1009,12 +1067,14 @@ impl BgpServer {
             },
             |route_key, path| {
                 if !apply_import(vrp_table, local_asn, import_policies, route_key, path) {
-                    return false;
+                    return None;
                 }
-                if path.stale && llgr_families.contains(&route_key.afi_safi()) {
-                    return filter_and_mark_llgr_stale(path);
+                let igp_metric = krib.igp_metric(iface, route_key, path)?;
+                let in_llgr = path.stale && llgr_families.contains(&route_key.afi_safi());
+                if in_llgr && !filter_and_mark_llgr_stale(path) {
+                    return None;
                 }
-                true
+                Some(igp_metric)
             },
         )
     }

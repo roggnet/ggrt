@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::WeakUnboundedSender;
 
-use super::interface::{InterfaceIndex, InterfaceInfo};
+use super::iface::{InterfaceIndex, InterfaceInfo};
 use super::{KernelRoute, KribOp, Weight};
 use crate::net::IpNetwork;
 
@@ -219,9 +219,7 @@ pub trait Kernel: Send + 'static {
     fn routes(&mut self) -> impl Future<Output = Result<Vec<FibRoute>, KernelError>> + Send;
 
     /// Every interface and its addresses.
-    fn interfaces(
-        &mut self,
-    ) -> impl Future<Output = Result<Vec<InterfaceInfo>, KernelError>> + Send;
+    fn ifaces(&mut self) -> impl Future<Output = Result<Vec<InterfaceInfo>, KernelError>> + Send;
 
     /// Sends `events` each change in the kernel, until krib is gone: to
     /// interfaces, and to routes others make.

@@ -2672,7 +2672,13 @@ mod tests {
                 RouteKey::Prefix(prefix),
                 path,
             ))];
-            rib.apply_update(peer_ip, &mut routes, &HashMap::new(), |_| {}, |_, _| true);
+            rib.apply_update(
+                peer_ip,
+                &mut routes,
+                &HashMap::new(),
+                |_| {},
+                |_, _| Some(0),
+            );
         }
         let loc_rib = rib.loc();
         assert_eq!(loc_rib.get_all_paths(&RouteKey::Prefix(prefix)).len(), 2);
