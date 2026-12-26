@@ -20,8 +20,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use libc::{
     c_int, c_void, nlmsghdr, rtattr, sock_filter, sock_fprog, sockaddr_nl, socklen_t, AF_NETLINK,
-    BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, NETLINK_ROUTE, SOCK_CLOEXEC,
-    SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET, SO_RCVBUF,
+    BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, NETLINK_ROUTE, NLMSG_ERROR,
+    NLM_F_ACK, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET, SO_RCVBUF,
 };
 use tokio::io::unix::AsyncFd;
 use tracing::warn;
@@ -208,8 +208,44 @@ pub(super) fn write_header(buf: &mut [u8], msg_type: u16, flags: u16) {
     buf[0..4].copy_from_slice(&len.to_ne_bytes());
     buf[4..6].copy_from_slice(&msg_type.to_ne_bytes());
     buf[6..8].copy_from_slice(&flags.to_ne_bytes());
-    // Sequence number and port ID: unused, we have one request at a time.
+    // Sequence number and port ID: unused, except in a batch of requests.
     buf[8..16].fill(0);
+}
+
+/// Requests as one message. Each has its index as sequence number, and only the
+/// last asks for an ACK: the kernel always replies to those that fail.
+pub(super) fn encode_batch(requests: &[Vec<u8>]) -> Vec<u8> {
+    let mut batch = Vec::with_capacity(requests.iter().map(|request| align(request.len())).sum());
+    for (idx, request) in requests.iter().enumerate() {
+        let start = batch.len();
+        batch.extend_from_slice(request);
+        batch.resize(align(batch.len()), 0);
+        let mut flags = read_u16(&request[6..]) & !(NLM_F_ACK as u16);
+        if idx + 1 == requests.len() {
+            flags |= NLM_F_ACK as u16;
+        }
+        batch[start + 6..start + 8].copy_from_slice(&flags.to_ne_bytes());
+        batch[start + 8..start + 12].copy_from_slice(&(idx as u32).to_ne_bytes());
+    }
+    batch
+}
+
+/// Saves the results in a datagram of replies to a batch. Returns true after the
+/// reply to its last request.
+pub(super) fn read_batch_replies(buf: &[u8], results: &mut [Result<(), KernelError>]) -> bool {
+    for reply in parse_nlmsgs(buf) {
+        if reply.msg_type != NLMSG_ERROR as u16 {
+            continue;
+        }
+        let idx = reply.sequence as usize;
+        if let Some(result) = results.get_mut(idx) {
+            *result = nlmsgerr_result(reply.payload);
+        }
+        if idx + 1 == results.len() {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn push_attr(buf: &mut Vec<u8>, attr_type: u16, data: &[u8]) {
@@ -227,6 +263,7 @@ pub(super) fn align(len: usize) -> usize {
 pub(super) struct NetlinkMessage<'a> {
     pub(super) msg_type: u16,
     pub(super) flags: u16,
+    pub(super) sequence: u32,
     pub(super) payload: &'a [u8],
 }
 
@@ -242,6 +279,7 @@ pub(super) fn parse_nlmsgs(buf: &[u8]) -> Vec<NetlinkMessage<'_>> {
         messages.push(NetlinkMessage {
             msg_type: read_u16(&buf[offset + 4..]),
             flags: read_u16(&buf[offset + 6..]),
+            sequence: read_u32(&buf[offset + 8..]),
             payload: &buf[offset + NLMSG_HDRLEN..offset + len],
         });
         offset += align(len);

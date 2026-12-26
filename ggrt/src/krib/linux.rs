@@ -14,6 +14,7 @@
 
 //! Linux kernel: routes and interface events over rtnetlink.
 
+use std::iter;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -35,8 +36,8 @@ use super::kernel::{
     KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, Via, WATCH_RETRY,
 };
 use super::linux_netlink::{
-    align, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32,
-    write_header, NetlinkSocket, NLMSG_HDRLEN,
+    align, encode_batch, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr,
+    read_batch_replies, read_u16, read_u32, write_header, NetlinkSocket, NLMSG_HDRLEN,
 };
 use super::linux_nh::{
     decode_nh, encode_delete_nh, encode_group, encode_nh, is_ours, NHMSG_LEN, RTM_DELNEXTHOP,
@@ -67,7 +68,16 @@ const CREATE_FLAGS: u16 = (NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
 /// Replaces a next hop group. Fails if it is gone.
 const REPLACE_FLAGS: u16 = (NLM_F_REQUEST | NLM_F_ACK | NLM_F_REPLACE) as u16;
 
+/// Most requests sent at once.
+const MAX_BATCH_REQUESTS: usize = 128;
+/// Most bytes sent at once, unless one request is larger.
+const MAX_BATCH_LEN: usize = 16 * 1024;
+
 const RECV_BUF_LEN: usize = 64 * 1024;
+
+/// Kernel receive buffer of the write socket, so the replies fit if every
+/// request of a batch fails.
+const WRITE_SOCKET_BUF_LEN: usize = 1024 * 1024;
 
 /// Kernel receive buffer of the event socket, so a burst of others' route
 /// changes fits.
@@ -79,8 +89,8 @@ const EVENT_GROUPS: u32 =
         as u32
         | RTMGRP_NEXTHOP;
 
-/// Routes in the main table over netlink, and interfaces. One request at
-/// a time: we read a request's replies before sending the next.
+/// Routes in the main table over netlink, and interfaces. We send routes in
+/// batches, and read the replies before sending the next.
 pub struct LinuxKernel {
     socket: NetlinkSocket,
     /// The write socket's port ID, shared with the watcher so its filter
@@ -91,7 +101,7 @@ pub struct LinuxKernel {
 
 impl LinuxKernel {
     pub fn new() -> Result<Self, KernelError> {
-        let socket = NetlinkSocket::open(0)?;
+        let socket = open_write_socket()?;
         let port_id = Arc::new(AtomicU32::new(socket.port_id()?));
         Ok(LinuxKernel {
             socket,
@@ -109,6 +119,39 @@ impl LinuxKernel {
                 if reply.msg_type == NLMSG_ERROR as u16 {
                     return nlmsgerr_result(reply.payload);
                 }
+            }
+        }
+    }
+
+    /// Sends requests in batches. Returns the result of each.
+    async fn request_all(&mut self, requests: &[Vec<u8>]) -> Vec<Result<(), KernelError>> {
+        let mut results = Vec::with_capacity(requests.len());
+        for batch in batches(requests) {
+            match self.request_batch(batch).await {
+                Ok(replies) => results.extend(replies),
+                // Any of them may have worked. Sent again, each tells.
+                Err(err) => {
+                    warn!(%err, "failed to write routes in a batch, writing them one by one");
+                    for request in batch {
+                        results.push(self.request(request).await);
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// Fails on a socket error: then we don't know which requests worked.
+    async fn request_batch(
+        &mut self,
+        batch: &[Vec<u8>],
+    ) -> Result<Vec<Result<(), KernelError>>, KernelError> {
+        self.send(&encode_batch(batch)).await?;
+        let mut results = vec![Ok(()); batch.len()];
+        loop {
+            let len = self.recv().await?;
+            if read_batch_replies(&self.recv_buf[..len], &mut results) {
+                return Ok(results);
             }
         }
     }
@@ -134,7 +177,7 @@ impl LinuxKernel {
     }
 
     fn reopen(&mut self) {
-        let opened = NetlinkSocket::open(0)
+        let opened = open_write_socket()
             .and_then(|socket| socket.port_id().map(|port_id| (socket, port_id)));
         match opened {
             Ok((socket, port_id)) => {
@@ -189,11 +232,8 @@ impl Kernel for LinuxKernel {
         metric: u32,
         routes: &[KernelRoute],
     ) -> Vec<Result<(), KernelError>> {
-        let mut results = Vec::with_capacity(routes.len());
-        for route in routes {
-            results.push(self.request(&encode_add(metric, route)).await);
-        }
-        results
+        let requests = routes.iter().map(|route| encode_add(metric, route));
+        self.request_all(&requests.collect::<Vec<_>>()).await
     }
 
     async fn delete_routes(
@@ -201,11 +241,8 @@ impl Kernel for LinuxKernel {
         metric: u32,
         prefixes: &[IpNetwork],
     ) -> Vec<Result<(), KernelError>> {
-        let mut results = Vec::with_capacity(prefixes.len());
-        for prefix in prefixes {
-            results.push(self.request(&encode_delete(metric, prefix)).await);
-        }
-        results
+        let requests = prefixes.iter().map(|prefix| encode_delete(metric, prefix));
+        self.request_all(&requests.collect::<Vec<_>>()).await
     }
 
     async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
@@ -272,6 +309,28 @@ impl Kernel for LinuxKernel {
         tokio::spawn(watch(socket, self.port_id.clone(), events_tx));
         Ok(())
     }
+}
+
+fn open_write_socket() -> Result<NetlinkSocket, KernelError> {
+    let socket = NetlinkSocket::open(0)?;
+    socket.set_receive_buffer(WRITE_SOCKET_BUF_LEN);
+    Ok(socket)
+}
+
+/// Splits requests into those to send at once.
+fn batches(requests: &[Vec<u8>]) -> impl Iterator<Item = &[Vec<u8>]> {
+    let mut rest = requests;
+    iter::from_fn(move || {
+        let mut len = 0;
+        let fitting = rest.iter().take(MAX_BATCH_REQUESTS).take_while(|request| {
+            len += align(request.len());
+            len <= MAX_BATCH_LEN
+        });
+        let count = fitting.count().max(1).min(rest.len());
+        let (batch, others) = rest.split_at(count);
+        rest = others;
+        (!batch.is_empty()).then_some(batch)
+    })
 }
 
 /// A socket for link, address, route and next hop events, without those of
@@ -622,6 +681,51 @@ mod tests {
                     .collect(),
             ),
         }
+    }
+
+    #[test]
+    fn test_batches() {
+        // (name, length of each request, requests per batch)
+        let cases = [
+            ("none", vec![], vec![]),
+            ("few", vec![60; 3], vec![3]),
+            ("many", vec![60; 300], vec![128, 128, 44]),
+            ("long", vec![6000; 5], vec![2, 2, 1]),
+            ("too long for a batch", vec![60, 20_000, 60], vec![1, 1, 1]),
+        ];
+        for (name, lens, expected) in cases {
+            let requests: Vec<Vec<u8>> = lens.iter().map(|len| vec![0; *len]).collect();
+            let sizes: Vec<usize> = batches(&requests).map(<[_]>::len).collect();
+            assert_eq!(sizes, expected, "{}", name);
+        }
+    }
+
+    #[test]
+    fn test_batch_round_trip() {
+        let requests = ["10.0.0.0/24", "10.0.1.0/25", "2001:db8::/32"]
+            .map(|prefix| encode_delete(20, &net(prefix)));
+        let batch = encode_batch(&requests);
+        let messages = parse_nlmsgs(&batch);
+        assert_eq!(messages.len(), requests.len());
+        for (idx, (message, request)) in messages.iter().zip(&requests).enumerate() {
+            assert_eq!(message.msg_type, RTM_DELROUTE);
+            assert_eq!(message.sequence, idx as u32);
+            let wants_ack = message.flags & NLM_F_ACK as u16 != 0;
+            assert_eq!(wants_ack, idx == requests.len() - 1);
+            assert_eq!(message.payload, &request[NLMSG_HDRLEN..]);
+        }
+
+        let reply = |idx: u32, errno: i32| {
+            let mut buf = vec![0; NLMSG_HDRLEN];
+            buf.extend_from_slice(&(-errno).to_ne_bytes());
+            write_header(&mut buf, NLMSG_ERROR as u16, 0);
+            buf[8..12].copy_from_slice(&idx.to_ne_bytes());
+            buf
+        };
+        let mut results = vec![Ok(()); requests.len()];
+        assert!(!read_batch_replies(&reply(1, libc::ESRCH), &mut results));
+        assert!(read_batch_replies(&reply(2, 0), &mut results));
+        assert_eq!(results, [Ok(()), Err(KernelError::NotFound), Ok(())]);
     }
 
     #[test]
