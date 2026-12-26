@@ -17,8 +17,8 @@
 
 use ggrt::krib::{
     self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, Kernel,
-    KernelError, KernelEvent, KernelEventSender, KernelRoute, KribChange, NextHop, ProtocolRoute,
-    RouteInstall, RouteProtocol, Via, Weight,
+    KernelError, KernelEvent, KernelEventSender, KernelRoute, KribChange, NextHop, NextHopGroupId,
+    NextHopId, NextHopObject, ProtocolRoute, RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::collections::BTreeMap;
@@ -38,7 +38,10 @@ const MAX_BACKLOG: usize = 10 * BATCH;
 
 /// Accepts every route and keeps none, so memory is krib's own.
 struct CountingKernel {
+    /// Of routes and next hop groups.
     writes: Arc<AtomicUsize>,
+    /// Whether it has next hop groups.
+    nh_groups: bool,
     subscribers: UnboundedSender<KernelEventSender>,
 }
 
@@ -61,6 +64,44 @@ impl Kernel for CountingKernel {
     }
 
     async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
+        if self.nh_groups {
+            Ok(Vec::new())
+        } else {
+            Err(KernelError::Unsupported)
+        }
+    }
+
+    async fn create_nh(&mut self, _id: NextHopId, _gateway: &Gateway) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn create_nh_group(
+        &mut self,
+        _id: NextHopGroupId,
+        _members: &[(NextHopId, Weight)],
+    ) -> Result<(), KernelError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn replace_nh_group(
+        &mut self,
+        _id: NextHopGroupId,
+        _members: &[(NextHopId, Weight)],
+    ) -> Result<(), KernelError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn delete_nh(&mut self, _id: NextHopId) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn delete_nh_group(&mut self, _id: NextHopGroupId) -> Result<(), KernelError> {
         Ok(())
     }
 
@@ -106,6 +147,7 @@ fn kernel_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
             }),
             weight: Weight::ONE,
         }],
+        nh_group: None,
     }
 }
 
@@ -141,11 +183,12 @@ async fn wait_for_writes(writes: &AtomicUsize, expected: usize) {
         .unwrap_or_else(|_| panic!("{} of {} writes", writes.load(Ordering::Relaxed), expected));
 }
 
-async fn run(next_hops: usize) {
+async fn run(next_hops: usize, nh_groups: bool) {
     let writes = Arc::new(AtomicUsize::new(0));
     let (subscribers, mut subscribed): (_, UnboundedReceiver<_>) = mpsc::unbounded_channel();
     let kernel = CountingKernel {
         writes: Arc::clone(&writes),
+        nh_groups,
         subscribers,
     };
     let krib = krib::start(kernel, RouteInstall::On { metric: 20 })
@@ -163,10 +206,13 @@ async fn run(next_hops: usize) {
         );
         wait_for_writes(&writes, first.saturating_sub(MAX_BACKLOG)).await;
     }
-    wait_for_writes(&writes, PREFIXES).await;
+    // All next hops have one gateway, so they share a group.
+    let group_writes = usize::from(nh_groups);
+    wait_for_writes(&writes, PREFIXES + group_writes).await;
     println!(
-        "RESULT krib next_hops={} phase=load ms={} rss_mb={}",
+        "RESULT krib next_hops={} nh_groups={} phase=load ms={} rss_mb={}",
         next_hops,
+        nh_groups,
         started.elapsed().as_millis(),
         rss_mb() - rss_before
     );
@@ -180,25 +226,33 @@ async fn run(next_hops: usize) {
         let mut times = Vec::new();
         for round in 0..6 {
             let before = writes.load(Ordering::Relaxed);
+            // With groups, one write moves the routes. The first time one next
+            // hop moves, it leaves the others' group, which rewrites its routes.
+            let expected = match (nh_groups, name, round) {
+                (false, ..) => affected,
+                (true, "one", 0) => affected + 1,
+                (true, ..) => 1,
+            };
             let gateway = format!("192.0.2.{}", 100 + round);
             let started = Instant::now();
             let changed = KernelEvent::RouteReplaced(kernel_route(prefix, Some(&gateway)));
             assert!(events.send(changed));
-            wait_for_writes(&writes, before + affected).await;
+            wait_for_writes(&writes, before + expected).await;
             times.push(started.elapsed().as_micros());
             // Answered between writes: any extra ones are counted by now.
             krib.stats().await;
             assert_eq!(
                 writes.load(Ordering::Relaxed),
-                before + affected,
+                before + expected,
                 "{}",
                 name
             );
         }
         times.sort();
         println!(
-            "RESULT krib next_hops={} phase=flap_{} routes={} min_us={} median_us={} max_us={} rss_mb={}",
+            "RESULT krib next_hops={} nh_groups={} phase=flap_{} routes={} min_us={} median_us={} max_us={} rss_mb={}",
             next_hops,
+            nh_groups,
             name,
             affected,
             times[0],
@@ -212,10 +266,20 @@ async fn run(next_hops: usize) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_krib_1k_next_hops() {
-    run(1000).await;
+    run(1000, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_krib_1k_next_hops_in_groups() {
+    run(1000, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_krib_10k_next_hops() {
-    run(10_000).await;
+    run(10_000, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_krib_10k_next_hops_in_groups() {
+    run(10_000, true).await;
 }

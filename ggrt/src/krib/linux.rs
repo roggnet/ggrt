@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use libc::{
-    AF_INET, AF_INET6, AF_UNSPEC, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
+    AF_INET, AF_INET6, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
     NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY,
     RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE,
     RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR,
@@ -32,13 +32,17 @@ use tracing::warn;
 use super::iface::{read_ifaces, InterfaceIndex, InterfaceInfo};
 use super::kernel::{
     FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent,
-    KernelEventSender, Via, WATCH_RETRY,
+    KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, Via, WATCH_RETRY,
 };
 use super::linux_netlink::{
     align, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32,
     write_header, NetlinkSocket, NLMSG_HDRLEN,
 };
-use super::{KernelNextHop, KernelRoute, Weight};
+use super::linux_nh::{
+    decode_nh, encode_delete_nh, encode_group, encode_nh, is_ours, NHMSG_LEN, RTM_DELNEXTHOP,
+    RTM_GETNEXTHOP, RTM_NEWNEXTHOP,
+};
+use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// Kernel protocol ID of our routes (`proto ggrt`).
@@ -52,7 +56,16 @@ const RTNH_LEN: usize = 8;
 /// Missing from libc for musl.
 const RTA_VIA: u16 = 18;
 const RTA_ENCAP: u16 = 22;
-const RTNH_F_ONLINK: u8 = 4;
+/// A next hop's id.
+const RTA_NH_ID: u16 = 30;
+pub(super) const RTNH_F_ONLINK: u8 = 4;
+/// Changes to next hops and their groups.
+const RTMGRP_NEXTHOP: u32 = 1 << 31;
+
+/// Creates a next hop or group. Fails if the id is taken.
+const CREATE_FLAGS: u16 = (NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL) as u16;
+/// Replaces a next hop group. Fails if it is gone.
+const REPLACE_FLAGS: u16 = (NLM_F_REQUEST | NLM_F_ACK | NLM_F_REPLACE) as u16;
 
 const RECV_BUF_LEN: usize = 64 * 1024;
 
@@ -60,10 +73,11 @@ const RECV_BUF_LEN: usize = 64 * 1024;
 /// changes fits.
 const EVENT_SOCKET_BUF_LEN: usize = 32 * 1024 * 1024;
 
-/// Netlink groups of link, address and route changes.
+/// Netlink groups of link, address, route and next hop changes.
 const EVENT_GROUPS: u32 =
     (RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE)
-        as u32;
+        as u32
+        | RTMGRP_NEXTHOP;
 
 /// Routes in the main table over netlink, and interfaces. One request at
 /// a time: we read a request's replies before sending the next.
@@ -133,24 +147,35 @@ impl LinuxKernel {
 
     /// Every route in the main table, IPv4 and IPv6.
     async fn dump_routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        let mut message = vec![0u8; NLMSG_HDRLEN + RTMSG_LEN];
-        // Family: AF_UNSPEC dumps every family.
-        message[NLMSG_HDRLEN] = AF_UNSPEC as u8;
+        self.dump(RTM_GETROUTE, RTMSG_LEN, RTM_NEWROUTE, decode_route)
+            .await
+    }
+
+    /// Sends a dump request with a zeroed body of `body_len` bytes: AF_UNSPEC,
+    /// every family. Returns the replies of type `reply_type` that decode.
+    async fn dump<T>(
+        &mut self,
+        request_type: u16,
+        body_len: usize,
+        reply_type: u16,
+        decode: fn(&[u8]) -> Option<T>,
+    ) -> Result<Vec<T>, KernelError> {
+        let mut message = vec![0u8; NLMSG_HDRLEN + body_len];
         write_header(
             &mut message,
-            RTM_GETROUTE,
+            request_type,
             (NLM_F_REQUEST | NLM_F_DUMP) as u16,
         );
         self.send(&message).await?;
 
-        let mut routes = Vec::new();
+        let mut decoded = Vec::new();
         loop {
             let len = self.recv().await?;
             for reply in parse_nlmsgs(&self.recv_buf[..len]) {
                 match reply.msg_type {
-                    t if t == NLMSG_DONE as u16 => return Ok(routes),
+                    t if t == NLMSG_DONE as u16 => return Ok(decoded),
                     t if t == NLMSG_ERROR as u16 => nlmsgerr_result(reply.payload)?,
-                    RTM_NEWROUTE => routes.extend(decode_route(reply.payload)),
+                    t if t == reply_type => decoded.extend(decode(reply.payload)),
                     _ => {}
                 }
             }
@@ -203,6 +228,41 @@ impl Kernel for LinuxKernel {
         self.dump_routes().await
     }
 
+    /// Linux has next hops and groups since 5.3. Before that, this fails.
+    async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
+        self.dump(RTM_GETNEXTHOP, NHMSG_LEN, RTM_NEWNEXTHOP, decode_nh)
+            .await
+    }
+
+    async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError> {
+        self.request(&encode_nh(id, gateway, CREATE_FLAGS)).await
+    }
+
+    async fn create_nh_group(
+        &mut self,
+        id: NextHopGroupId,
+        members: &[(NextHopId, Weight)],
+    ) -> Result<(), KernelError> {
+        self.request(&encode_group(id, members, CREATE_FLAGS)).await
+    }
+
+    async fn replace_nh_group(
+        &mut self,
+        id: NextHopGroupId,
+        members: &[(NextHopId, Weight)],
+    ) -> Result<(), KernelError> {
+        self.request(&encode_group(id, members, REPLACE_FLAGS))
+            .await
+    }
+
+    async fn delete_nh(&mut self, id: NextHopId) -> Result<(), KernelError> {
+        self.request(&encode_delete_nh(id.into())).await
+    }
+
+    async fn delete_nh_group(&mut self, id: NextHopGroupId) -> Result<(), KernelError> {
+        self.request(&encode_delete_nh(id.into())).await
+    }
+
     async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
         read_ifaces().map_err(io_error)
     }
@@ -214,8 +274,8 @@ impl Kernel for LinuxKernel {
     }
 }
 
-/// A socket for link, address and route events, without those of writes on
-/// the socket with port ID `own`.
+/// A socket for link, address, route and next hop events, without those of
+/// writes on the socket with port ID `own`.
 fn open_event_socket(own: u32) -> Result<NetlinkSocket, KernelError> {
     let socket = NetlinkSocket::open(EVENT_GROUPS)?;
     socket.set_receive_buffer(EVENT_SOCKET_BUF_LEN);
@@ -268,13 +328,16 @@ async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: Kernel
 }
 
 /// The events in a datagram: one `InterfacesChanged` for any link or
-/// address messages, and a route event for each route message.
+/// address messages, one `NextHopGroupsChanged` for any about our next
+/// hops, and a route event for each route message.
 fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     let mut events = Vec::new();
     let mut ifaces_changed = false;
+    let mut nh_groups_changed = false;
     for message in parse_nlmsgs(buf) {
         match message.msg_type {
             RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => ifaces_changed = true,
+            RTM_NEWNEXTHOP | RTM_DELNEXTHOP => nh_groups_changed |= is_ours(message.payload),
             RTM_NEWROUTE => {
                 let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
                     KernelEvent::RouteReplaced
@@ -289,21 +352,30 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
             _ => {}
         }
     }
+    if nh_groups_changed {
+        events.push(KernelEvent::NextHopGroupsChanged);
+    }
     if ifaces_changed {
         events.insert(0, KernelEvent::InterfacesChanged);
     }
     events
 }
 
-/// An add or replace of our route with kernel metric `metric`. Its next
-/// hops go in `RTA_MULTIPATH`, even a single one.
+/// An add or replace of our route with kernel metric `metric`. It names its
+/// next hop group. Without one, its next hops go in `RTA_MULTIPATH`, even a
+/// single one.
 fn encode_add(metric: u32, route: &KernelRoute) -> Vec<u8> {
     let mut buf = encode_rtmsg(metric, &route.prefix, RT_SCOPE_UNIVERSE, RTN_UNICAST);
-    let mut multipath = Vec::new();
-    for next_hop in &route.nhs {
-        push_rtnexthop(&mut multipath, &route.prefix, next_hop);
+    match &route.nhs {
+        KernelNextHops::Group(id) => push_attr(&mut buf, RTA_NH_ID, &id.get().to_ne_bytes()),
+        KernelNextHops::Inline(nhs) => {
+            let mut multipath = Vec::new();
+            for nh in nhs {
+                push_rtnexthop(&mut multipath, &route.prefix, nh);
+            }
+            push_attr(&mut buf, RTA_MULTIPATH, &multipath);
+        }
     }
-    push_attr(&mut buf, RTA_MULTIPATH, &multipath);
     let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
     write_header(&mut buf, RTM_NEWROUTE, flags as u16);
     buf
@@ -400,6 +472,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
     let mut dst = None;
     let mut metric = 0;
     let mut multipath = None;
+    let mut nh_id = None;
     let attrs = &payload[RTMSG_LEN..];
     for (attr_type, data) in parse_rtattrs(attrs) {
         match attr_type {
@@ -407,6 +480,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
             RTA_PRIORITY if data.len() >= 4 => metric = read_u32(data),
             RTA_TABLE if data.len() >= 4 => table = read_u32(data),
             RTA_MULTIPATH => multipath = Some(data),
+            RTA_NH_ID if data.len() >= 4 => nh_id = NextHopGroupId::new(read_u32(data)),
             _ => {}
         }
     }
@@ -432,12 +506,14 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
             .collect(),
         _ => Vec::new(),
     };
+    let ours = protocol == RTPROT_GGRT;
     Some(FibRoute {
         prefix,
         metric,
-        ours: protocol == RTPROT_GGRT,
+        ours,
         kind,
         nhs,
+        nh_group: nh_id.filter(|_| ours),
     })
 }
 
@@ -494,7 +570,7 @@ fn decode_multipath(mut data: &[u8]) -> Vec<FibNextHop> {
     nhs
 }
 
-fn ip_addr(data: &[u8]) -> Option<IpAddr> {
+pub(super) fn ip_addr(data: &[u8]) -> Option<IpAddr> {
     match data.len() {
         4 => ipv4(data).map(IpAddr::V4),
         16 => ipv6(data).map(IpAddr::V6),
@@ -521,9 +597,6 @@ mod tests {
     use std::slice;
     use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
 
-    /// `RTA_NH_ID`, a next hop object's id.
-    const RTA_NH_ID: u16 = 30;
-
     fn net(s: &str) -> IpNetwork {
         s.parse().unwrap()
     }
@@ -536,17 +609,18 @@ mod tests {
     fn ecmp_route(prefix: &str, nhs: &[(&str, u32)]) -> KernelRoute {
         KernelRoute {
             prefix: net(prefix),
-            nhs: nhs
-                .iter()
-                .map(|(gateway, ifindex)| KernelNextHop {
-                    gateway: Gateway {
-                        addr: gateway.parse().unwrap(),
-                        ifindex: iface_index(*ifindex),
-                        onlink: false,
-                    },
-                    weight: Weight::ONE,
-                })
-                .collect(),
+            nhs: KernelNextHops::Inline(
+                nhs.iter()
+                    .map(|(gateway, ifindex)| KernelNextHop {
+                        gateway: Gateway {
+                            addr: gateway.parse().unwrap(),
+                            ifindex: iface_index(*ifindex),
+                            onlink: false,
+                        },
+                        weight: Weight::ONE,
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -596,7 +670,7 @@ mod tests {
         let buf = encode_add(
             20,
             &KernelRoute {
-                nhs: vec![
+                nhs: KernelNextHops::Inline(vec![
                     KernelNextHop {
                         gateway: Gateway {
                             addr: "192.0.2.1".parse().unwrap(),
@@ -613,7 +687,7 @@ mod tests {
                         },
                         weight: Weight::MAX,
                     },
-                ],
+                ]),
                 ..ecmp_route("10.0.0.0/24", &[])
             },
         );
@@ -629,6 +703,23 @@ mod tests {
         assert!(!attrs
             .iter()
             .any(|(attr_type, _)| *attr_type == RTA_GATEWAY || *attr_type == RTA_OIF));
+    }
+
+    #[test]
+    fn test_nh_group_round_trip() {
+        for prefix in ["10.0.0.0/24", "2001:db8::/32"] {
+            let route = KernelRoute {
+                nhs: KernelNextHops::Group(NextHopGroupId::new(210_000_001).unwrap()),
+                ..route(prefix, "fe80::1", 2)
+            };
+            let buf = encode_add(20, &route);
+            let attrs = parse_rtattrs(&buf[NLMSG_HDRLEN + RTMSG_LEN..]);
+            let types: Vec<u16> = attrs.iter().map(|(attr_type, _)| *attr_type).collect();
+            // The kernel refuses next hops next to an id.
+            assert_eq!(types, vec![RTA_TABLE, RTA_DST, RTA_PRIORITY, RTA_NH_ID]);
+            let decoded = decode_route(&buf[NLMSG_HDRLEN..]).unwrap();
+            assert!(route.matches(&decoded), "{}", prefix);
+        }
     }
 
     #[test]
@@ -696,8 +787,17 @@ mod tests {
             ("10.0.0.0/24", "198.51.100.1"),
             ("2001:db8::/32", "2001:db8:1::1"),
         ] {
-            let mut route = route(prefix, gateway, 2);
-            route.nhs[0].gateway.onlink = true;
+            let route = KernelRoute {
+                prefix: net(prefix),
+                nhs: KernelNextHops::Inline(vec![KernelNextHop {
+                    gateway: Gateway {
+                        addr: gateway.parse().unwrap(),
+                        ifindex: iface_index(2),
+                        onlink: true,
+                    },
+                    weight: Weight::ONE,
+                }]),
+            };
             let decoded = decode_route(&encode_add(20, &route)[NLMSG_HDRLEN..]).unwrap();
             assert_eq!(decoded.nhs, vec![onlink(gateway, 2)]);
             assert!(route.matches(&decoded), "{}", prefix);
@@ -800,6 +900,22 @@ mod tests {
                 "route replaced",
                 vec![replaced],
                 vec![KernelEvent::RouteReplaced(decoded.clone())],
+            ),
+            (
+                "our next hops, once",
+                vec![
+                    message(RTM_DELNEXTHOP, &[0, 0, RTPROT_GGRT, 0, 0, 0, 0, 0]),
+                    message(RTM_NEWNEXTHOP, &[0, 0, RTPROT_GGRT, 0, 0, 0, 0, 0]),
+                ],
+                vec![KernelEvent::NextHopGroupsChanged],
+            ),
+            (
+                "another program's next hop",
+                vec![message(
+                    RTM_DELNEXTHOP,
+                    &[0, 0, RTPROT_STATIC, 0, 0, 0, 0, 0],
+                )],
+                vec![],
             ),
             (
                 "interfaces first",

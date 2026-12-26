@@ -31,8 +31,8 @@ use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 /// A next hop in use.
 #[derive(Default)]
 struct NextHopEntry {
-    /// None until it is resolved.
-    result: Option<ResolvedNextHop>,
+    /// What it resolves to. None until it is resolved.
+    resolved: Option<ResolvedNextHop>,
     /// Groups that have it.
     groups: HashSet<Arc<NextHopGroup>>,
 }
@@ -168,8 +168,8 @@ impl NextHopTable {
     }
 
     /// What `nh` resolves to. None until it is resolved.
-    pub fn result(&self, nh: &NextHop) -> Option<&ResolvedNextHop> {
-        self.nhs.get(nh)?.result.as_ref()
+    pub fn resolved(&self, nh: &NextHop) -> Option<&ResolvedNextHop> {
+        self.nhs.get(nh)?.resolved.as_ref()
     }
 
     /// The groups that have `nh`.
@@ -177,19 +177,20 @@ impl NextHopTable {
         self.nhs.get(nh).into_iter().flat_map(|entry| &entry.groups)
     }
 
-    /// Saves what `nh` resolves to. Returns the old result if it was different.
-    pub fn set_result(
+    /// Saves what `nh` resolves to. Returns the old one if it was
+    /// different.
+    pub fn set_resolved(
         &mut self,
         nh: &NextHop,
-        result: &ResolvedNextHop,
+        resolved: &ResolvedNextHop,
     ) -> Option<ResolvedNextHop> {
-        let resolved = self.nhs.get_mut(nh)?;
-        if resolved.result.as_ref() == Some(result) {
+        let entry = self.nhs.get_mut(nh)?;
+        if entry.resolved.as_ref() == Some(resolved) {
             return None;
         }
-        let before = resolved.result.replace(result.clone())?;
-        debug!(?nh, ?before, after = ?result, "next hop resolves differently");
-        if self.tracked.contains(nh) && before.state() != result.state() {
+        let before = entry.resolved.replace(resolved.clone())?;
+        debug!(?nh, ?before, after = ?resolved, "next hop resolves differently");
+        if self.tracked.contains(nh) && before.state() != resolved.state() {
             self.changed.insert(*nh);
         }
         Some(before)
@@ -200,7 +201,7 @@ impl NextHopTable {
         mem::take(&mut self.changed)
             .into_iter()
             .filter_map(|nh| {
-                let state = self.result(&nh)?.state();
+                let state = self.resolved(&nh)?.state();
                 Some(NextHopUpdate { nh, state })
             })
             .collect()

@@ -481,13 +481,16 @@ service bgp {
 }
 CONF
 
-    local installed="ip netns exec $NS2 ip route show proto 210 | grep -qE '^10\\.99\\.0\\.0/24 via 10\\.200\\.0\\.1 dev $VETH2 .*metric $metric( |\$)'"
+    local installed="ip netns exec $NS2 ip -o route show proto 210 | grep -qE '^10\\.99\\.0\\.0/24 .*via 10\\.200\\.0\\.1 dev $VETH2 .*metric $metric( |\$)'"
     local ours_empty="[ -z \"\$(ip netns exec $NS2 ip route show proto 210)\" ]"
+    local nhs_empty="[ -z \"\$(ip netns exec $NS2 ip nexthop show proto 210)\" ]"
 
     # Leftovers from a crash, IPv4 and IPv6, and a static route that isn't ours.
     ip netns exec "$NS2" ip route add 10.98.0.0/24 via 10.200.0.1 proto 210 metric 7
     ip netns exec "$NS2" ip -6 route add 2001:db8:98::/48 dev "$VETH2" proto 210
     ip netns exec "$NS2" ip route add 10.97.0.0/24 via 10.200.0.1 proto static
+    ip netns exec "$NS2" ip nexthop add id 210000500 via 10.200.0.1 dev "$VETH2" proto 210
+    ip netns exec "$NS2" ip nexthop add id 210000000 via 10.200.0.1 dev "$VETH2" proto static
 
     ip netns exec "$NS2" "$daemon" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
     PEER2_PID=$!
@@ -508,6 +511,14 @@ CONF
         echo "Failed: static route deleted at startup"
         exit 1
     fi
+    if ip netns exec "$NS2" ip nexthop show id 210000500 2>/dev/null | grep -q via; then
+        echo "Failed: leftover next hop not deleted at startup"
+        exit 1
+    fi
+    if ! ip netns exec "$NS2" ip nexthop show id 210000000 | grep -q via; then
+        echo "Failed: next hop of another program deleted or replaced"
+        exit 1
+    fi
     echo "  leftovers deleted, others kept"
 
     # Someone else deletes our route: krib installs it again.
@@ -523,10 +534,24 @@ CONF
     poll_until "route not installed again after link up" 30 "$installed"
     echo "  installed again after link down and up"
 
+    # Down and up at once: the interface looks the same when krib reads it.
+    printf 'link set %s down\nlink set %s up\n' "$VETH2" "$VETH2" > "$TMPDIR/bounce"
+    for _ in $(seq 1 20); do
+        ip netns exec "$NS2" ip -batch "$TMPDIR/bounce"
+        poll_until "route lost after a fast link bounce" 15 "$installed"
+    done
+    echo "  installed again after fast link bounces"
+
+    # Deleting the neighbor deletes its group, so the flush misses that one.
+    ip netns exec "$NS2" ip nexthop flush proto 210 >/dev/null 2>&1 || true
+    poll_until "route not installed again after its next hop was deleted" 15 "$installed"
+    echo "  installed again after someone deleted its next hop"
+
     kill "$PEER1_PID"
     wait "$PEER1_PID" 2>/dev/null || true
     PEER1_PID=
     poll_until "route not removed after peer down" 15 "$ours_empty"
+    poll_until "next hops not removed after peer down" 15 "$nhs_empty"
     echo "  removed after peer down"
 
     ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
@@ -536,6 +561,7 @@ CONF
     wait "$PEER2_PID" 2>/dev/null || true
     PEER2_PID=
     poll_until "route not removed after shutdown" 15 "$ours_empty"
+    poll_until "next hops not removed after shutdown" 15 "$nhs_empty"
     echo "  removed after shutdown"
 
     cleanup
@@ -614,10 +640,10 @@ CONF
     poll_until "session did not establish" 30 \
         "ip netns exec $NS1 $GGSH --bgp-addr $p1_grpc show bgp summary | grep -q Established"
     poll_until "route not installed via fe80::1 dev $VETH2" 15 \
-        "ip netns exec $NS2 ip -6 route show proto 210 | grep -q '^2001:db8:99::/48 via fe80::1 dev $VETH2 '"
+        "ip netns exec $NS2 ip -o -6 route show proto 210 | grep -q '^2001:db8:99::/48 .*via fe80::1 dev $VETH2 '"
     echo "  installed via fe80::1 dev $VETH2"
     poll_until "IPv4 route not installed via inet6 fe80::1 dev $VETH2" 15 \
-        "ip netns exec $NS2 ip route show proto 210 | grep -q '^10.99.0.0/24 via inet6 fe80::1 dev $VETH2 '"
+        "ip netns exec $NS2 ip -o route show proto 210 | grep -q '^10.99.0.0/24 .*via inet6 fe80::1 dev $VETH2 '"
     echo "  IPv4 route installed via inet6 fe80::1 dev $VETH2"
 
     # The kernel tells route listeners about our own writes, even an IPv6
@@ -639,7 +665,7 @@ CONF
     ip netns exec "$NS2" ip link set "$VETH2" name "$renamed"
     ip netns exec "$NS2" ip link set "$renamed" up
     poll_until "route not installed via the renamed interface" 30 \
-        "ip netns exec $NS2 ip -6 route show proto 210 | grep -q '^2001:db8:99::/48 via fe80::1 dev $renamed '"
+        "ip netns exec $NS2 ip -o -6 route show proto 210 | grep -q '^2001:db8:99::/48 .*via fe80::1 dev $renamed '"
     echo "  installed again via the renamed interface"
 
     cleanup
@@ -702,8 +728,8 @@ CONF
     ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
     PEER1_PID=$!
 
-    local ours="ip netns exec $NS2 ip route show proto 210"
-    local via="$ours | grep -qE '^10\\.99\\.0\\.0/24 via"
+    local ours="ip netns exec $NS2 ip -o route show proto 210"
+    local via="$ours | grep -qE '^10\\.99\\.0\\.0/24 .*via"
     poll_until "session did not establish" 30 \
         "ip netns exec $NS1 $GGSH --bgp-addr $p1_grpc show bgp summary | grep -q Established"
     local p2_show="ip netns exec $NS2 $GGSH --bgp-addr unix:$TMPDIR/peer2.sock show bgp"

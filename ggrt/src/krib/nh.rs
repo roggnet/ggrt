@@ -1,0 +1,554 @@
+// Copyright 2026 ggrt Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Our next hops and groups in the kernel. The kernel only creates, replaces and
+//! deletes them. Here we pick their ids, share a next hop between groups, and
+//! delete those that nothing uses.
+
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+
+use tracing::{info, warn};
+
+use super::kernel::{Gateway, Kernel, KernelError, NextHopGroupId, NextHopId, NextHopObject};
+use super::tbl_group::{GroupWrite, NextHopMode, ResolvedGroup};
+use super::Weight;
+
+/// Ids of our next hops and groups. All programs on the host share the ids, so
+/// ours are far from the low ones others use.
+const FIRST_ID: NonZeroU32 = match NonZeroU32::new(210_000_000) {
+    Some(id) => id,
+    None => NonZeroU32::MIN,
+};
+const LAST_ID: u32 = 219_999_999;
+
+/// Most ids to try for a new next hop or group, if others have them.
+const MAX_ID_ATTEMPTS: usize = 1000;
+
+/// Our next hops and groups in the kernel: picks their ids, writes them, and
+/// deletes those that nothing uses.
+pub struct NextHopManager {
+    ids: NextHopIds,
+    installed: InstalledNextHops,
+}
+
+impl NextHopManager {
+    pub fn new() -> Self {
+        NextHopManager {
+            ids: NextHopIds::new(),
+            installed: InstalledNextHops::default(),
+        }
+    }
+
+    /// Deletes our next hops and groups left from a crash. Returns how to write
+    /// routes to this kernel.
+    pub async fn delete_leftover(
+        &mut self,
+        kernel: &mut impl Kernel,
+    ) -> Result<NextHopMode, KernelError> {
+        let leftover = match kernel.nh_objects().await {
+            Ok(leftover) => leftover,
+            Err(err) => {
+                info!(%err, "no next hop groups in this kernel, writing plain routes");
+                return Ok(NextHopMode::Inline);
+            }
+        };
+        self.delete_objects(kernel, leftover).await?;
+        Ok(NextHopMode::Group)
+    }
+
+    /// Deletes every next hop and group of ours.
+    pub async fn delete_all(&mut self, kernel: &mut impl Kernel) -> Result<(), KernelError> {
+        let objects = kernel.nh_objects().await?;
+        self.delete_objects(kernel, objects).await
+    }
+
+    /// Writes a group, and its missing next hops before it. Then deletes next
+    /// hops that no group has anymore. Returns the group's id.
+    pub async fn write_group(
+        &mut self,
+        kernel: &mut impl Kernel,
+        write: &GroupWrite,
+    ) -> Result<NextHopGroupId, KernelError> {
+        let result = self.try_write_group(kernel, write).await;
+        let (GroupWrite::Create { resolved, .. } | GroupWrite::Replace { resolved, .. }) = write;
+        let gateways: Vec<Gateway> = resolved.gateways.keys().copied().collect();
+        let unused = match &result {
+            Ok(id) => self.installed.set_group(*id, gateways),
+            // Some may be new, created for this group.
+            Err(_) => self.installed.take_unused(&gateways),
+        };
+        delete_nhs(kernel, unused).await;
+        result
+    }
+
+    /// Deletes a group that no route uses, and its next hops that no other
+    /// group has.
+    pub async fn delete_group(
+        &mut self,
+        kernel: &mut impl Kernel,
+        id: NextHopGroupId,
+    ) -> Result<(), KernelError> {
+        ignore_not_found(kernel.delete_nh_group(id).await)?;
+        let unused = self.installed.remove_group(id);
+        delete_nhs(kernel, unused).await;
+        Ok(())
+    }
+
+    /// Reads our next hops and groups again. Returns the groups the kernel has.
+    pub async fn read_groups(
+        &mut self,
+        kernel: &mut impl Kernel,
+    ) -> Result<HashMap<NextHopGroupId, ResolvedGroup>, KernelError> {
+        let (gateways, groups) = split_nhs(kernel.nh_objects().await?);
+        self.installed = InstalledNextHops::new(&gateways, &groups);
+        // Another program may have deleted a group but left its next hops.
+        let gateways: Vec<Gateway> = gateways.into_values().collect();
+        let unused = self.installed.take_unused(&gateways);
+        delete_nhs(kernel, unused).await;
+        Ok(groups)
+    }
+
+    async fn try_write_group(
+        &mut self,
+        kernel: &mut impl Kernel,
+        write: &GroupWrite,
+    ) -> Result<NextHopGroupId, KernelError> {
+        let (GroupWrite::Create { resolved, .. } | GroupWrite::Replace { resolved, .. }) = write;
+        let mut members = Vec::with_capacity(resolved.gateways.len());
+        for (gateway, weight) in &resolved.gateways {
+            let nh_id = match self.installed.nh_id(gateway) {
+                Some(nh_id) => nh_id,
+                None => self.create_nh(kernel, gateway).await?,
+            };
+            members.push((nh_id, *weight));
+        }
+        match write {
+            GroupWrite::Create { .. } => self.create_group(kernel, &members).await,
+            GroupWrite::Replace { id, .. } => {
+                kernel.replace_nh_group(*id, &members).await?;
+                Ok(*id)
+            }
+        }
+    }
+
+    async fn create_nh(
+        &mut self,
+        kernel: &mut impl Kernel,
+        gateway: &Gateway,
+    ) -> Result<NextHopId, KernelError> {
+        for _ in 0..MAX_ID_ATTEMPTS {
+            let id = NextHopId::from(self.ids.next_id());
+            match kernel.create_nh(id, gateway).await {
+                Ok(()) => {
+                    self.installed.add_nh(*gateway, id);
+                    return Ok(id);
+                }
+                Err(KernelError::Exists) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(KernelError::Exists)
+    }
+
+    async fn create_group(
+        &mut self,
+        kernel: &mut impl Kernel,
+        members: &[(NextHopId, Weight)],
+    ) -> Result<NextHopGroupId, KernelError> {
+        for _ in 0..MAX_ID_ATTEMPTS {
+            let id = NextHopGroupId::from(self.ids.next_id());
+            match kernel.create_nh_group(id, members).await {
+                Ok(()) => return Ok(id),
+                Err(KernelError::Exists) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(KernelError::Exists)
+    }
+
+    /// Fails only without permission. Logs other errors.
+    async fn delete_objects(
+        &mut self,
+        kernel: &mut impl Kernel,
+        objects: Vec<NextHopObject>,
+    ) -> Result<(), KernelError> {
+        self.installed = InstalledNextHops::default();
+        // Groups first: deleting a next hop changes each group that has it.
+        let (groups, nhs): (Vec<_>, Vec<_>) = objects
+            .into_iter()
+            .partition(|object| matches!(object, NextHopObject::Group(..)));
+        for object in groups.into_iter().chain(nhs) {
+            let result = match &object {
+                NextHopObject::Group(id, _) => kernel.delete_nh_group(*id).await,
+                NextHopObject::NextHop(id, _) => kernel.delete_nh(*id).await,
+            };
+            match ignore_not_found(result) {
+                Ok(()) => {}
+                Err(KernelError::Permission) => return Err(KernelError::Permission),
+                Err(err) => warn!(?object, %err, "failed to delete next hop or group"),
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn delete_nhs(kernel: &mut impl Kernel, ids: Vec<NextHopId>) {
+    for id in ids {
+        if let Err(err) = ignore_not_found(kernel.delete_nh(id).await) {
+            warn!(id = %NonZeroU32::from(id), %err, "failed to delete next hop");
+        }
+    }
+}
+
+/// The result of a delete: what is gone already counts as deleted.
+fn ignore_not_found(result: Result<(), KernelError>) -> Result<(), KernelError> {
+    match result {
+        Err(KernelError::NotFound) => Ok(()),
+        result => result,
+    }
+}
+
+struct InstalledNextHop {
+    id: NextHopId,
+    /// How many groups have it. At 0 we delete it from the kernel.
+    groups: usize,
+}
+
+/// Hands out ids for new next hops and groups.
+struct NextHopIds {
+    next: NonZeroU32,
+}
+
+impl NextHopIds {
+    fn new() -> Self {
+        NextHopIds { next: FIRST_ID }
+    }
+
+    /// The next id to try. Another program can have it already.
+    fn next_id(&mut self) -> NonZeroU32 {
+        let id = self.next;
+        let next = id.checked_add(1).filter(|next| next.get() <= LAST_ID);
+        self.next = next.unwrap_or(FIRST_ID);
+        id
+    }
+}
+
+/// The next hops and groups we have in the kernel.
+#[derive(Default)]
+struct InstalledNextHops {
+    /// The next hop we created in the kernel for each gateway.
+    nh_by_gateway: HashMap<Gateway, InstalledNextHop>,
+    /// Each group's gateways.
+    gateways_by_group: HashMap<NextHopGroupId, Vec<Gateway>>,
+}
+
+impl InstalledNextHops {
+    /// What the kernel has, from a fresh read of it.
+    fn new(
+        gateways: &HashMap<NextHopId, Gateway>,
+        groups: &HashMap<NextHopGroupId, ResolvedGroup>,
+    ) -> Self {
+        let mut installed = Self::default();
+        for (id, gateway) in gateways {
+            installed.add_nh(*gateway, *id);
+        }
+        for (id, resolved) in groups {
+            installed.set_group(*id, resolved.gateways.keys().copied().collect());
+        }
+        installed
+    }
+
+    /// The id of the gateway's next hop. None if we haven't created one.
+    fn nh_id(&self, gateway: &Gateway) -> Option<NextHopId> {
+        self.nh_by_gateway
+            .get(gateway)
+            .map(|installed| installed.id)
+    }
+
+    fn add_nh(&mut self, gateway: Gateway, id: NextHopId) {
+        self.nh_by_gateway
+            .insert(gateway, InstalledNextHop { id, groups: 0 });
+    }
+
+    /// Records a group we wrote to the kernel. Returns the next hops to delete
+    /// from the kernel: those that no group has anymore.
+    fn set_group(&mut self, id: NextHopGroupId, gateways: Vec<Gateway>) -> Vec<NextHopId> {
+        for gateway in &gateways {
+            if let Some(installed) = self.nh_by_gateway.get_mut(gateway) {
+                installed.groups += 1;
+            }
+        }
+        let replaced = self
+            .gateways_by_group
+            .insert(id, gateways)
+            .unwrap_or_default();
+        self.unlink_gateways(&replaced)
+    }
+
+    /// Forgets a group we deleted from the kernel. Returns the next hops to
+    /// delete too: those that no group has anymore.
+    fn remove_group(&mut self, id: NextHopGroupId) -> Vec<NextHopId> {
+        let removed = self.gateways_by_group.remove(&id).unwrap_or_default();
+        self.unlink_gateways(&removed)
+    }
+
+    fn unlink_gateways(&mut self, gateways: &[Gateway]) -> Vec<NextHopId> {
+        for gateway in gateways {
+            if let Some(installed) = self.nh_by_gateway.get_mut(gateway) {
+                installed.groups = installed.groups.saturating_sub(1);
+            }
+        }
+        self.take_unused(gateways)
+    }
+
+    /// Forgets the next hops of these gateways that no group has. Returns their
+    /// ids, to delete from the kernel.
+    fn take_unused(&mut self, gateways: &[Gateway]) -> Vec<NextHopId> {
+        let mut unused = Vec::new();
+        for gateway in gateways {
+            if let Entry::Occupied(entry) = self.nh_by_gateway.entry(*gateway) {
+                if entry.get().groups == 0 {
+                    unused.push(entry.remove().id);
+                }
+            }
+        }
+        unused
+    }
+}
+
+/// Each next hop's gateway, and the groups with gateways in place of ids.
+fn split_nhs(
+    nhs: Vec<NextHopObject>,
+) -> (
+    HashMap<NextHopId, Gateway>,
+    HashMap<NextHopGroupId, ResolvedGroup>,
+) {
+    let mut gateways = HashMap::new();
+    let mut members_by_group = Vec::new();
+    for nh in nhs {
+        match nh {
+            NextHopObject::NextHop(id, gateway) => {
+                gateways.insert(id, gateway);
+            }
+            NextHopObject::Group(id, members) => members_by_group.push((id, members)),
+        }
+    }
+    let groups = members_by_group
+        .into_iter()
+        .map(|(id, members)| {
+            let gateways = members
+                .into_iter()
+                .filter_map(|(member, weight)| Some((*gateways.get(&member)?, weight)))
+                .collect();
+            (id, ResolvedGroup { gateways })
+        })
+        .collect();
+    (gateways, groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+
+    use super::*;
+    use crate::krib::iface::iface_index;
+    use crate::krib::{KernelNextHop, MemoryKernel};
+
+    fn gateway(addr: &str, ifindex: u32, onlink: bool) -> Gateway {
+        Gateway {
+            addr: addr.parse().unwrap(),
+            ifindex: iface_index(ifindex),
+            onlink,
+        }
+    }
+
+    fn nh_id(id: u32) -> NextHopId {
+        NonZeroU32::new(id).unwrap().into()
+    }
+
+    fn group_id(id: u32) -> NextHopGroupId {
+        NextHopGroupId::new(id).unwrap()
+    }
+
+    /// Gateways on interface 2, all with weight 1.
+    fn resolved(addrs: &[&str]) -> ResolvedGroup {
+        let gateways = addrs.iter().map(|addr| gateway(addr, 2, false));
+        ResolvedGroup {
+            gateways: gateways.map(|gateway| (gateway, Weight::ONE)).collect(),
+        }
+    }
+
+    fn nhs(addrs: &[&str]) -> Vec<KernelNextHop> {
+        resolved(addrs).into_nhs()
+    }
+
+    fn create(addrs: &[&str]) -> GroupWrite {
+        GroupWrite::Create {
+            resolved: resolved(addrs),
+            groups: Vec::new(),
+        }
+    }
+
+    fn replace(id: NextHopGroupId, addrs: &[&str]) -> GroupWrite {
+        GroupWrite::Replace {
+            id,
+            resolved: resolved(addrs),
+        }
+    }
+
+    /// The kernel must have these groups, and only the next hops they use.
+    fn assert_kernel(kernel: &MemoryKernel, groups: &[(NextHopGroupId, &[&str])], name: &str) {
+        let expected: HashMap<_, _> = groups.iter().map(|(id, addrs)| (*id, nhs(addrs))).collect();
+        assert_eq!(kernel.nh_groups(), expected, "{}", name);
+        let used: HashSet<Gateway> = expected.values().flatten().map(|nh| nh.gateway).collect();
+        let mut gateways = kernel.nh_gateways();
+        assert_eq!(gateways.len(), used.len(), "{}", name);
+        gateways.retain(|gateway| !used.contains(gateway));
+        assert_eq!(gateways, vec![], "{}", name);
+    }
+
+    #[tokio::test]
+    async fn test_write_and_delete_groups() {
+        let (first, second, third) = ("192.0.2.1", "192.0.2.2", "192.0.2.3");
+        let mut kernel = MemoryKernel::with_nh_groups();
+        let mut nh_mgr = NextHopManager::new();
+
+        // Another program has the first two ids.
+        kernel.take_nh_id(FIRST_ID);
+        kernel.take_nh_id(FIRST_ID.checked_add(1).unwrap());
+        let both = nh_mgr
+            .write_group(&mut kernel, &create(&[first, second]))
+            .await
+            .unwrap();
+        assert_eq!(both.get(), FIRST_ID.get() + 4);
+        assert_kernel(&kernel, &[(both, &[first, second])], "ids taken");
+
+        let one = nh_mgr
+            .write_group(&mut kernel, &create(&[first]))
+            .await
+            .unwrap();
+        let groups: [(_, &[&str]); 2] = [(both, &[first, second]), (one, &[first])];
+        assert_kernel(&kernel, &groups, "a next hop is shared");
+
+        let refused = Some(KernelError::Unreachable);
+        kernel.set_gateway_error(third.parse().unwrap(), refused.clone());
+        let addrs = ["192.0.2.4", third];
+        for write in [create(&addrs), replace(both, &addrs)] {
+            let result = nh_mgr.write_group(&mut kernel, &write).await;
+            assert_eq!(result.err(), refused);
+            assert_kernel(&kernel, &groups, "next hop refused");
+        }
+        kernel.set_gateway_error(third.parse().unwrap(), None);
+
+        let replaced = nh_mgr
+            .write_group(&mut kernel, &replace(both, &[first, third]))
+            .await;
+        assert_eq!(replaced, Ok(both));
+        let groups: [(_, &[&str]); 2] = [(both, &[first, third]), (one, &[first])];
+        assert_kernel(&kernel, &groups, "replaced");
+
+        // As when a link goes down: `one` is left empty, so it goes too.
+        kernel.remove_gateway(first.parse().unwrap());
+        let read = nh_mgr.read_groups(&mut kernel).await.unwrap();
+        assert_eq!(read, HashMap::from([(both, resolved(&[third]))]));
+        let result = nh_mgr
+            .write_group(&mut kernel, &replace(both, &[first, third]))
+            .await;
+        assert_eq!(result, Ok(both));
+        assert_kernel(&kernel, &[(both, &[first, third])], "written again");
+
+        nh_mgr.delete_group(&mut kernel, both).await.unwrap();
+        assert_kernel(&kernel, &[], "deleted");
+        assert_eq!(nh_mgr.delete_group(&mut kernel, both).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn test_delete_leftover() {
+        let mut kernel = MemoryKernel::with_nh_groups();
+        NextHopManager::new()
+            .write_group(&mut kernel, &create(&["192.0.2.1", "192.0.2.2"]))
+            .await
+            .unwrap();
+        let cases = [
+            ("groups", kernel, NextHopMode::Group),
+            ("no groups", MemoryKernel::new(), NextHopMode::Inline),
+        ];
+        for (name, mut kernel, expected) in cases {
+            let mode = NextHopManager::new().delete_leftover(&mut kernel).await;
+            assert_eq!(mode, Ok(expected), "{}", name);
+            assert_kernel(&kernel, &[], name);
+        }
+    }
+
+    #[test]
+    fn test_unused_nhs() {
+        let first = gateway("192.0.2.1", 2, false);
+        let second = gateway("192.0.2.2", 2, false);
+        let both = vec![first, second];
+        let mut installed = InstalledNextHops::default();
+        installed.add_nh(first, nh_id(1));
+        installed.add_nh(second, nh_id(2));
+        assert!(installed.set_group(group_id(10), both.clone()).is_empty());
+        assert!(installed.set_group(group_id(11), vec![first]).is_empty());
+        assert!(installed.take_unused(&both).is_empty());
+
+        let unused = installed.set_group(group_id(10), vec![first]);
+        assert_eq!(unused, vec![nh_id(2)]);
+        assert_eq!(installed.nh_id(&second), None);
+
+        // The kernel refused a group with a new next hop.
+        installed.add_nh(second, nh_id(3));
+        assert_eq!(installed.take_unused(&both), vec![nh_id(3)]);
+
+        assert!(installed.remove_group(group_id(10)).is_empty());
+        assert_eq!(installed.remove_group(group_id(11)), vec![nh_id(1)]);
+    }
+
+    #[test]
+    fn test_fresh_read() {
+        let first = gateway("192.0.2.1", 2, false);
+        let second = gateway("192.0.2.2", 2, false);
+        // The second next hop is left: another program deleted its group.
+        let (gateways, groups) = split_nhs(vec![
+            NextHopObject::Group(group_id(10), vec![(nh_id(1), Weight::MAX)]),
+            NextHopObject::NextHop(nh_id(1), first),
+            NextHopObject::NextHop(nh_id(2), second),
+        ]);
+        let resolved = ResolvedGroup {
+            gateways: BTreeMap::from([(first, Weight::MAX)]),
+        };
+        assert_eq!(groups, HashMap::from([(group_id(10), resolved)]));
+
+        let mut installed = InstalledNextHops::new(&gateways, &groups);
+        assert_eq!(installed.nh_id(&first), Some(nh_id(1)));
+        assert_eq!(installed.nh_id(&second), Some(nh_id(2)));
+        assert_eq!(
+            installed.gateways_by_group,
+            HashMap::from([(group_id(10), vec![first])])
+        );
+        assert_eq!(installed.take_unused(&[first, second]), vec![nh_id(2)]);
+    }
+
+    #[test]
+    fn test_ids_stay_in_range() {
+        let mut ids = NextHopIds::new();
+        assert_eq!(ids.next_id(), FIRST_ID);
+        assert_eq!(ids.next_id().get(), FIRST_ID.get() + 1);
+        ids.next = NonZeroU32::new(LAST_ID).unwrap();
+        assert_eq!(ids.next_id().get(), LAST_ID);
+        assert_eq!(ids.next_id(), FIRST_ID);
+    }
+}

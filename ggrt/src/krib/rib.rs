@@ -21,15 +21,16 @@ use std::mem;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use tracing::info;
+use tracing::{debug, info};
 
-use super::kernel::FibRoute;
+use super::kernel::{FibRoute, KernelError, NextHopGroupId};
 use super::resolve::{split_weights, Gateways, Resolver};
+use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
 use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
-    InterfaceIndex, KernelNextHop, KernelRoute, NextHop, NextHopUpdate, ProtocolRoute,
-    RouteProtocol, Weight,
+    InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopUpdate,
+    ProtocolRoute, RouteProtocol, Weight,
 };
 use crate::net::IpNetwork;
 
@@ -41,30 +42,51 @@ pub enum KribChange {
     Remove(RouteProtocol, IpNetwork),
 }
 
+/// What to write to the kernel next.
+#[derive(Debug)]
+pub enum KernelWrites {
+    Groups(Vec<GroupWrite>),
+    Routes(Vec<RouteWrite>),
+    /// Groups that no route uses anymore.
+    DeleteGroups(Vec<NextHopGroupId>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RouteWrite {
+    Add(KernelRoute),
+    Delete(IpNetwork),
+    /// Can't be written: the kernel refused its group.
+    Refused(IpNetwork, KernelError),
+}
+
 #[derive(Default)]
 pub struct Rib {
     /// Kernel metric of our routes.
     metric: u32,
     routes: RouteTable,
     next_hops: NextHopTable,
-    /// Every group in use, and the prefixes of its routes.
-    group_routes: HashMap<Arc<NextHopGroup>, HashSet<IpNetwork>>,
+    groups: GroupTable,
     /// By interface index, prefixes of the kernel's routes through it.
     iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
     up_ifaces: HashSet<InterfaceIndex>,
     /// Prefixes whose routes changed, ours or others': next hops inside them
     /// have to be resolved again.
     to_resolve: HashSet<IpNetwork>,
-    /// Prefixes of our routes to write to the kernel.
-    to_write: HashSet<IpNetwork>,
+    /// Prefixes whose route in the kernel may have to be written or deleted.
+    changed_prefixes: HashSet<IpNetwork>,
 }
 
 impl Rib {
-    pub fn new(metric: u32) -> Self {
+    pub fn new(metric: u32, mode: NextHopMode) -> Self {
         Rib {
             metric,
+            groups: GroupTable::new(mode),
             ..Self::default()
         }
+    }
+
+    pub fn nh_mode(&self) -> NextHopMode {
+        self.groups.mode()
     }
 
     /// Applies changes. Prefixes whose selected route changed have to be
@@ -115,9 +137,9 @@ impl Rib {
         }
         if dest.selected().map(|(selected, _)| selected) == Some(protocol) {
             self.to_resolve.insert(prefix);
-            self.to_write.insert(prefix);
+            self.changed_prefixes.insert(prefix);
         }
-        self.group_routes.entry(group).or_default().insert(prefix);
+        self.groups.add_route(&group, prefix);
         if let Some(replaced) = replaced {
             self.unlink_group(replaced, &prefix);
         }
@@ -133,7 +155,7 @@ impl Rib {
         };
         if was_selected {
             self.to_resolve.insert(prefix);
-            self.to_write.insert(prefix);
+            self.changed_prefixes.insert(prefix);
         }
         self.unlink_group(group, &prefix);
         self.routes.remove_if_empty(&prefix);
@@ -142,11 +164,11 @@ impl Rib {
     /// The group for these next hops: the one in use, or a new one.
     fn group(&mut self, nhs: BTreeMap<NextHop, Weight>) -> Arc<NextHopGroup> {
         let group = NextHopGroup { nhs };
-        if let Some((in_use, _)) = self.group_routes.get_key_value(&group) {
+        if let Some(in_use) = self.groups.get(&group) {
             return Arc::clone(in_use);
         }
         let group = Arc::new(group);
-        self.group_routes.insert(Arc::clone(&group), HashSet::new());
+        self.groups.insert(Arc::clone(&group));
         for nh in group.nhs.keys() {
             self.next_hops.add(*nh, &group);
         }
@@ -163,14 +185,9 @@ impl Rib {
         if still_used {
             return;
         }
-        let Some(routes) = self.group_routes.get_mut(&group) else {
-            return;
-        };
-        routes.remove(prefix);
-        if !routes.is_empty() {
+        if !self.groups.remove_route(&group, prefix) {
             return;
         }
-        self.group_routes.remove(&group);
         for nh in group.nhs.keys() {
             self.next_hops.remove(nh, &group);
         }
@@ -182,7 +199,7 @@ impl Rib {
     }
 
     /// Resolves the next hops that changed routes can affect. The routes of
-    /// one that resolves differently changed too, and have to be written.
+    /// one that resolves differently changed too.
     pub fn resolve_next_hops(&mut self) {
         // The routes don't change in here, so its answers stay right.
         let mut resolver = Resolver::new(&self.routes, &self.up_ifaces);
@@ -192,19 +209,17 @@ impl Rib {
                 nhs.extend(self.next_hops.inside(&prefix));
             }
             for nh in nhs {
-                let result = resolver.resolve(nh);
-                let Some(before) = self.next_hops.set_result(&nh, result) else {
+                let resolved = resolver.resolve(nh);
+                let Some(before) = self.next_hops.set_resolved(&nh, resolved) else {
                     // The same, or new: a new one's routes are new too, so
                     // already in both sets.
                     continue;
                 };
-                let gateways_changed = before.gateways() != result.gateways();
+                let gateways_changed = before.gateways() != resolved.gateways();
                 for group in self.next_hops.groups(&nh) {
-                    if let Some(routes) = self.group_routes.get(group) {
-                        self.to_resolve.extend(routes);
-                        if gateways_changed {
-                            self.to_write.extend(routes);
-                        }
+                    self.to_resolve.extend(self.groups.routes(group));
+                    if gateways_changed {
+                        self.groups.set_changed(group);
                     }
                 }
             }
@@ -317,7 +332,7 @@ impl Rib {
     /// Compares our route with the one the kernel has in its place. If it is
     /// missing or different, returns true, and it has to be written again.
     fn check_installed(&mut self, prefix: IpNetwork, in_kernel: Option<&FibRoute>) -> bool {
-        if self.fib_state(&prefix) != &FibState::Installed {
+        if !self.fib_state(&prefix).is_installed() {
             return false;
         }
         match in_kernel {
@@ -333,7 +348,7 @@ impl Rib {
             }
             None => self.set_fib_state(&prefix, FibState::NotInstalled),
         }
-        self.to_write.insert(prefix);
+        self.changed_prefixes.insert(prefix);
         true
     }
 
@@ -351,13 +366,14 @@ impl Rib {
                 ours.insert(route.prefix);
             }
         }
-        for prefix in self.prefixes(|dest| dest.fib_state == FibState::Installed) {
+        for prefix in self.prefixes(|dest| dest.fib_state.is_installed()) {
             if !ours.contains(&prefix) {
                 self.check_installed(prefix, None);
             }
         }
         // Still refused until the kernel accepts them.
-        self.to_write.extend(self.prefixes(Destination::is_refused));
+        self.changed_prefixes
+            .extend(self.prefixes(Destination::is_refused));
         for prefix in self.prefixes(|dest| dest.kernel_routes().next().is_some()) {
             let read = others.remove(&prefix).unwrap_or_default();
             self.update_kernel_routes(prefix, |dest| dest.replace_kernel(read));
@@ -398,24 +414,133 @@ impl Rib {
         self.routes.kernel_lookup(addr)
     }
 
-    /// Whether there are next hops to resolve or prefixes to write.
+    /// Whether there are next hops to resolve, or groups or routes to write.
     pub fn has_work(&self) -> bool {
         self.needs_resolving() || self.needs_writing()
     }
 
+    /// Whether there is anything to write to the kernel, or delete from it.
     pub fn needs_writing(&self) -> bool {
-        !self.to_write.is_empty()
+        self.groups.has_work() || !self.changed_prefixes.is_empty()
     }
 
-    /// Takes up to `max` prefixes to write.
-    pub fn take_to_write(&mut self, max: usize) -> Vec<IpNetwork> {
-        let prefixes: Vec<IpNetwork> = self.to_write.iter().take(max).copied().collect();
-        for prefix in &prefixes {
-            self.to_write.remove(prefix);
+    /// Takes what to write to the kernel next, up to `max` groups or routes.
+    /// The results have to be reported before the next call: a route needs its
+    /// group's id, and a group can go only after its routes.
+    pub fn take_writes(&mut self, max: usize) -> Option<KernelWrites> {
+        while self.groups.has_changed() {
+            let groups = self.take_group_writes(max);
+            if !groups.is_empty() {
+                return Some(KernelWrites::Groups(groups));
+            }
         }
-        if self.to_write.is_empty() {
+        while !self.changed_prefixes.is_empty() {
+            let routes = self.take_route_writes(max);
+            if !routes.is_empty() {
+                return Some(KernelWrites::Routes(routes));
+            }
+        }
+        let unused = self.groups.take_to_delete();
+        (!unused.is_empty()).then_some(KernelWrites::DeleteGroups(unused))
+    }
+
+    /// Handles up to `max` groups that are new or resolve differently. Returns
+    /// what to write to the kernel for them.
+    pub(super) fn take_group_writes(&mut self, max: usize) -> Vec<GroupWrite> {
+        let next_hops = &self.next_hops;
+        let resolve = |group: &NextHopGroup| resolve_group(next_hops, group);
+        let (writes, moved) = self.groups.take_changed(max, resolve);
+        self.write_routes_of(&moved);
+        writes
+    }
+
+    /// Handles up to `max` changed prefixes. Returns what to write to the kernel
+    /// for them.
+    fn take_route_writes(&mut self, max: usize) -> Vec<RouteWrite> {
+        let prefixes = self.take_changed_prefixes(max).into_iter();
+        prefixes
+            .filter_map(|prefix| self.route_write(prefix))
+            .collect()
+    }
+
+    /// None if there is nothing to write: no route, and none in the kernel.
+    fn route_write(&mut self, prefix: IpNetwork) -> Option<RouteWrite> {
+        if let Some(route) = self.kernel_route(&prefix) {
+            return Some(RouteWrite::Add(route));
+        }
+        if let Some(err) = self.group_error(&prefix) {
+            return Some(RouteWrite::Refused(prefix, err.clone()));
+        }
+        if self.fib_state(&prefix).is_installed() {
+            return Some(RouteWrite::Delete(prefix));
+        }
+        self.set_fib_state(&prefix, FibState::NotInstalled);
+        None
+    }
+
+    /// The kernel wrote a group, or refused it.
+    pub fn group_written(
+        &mut self,
+        write: GroupWrite,
+        result: Result<NextHopGroupId, KernelError>,
+    ) {
+        let groups = self.groups.written(write, result);
+        self.write_routes_of(&groups);
+    }
+
+    /// Selected routes of these groups have to be written, unless they use the
+    /// group's installed one already. If it has none, they have to be deleted,
+    /// or fail.
+    fn write_routes_of(&mut self, groups: &[Arc<NextHopGroup>]) {
+        for group in groups {
+            let installed = self.groups.installed_id(group);
+            let routes = self.groups.routes(group).filter(|prefix| {
+                self.routes.get(prefix).is_some_and(|dest| {
+                    dest.selected().map(|(_, selected)| selected) == Some(group)
+                        && (installed.is_none() || dest.fib_state.nh_group() != installed)
+                })
+            });
+            self.changed_prefixes.extend(routes);
+        }
+    }
+
+    /// Why the kernel refused the group of our route for `prefix`.
+    fn group_error(&self, prefix: &IpNetwork) -> Option<&KernelError> {
+        let (_, group) = self.routes.get(prefix)?.selected()?;
+        self.groups.error(group)
+    }
+
+    /// Compares our groups with a fresh read of them. Those that are missing,
+    /// different or refused have to be written.
+    pub fn check_nh_groups(&mut self, in_kernel: &HashMap<NextHopGroupId, ResolvedGroup>) {
+        for (id, groups) in self.groups.check_installed(in_kernel) {
+            debug!(id = id.get(), "our next hop group is gone from the kernel");
+            // The kernel deleted its routes too.
+            let lost: Vec<IpNetwork> = groups
+                .iter()
+                .flat_map(|group| self.groups.routes(group))
+                .filter(|prefix| {
+                    let dest = self.routes.get(prefix);
+                    dest.is_some_and(|dest| dest.fib_state.nh_group() == Some(id))
+                })
+                .copied()
+                .collect();
+            for prefix in lost {
+                self.set_fib_state(&prefix, FibState::NotInstalled);
+                self.changed_prefixes.insert(prefix);
+            }
+        }
+    }
+
+    /// Takes up to `max` of the changed prefixes.
+    pub(super) fn take_changed_prefixes(&mut self, max: usize) -> Vec<IpNetwork> {
+        let prefixes: Vec<IpNetwork> = self.changed_prefixes.iter().take(max).copied().collect();
+        for prefix in &prefixes {
+            self.changed_prefixes.remove(prefix);
+        }
+        if self.changed_prefixes.is_empty() {
             // Emptied, it keeps its space, which slows each later take.
-            self.to_write = HashSet::new();
+            self.changed_prefixes = HashSet::new();
         }
         prefixes
     }
@@ -432,8 +557,17 @@ impl Rib {
             return;
         };
         let was_refused = dest.is_refused();
-        let installed = state == FibState::Installed;
-        dest.fib_state = state;
+        let installed = state.is_installed();
+        let nh_group = state.nh_group();
+        let old_group = mem::replace(&mut dest.fib_state, state).nh_group();
+        if old_group != nh_group {
+            if let Some(id) = nh_group {
+                self.groups.inc_routes(id);
+            }
+            if let Some(id) = old_group {
+                self.groups.dec_routes(id);
+            }
+        }
         // Next hops don't resolve through a refused route.
         if dest.is_refused() != was_refused {
             self.to_resolve.insert(*prefix);
@@ -446,39 +580,38 @@ impl Rib {
         }
     }
 
-    /// What to write to the kernel for `prefix`: the gateways of its selected
-    /// route's next hops. None if there is no route or nothing resolves.
+    /// What to write to the kernel for `prefix`. None if there is no route,
+    /// nothing resolves, or the kernel refused its group.
     pub fn kernel_route(&self, prefix: &IpNetwork) -> Option<KernelRoute> {
         let (_, group) = self.routes.get(prefix)?.selected()?;
-        let resolved: Vec<(Weight, &Gateways)> = group
-            .nhs
-            .iter()
-            .filter_map(|(nh, weight)| Some((*weight, self.next_hops.result(nh)?.gateways()?)))
-            .collect();
-        if resolved.is_empty() {
-            return None;
-        }
-        let nhs = split_weights(&resolved)
-            .into_iter()
-            .map(|(gateway, weight)| KernelNextHop { gateway, weight })
-            .collect();
+        let nhs = match self.nh_mode() {
+            NextHopMode::Group => KernelNextHops::Group(self.groups.installed_id(group)?),
+            NextHopMode::Inline => KernelNextHops::Inline(self.route_nhs(prefix)?),
+        };
         Some(KernelRoute {
             prefix: *prefix,
             nhs,
         })
     }
 
+    /// The gateways our route for `prefix` goes through. None if there is no
+    /// route or nothing resolves.
+    pub fn route_nhs(&self, prefix: &IpNetwork) -> Option<Vec<KernelNextHop>> {
+        let (_, group) = self.routes.get(prefix)?.selected()?;
+        Some(resolve_group(&self.next_hops, group)?.into_nhs())
+    }
+
     /// How many routes the kernel has from us.
     pub fn installed_count(&self) -> usize {
         self.routes
             .iter()
-            .filter(|(_, dest)| dest.fib_state == FibState::Installed)
+            .filter(|(_, dest)| dest.fib_state.is_installed())
             .count()
     }
 
     /// Prefixes of the routes the kernel has from us.
     pub fn installed_prefixes(&self) -> Vec<IpNetwork> {
-        self.prefixes(|dest| dest.fib_state == FibState::Installed)
+        self.prefixes(|dest| dest.fib_state.is_installed())
     }
 
     fn prefixes(&self, matches: impl Fn(&Destination) -> bool) -> Vec<IpNetwork> {
@@ -488,6 +621,21 @@ impl Rib {
             .map(|(prefix, _)| prefix)
             .collect()
     }
+}
+
+/// What a group resolves to. None if nothing resolves.
+fn resolve_group(next_hops: &NextHopTable, group: &NextHopGroup) -> Option<ResolvedGroup> {
+    let resolved: Vec<(Weight, &Gateways)> = group
+        .nhs
+        .iter()
+        .filter_map(|(nh, weight)| Some((*weight, next_hops.resolved(nh)?.gateways()?)))
+        .collect();
+    if resolved.is_empty() {
+        return None;
+    }
+    Some(ResolvedGroup {
+        gateways: split_weights(&resolved),
+    })
 }
 
 /// Removes `value` from the set of an interface, and the set once empty.
@@ -570,7 +718,7 @@ mod tests {
 
     /// A rib with interfaces 1 and 2 up, and 192.0.2.0/24 on 1.
     fn rib() -> Rib {
-        let mut rib = Rib::new(20);
+        let mut rib = Rib::new(20, NextHopMode::Inline);
         rib.set_up_ifaces(HashSet::from([1, 2].map(iface_index)));
         rib.kernel_route_added(kernel_route("192.0.2.0/24", 0, None, 1));
         rib.resolve_next_hops();
@@ -595,6 +743,7 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
+            nh_group: None,
         }
     }
 
@@ -608,9 +757,10 @@ mod tests {
     }
 
     /// Prefixes to write, once next hops are resolved.
-    fn take_to_write(rib: &mut Rib) -> Vec<String> {
+    fn take_changed_prefixes(rib: &mut Rib) -> Vec<String> {
         rib.resolve_next_hops();
-        let to_write = rib.take_to_write(usize::MAX);
+        assert!(rib.take_group_writes(usize::MAX).is_empty());
+        let to_write = rib.take_changed_prefixes(usize::MAX);
         let mut to_write: Vec<String> = to_write.iter().map(IpNetwork::to_string).collect();
         to_write.sort();
         to_write
@@ -630,7 +780,12 @@ mod tests {
                 iface_routes.entry(ifindex).or_default().insert(prefix);
             }
         }
-        assert_eq!(rib.group_routes, group_routes, "{}", context);
+        let kept: HashMap<Arc<NextHopGroup>, HashSet<IpNetwork>> = rib
+            .groups
+            .iter()
+            .map(|(group, routes)| (Arc::clone(group), routes.clone()))
+            .collect();
+        assert_eq!(kept, group_routes, "{}", context);
         assert_eq!(rib.iface_routes, iface_routes, "{}", context);
 
         rib.next_hops
@@ -638,7 +793,7 @@ mod tests {
         for nh in rib.next_hops.iter() {
             let mut resolver = Resolver::new(&rib.routes, &rib.up_ifaces);
             assert_eq!(
-                rib.next_hops.result(nh),
+                rib.next_hops.resolved(nh),
                 Some(resolver.resolve(*nh)),
                 "{} {:?}",
                 context,
@@ -766,7 +921,7 @@ mod tests {
                 rib.apply(changes);
                 let expected: Vec<IpNetwork> = expected.into_iter().map(net).collect();
                 assert_eq!(
-                    rib.take_to_write(usize::MAX),
+                    rib.take_changed_prefixes(usize::MAX),
                     expected,
                     "{} step {}",
                     case.name,
@@ -787,10 +942,10 @@ mod tests {
             set(Bgp, "10.0.1.0/24", "192.0.2.1"),
             set(Bgp, "2001:db8::/32", "2001:db8:1::1"),
         ]);
-        rib.take_to_write(usize::MAX);
+        rib.take_changed_prefixes(usize::MAX);
 
         rib.remove_protocol(Bgp);
-        let mut to_write = rib.take_to_write(usize::MAX);
+        let mut to_write = rib.take_changed_prefixes(usize::MAX);
         to_write.sort_by_key(|prefix| prefix.to_string());
         assert_eq!(
             to_write,
@@ -808,13 +963,13 @@ mod tests {
         let prefix = net("10.0.0.0/24");
         let mut rib = rib();
         rib.apply(vec![set(Bgp, "10.0.0.0/24", "192.0.2.1")]);
-        rib.set_fib_state(&prefix, FibState::Installed);
+        rib.set_fib_state(&prefix, FibState::Installed(None));
         assert_eq!(rib.installed_prefixes(), vec![prefix]);
 
         // The destination stays while the kernel still has the route.
         rib.apply(vec![remove(Bgp, "10.0.0.0/24")]);
         assert_eq!(selected(&rib, "10.0.0.0/24"), None);
-        assert_eq!(rib.fib_state(&prefix), &FibState::Installed);
+        assert_eq!(rib.fib_state(&prefix), &FibState::Installed(None));
 
         rib.set_fib_state(&prefix, FibState::NotInstalled);
         assert!(rib.routes.get(&prefix).is_none());
@@ -893,10 +1048,71 @@ mod tests {
         ];
         for (name, changes, groups, nhs, to_write) in steps {
             rib.apply(changes);
-            assert_eq!(take_to_write(&mut rib), to_write, "{}", name);
-            assert_eq!(rib.group_routes.len(), groups, "{}", name);
+            assert_eq!(take_changed_prefixes(&mut rib), to_write, "{}", name);
+            assert_eq!(rib.groups.len(), groups, "{}", name);
             assert_eq!(rib.next_hops.len(), nhs, "{}", name);
             assert_consistent(&rib, name);
+        }
+    }
+
+    /// The writes come one kind at a time, in the order the kernel needs them.
+    #[test]
+    fn test_take_writes() {
+        let prefix = net("10.0.0.0/24");
+        let id = NextHopGroupId::new(7).unwrap();
+        // (how next hops are written, the group's id, writes for a new route,
+        // writes once it is removed)
+        let cases = [
+            (
+                NextHopMode::Group,
+                Some(id),
+                vec!["groups", "routes"],
+                vec!["routes", "delete groups"],
+            ),
+            (NextHopMode::Inline, None, vec!["routes"], vec!["routes"]),
+        ];
+        for (mode, group, added, removed) in cases {
+            let mut rib = Rib::new(20, mode);
+            rib.set_up_ifaces(HashSet::from([iface_index(1)]));
+            rib.kernel_route_added(kernel_route("192.0.2.0/24", 0, None, 1));
+            let steps = [
+                (set(Bgp, "10.0.0.0/24", "192.0.2.1"), added),
+                (remove(Bgp, "10.0.0.0/24"), removed),
+            ];
+            for (change, expected) in steps {
+                rib.apply(vec![change]);
+                rib.resolve_next_hops();
+                let mut kinds = Vec::new();
+                while let Some(writes) = rib.take_writes(usize::MAX) {
+                    kinds.push(match writes {
+                        KernelWrites::Groups(groups) => {
+                            for write in groups {
+                                rib.group_written(write, Ok(id));
+                            }
+                            "groups"
+                        }
+                        KernelWrites::Routes(routes) => {
+                            for route in routes {
+                                let state = match route {
+                                    RouteWrite::Add(route) => {
+                                        assert_eq!(route.nhs.nh_group(), group, "{:?}", mode);
+                                        FibState::Installed(group)
+                                    }
+                                    _ => FibState::NotInstalled,
+                                };
+                                rib.set_fib_state(&prefix, state);
+                            }
+                            "routes"
+                        }
+                        KernelWrites::DeleteGroups(ids) => {
+                            assert_eq!(ids, vec![id]);
+                            "delete groups"
+                        }
+                    });
+                }
+                assert_eq!(kinds, expected, "{:?}", mode);
+                assert!(!rib.needs_writing(), "{:?}", mode);
+            }
         }
     }
 
@@ -918,7 +1134,7 @@ mod tests {
             via("20.0.0.0/24", "10.5.0.1"),
             via("30.0.0.0/24", "192.0.2.7"),
         ]);
-        assert_eq!(take_to_write(&mut rib).len(), 4);
+        assert_eq!(take_changed_prefixes(&mut rib).len(), 4);
 
         type Change = Box<dyn Fn(&mut Rib)>;
         let through_igp = vec!["10.0.0.0/24", "10.5.0.0/16", "20.0.0.0/24"];
@@ -953,7 +1169,7 @@ mod tests {
             ),
             (
                 "the kernel accepts it",
-                Box::new(|rib| rib.set_fib_state(&net("10.5.0.0/16"), FibState::Installed)),
+                Box::new(|rib| rib.set_fib_state(&net("10.5.0.0/16"), FibState::Installed(None))),
                 vec!["20.0.0.0/24"],
             ),
             (
@@ -976,7 +1192,7 @@ mod tests {
         ];
         for (name, change, expected) in steps {
             change(&mut rib);
-            assert_eq!(take_to_write(&mut rib), expected, "{}", name);
+            assert_eq!(take_changed_prefixes(&mut rib), expected, "{}", name);
             assert_consistent(&rib, name);
         }
     }
@@ -1002,7 +1218,7 @@ mod tests {
                     rib.kernel_route_added(other(0));
                 }),
                 false,
-                FibState::Installed,
+                FibState::Installed(None),
             ),
             (
                 "ours with another gateway",
@@ -1013,7 +1229,7 @@ mod tests {
                     });
                 }),
                 true,
-                FibState::Installed,
+                FibState::Installed(None),
             ),
             (
                 "ours deleted",
@@ -1027,7 +1243,7 @@ mod tests {
                 "a fresh read has ours",
                 Box::new(move |rib| rib.replace_kernel_routes(vec![our_route(rib, prefix)])),
                 false,
-                FibState::Installed,
+                FibState::Installed(None),
             ),
             (
                 "a fresh read has another program's route in its place",
@@ -1045,15 +1261,15 @@ mod tests {
         for (name, change, written, state) in cases {
             let mut rib = rib();
             rib.apply(vec![set(Bgp, prefix, "192.0.2.1")]);
-            take_to_write(&mut rib);
-            rib.set_fib_state(&net(prefix), FibState::Installed);
+            take_changed_prefixes(&mut rib);
+            rib.set_fib_state(&net(prefix), FibState::Installed(None));
 
             change(&mut rib);
             assert_eq!(rib.needs_writing(), written, "{}", name);
             assert_eq!(rib.fib_state(&net(prefix)), &state, "{}", name);
 
             // Ours replaces any other route at our metric.
-            rib.set_fib_state(&net(prefix), FibState::Installed);
+            rib.set_fib_state(&net(prefix), FibState::Installed(None));
             rib.resolve_next_hops();
             let routes = rib.routes.get(&net(prefix)).unwrap().routes();
             let at_our_metric = |route: &&Route| match route {
@@ -1066,8 +1282,7 @@ mod tests {
 
     /// The gateways of our route for `prefix`, and their interfaces.
     fn gateways(rib: &Rib, prefix: &str) -> Vec<(String, u32)> {
-        let route = rib.kernel_route(&net(prefix));
-        let nhs = route.into_iter().flat_map(|route| route.nhs);
+        let nhs = rib.route_nhs(&net(prefix)).into_iter().flatten();
         nhs.map(|next_hop| next_hop.gateway)
             .map(|gateway| (gateway.addr.to_string(), gateway.ifindex.get()))
             .collect()
@@ -1118,16 +1333,16 @@ mod tests {
             }),
         ]);
         rib.set_fib_state(&refused, FibState::Failed(KernelError::Unreachable));
-        take_to_write(&mut rib);
+        take_changed_prefixes(&mut rib);
         let broader = vec![("192.0.2.254".to_string(), 1)];
         assert_eq!(gateways(&rib, "20.0.0.0/24"), broader);
 
         rib.replace_kernel_routes(kernel_routes());
-        assert_eq!(take_to_write(&mut rib), vec!["10.5.0.0/16"]);
+        assert_eq!(take_changed_prefixes(&mut rib), vec!["10.5.0.0/16"]);
         assert_eq!(gateways(&rib, "20.0.0.0/24"), broader);
 
-        rib.set_fib_state(&refused, FibState::Installed);
-        assert_eq!(take_to_write(&mut rib), vec!["20.0.0.0/24"]);
+        rib.set_fib_state(&refused, FibState::Installed(None));
+        assert_eq!(take_changed_prefixes(&mut rib), vec!["20.0.0.0/24"]);
         let through_it = vec![("192.0.2.5".to_string(), 1)];
         assert_eq!(gateways(&rib, "20.0.0.0/24"), through_it);
     }
@@ -1221,10 +1436,10 @@ mod tests {
                 _ if rib.kernel_route(&prefix).is_some() => {
                     let state = match random.gen_range(0..3) {
                         0 => FibState::NotInstalled,
-                        1 => FibState::Installed,
+                        1 => FibState::Installed(None),
                         _ => FibState::Failed(KernelError::Unreachable),
                     };
-                    if state == FibState::Installed {
+                    if state.is_installed() {
                         // Ours replaces them.
                         kernel.retain(|other| other.prefix != prefix || other.metric != 20);
                     }
@@ -1240,8 +1455,8 @@ mod tests {
                     assert!(tracked.insert(nh, state).is_some(), "step {}", step);
                 }
                 for (nh, state) in &tracked {
-                    let result = rib.next_hops.result(nh).unwrap();
-                    assert_eq!(*state, result.state(), "step {} {:?}", step, nh);
+                    let resolved = rib.next_hops.resolved(nh).unwrap();
+                    assert_eq!(*state, resolved.state(), "step {} {:?}", step, nh);
                 }
                 let kept: usize = rib
                     .routes
@@ -1260,7 +1475,7 @@ mod tests {
             rib.untrack_nhs(&[*nh]);
         }
         rib.remove_protocol(Bgp);
-        for prefix in rib.take_to_write(usize::MAX) {
+        for prefix in rib.take_changed_prefixes(usize::MAX) {
             rib.set_fib_state(&prefix, FibState::NotInstalled);
         }
         rib.replace_kernel_routes(vec![]);

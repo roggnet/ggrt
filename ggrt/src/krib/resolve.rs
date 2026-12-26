@@ -407,6 +407,7 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::{FibRoute, KernelError};
     use crate::krib::rib::Rib;
+    use crate::krib::tbl_group::NextHopMode;
     use crate::krib::tbl_route::FibState;
     use crate::krib::{KribChange, ProtocolRoute, RouteProtocol};
 
@@ -444,12 +445,13 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
+            nh_group: None,
         }
     }
 
     /// A rib with these routes in the kernel, and interfaces 1 and 3 up.
     fn rib(kernel_routes: Vec<FibRoute>) -> Rib {
-        let mut rib = Rib::new(20);
+        let mut rib = Rib::new(20, NextHopMode::Inline);
         rib.set_up_ifaces(HashSet::from([1, 3].map(iface_index)));
         rib.replace_kernel_routes(kernel_routes);
         rib
@@ -466,9 +468,9 @@ mod tests {
     /// route for `prefix`.
     fn resolved(rib: &mut Rib, prefix: &str) -> Vec<(String, u32)> {
         rib.resolve_next_hops();
-        rib.kernel_route(&prefix.parse().unwrap())
+        rib.route_nhs(&prefix.parse().unwrap())
             .into_iter()
-            .flat_map(|route| route.nhs)
+            .flatten()
             .map(|next_hop| {
                 (
                     next_hop.gateway.addr.to_string(),
@@ -916,9 +918,8 @@ mod tests {
                     .collect(),
             })]);
             rib.resolve_next_hops();
-            let route = rib.kernel_route(&"20.0.0.0/24".parse().unwrap()).unwrap();
-            let written: Vec<(String, u16)> = route
-                .nhs
+            let nhs = rib.route_nhs(&"20.0.0.0/24".parse().unwrap()).unwrap();
+            let written: Vec<(String, u16)> = nhs
                 .iter()
                 .map(|next_hop| (next_hop.gateway.addr.to_string(), next_hop.weight.get()))
                 .collect();
@@ -930,7 +931,8 @@ mod tests {
         }
 
         // Only the weights of the route it goes through change.
-        rib.take_to_write(usize::MAX);
+        rib.take_group_writes(usize::MAX);
+        rib.take_changed_prefixes(usize::MAX);
         let mut other_weights = fib_route("10.255.0.0/16", Some("192.0.2.1"), 1);
         other_weights.nhs.push(FibNextHop {
             via: Via::Gateway(Gateway {
@@ -942,7 +944,8 @@ mod tests {
         });
         rib.kernel_route_replaced(other_weights);
         rib.resolve_next_hops();
-        let mut to_write = rib.take_to_write(usize::MAX);
+        rib.take_group_writes(usize::MAX);
+        let mut to_write = rib.take_changed_prefixes(usize::MAX);
         to_write.sort_by_key(|prefix| prefix.to_string());
         let expected = ["10.254.0.0/16", "20.0.0.0/24"].map(|prefix| prefix.parse().unwrap());
         assert_eq!(to_write, expected);

@@ -23,10 +23,14 @@ mod kernel;
 mod linux;
 #[cfg(target_os = "linux")]
 mod linux_netlink;
+#[cfg(target_os = "linux")]
+mod linux_nh;
 mod mem;
+mod nh;
 mod resolve;
 mod rib;
 mod task;
+mod tbl_group;
 mod tbl_nh;
 mod tbl_route;
 
@@ -40,7 +44,7 @@ pub use bsd::BsdKernel;
 pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
 pub use kernel::{
     FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent,
-    KernelEventSender, Via,
+    KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, Via,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxKernel;
@@ -179,29 +183,51 @@ pub struct ProtocolRoute {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelRoute {
     pub prefix: IpNetwork,
-    /// Several for ECMP.
-    pub nhs: Vec<KernelNextHop>,
+    pub nhs: KernelNextHops,
+}
+
+/// The next hops of a route we write to the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelNextHops {
+    /// The id of a next hop group in the kernel.
+    Group(NextHopGroupId),
+    /// The next hops themselves, written in the route. Several for ECMP.
+    Inline(Vec<KernelNextHop>),
+}
+
+impl KernelNextHops {
+    pub fn nh_group(&self) -> Option<NextHopGroupId> {
+        match self {
+            KernelNextHops::Group(id) => Some(*id),
+            KernelNextHops::Inline(_) => None,
+        }
+    }
 }
 
 /// A next hop as we write it to the kernel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KernelNextHop {
     pub gateway: Gateway,
     pub weight: Weight,
 }
 
 impl KernelRoute {
-    /// Whether the kernel's route has our marking and exactly these next
-    /// hops, in any order.
+    /// Whether the kernel's route is ours, with the same group or the same next
+    /// hops in any order.
     fn matches(&self, in_kernel: &FibRoute) -> bool {
         if !in_kernel.ours {
             return false;
         }
-        let mut ours = fib_route(self, in_kernel.metric).nhs;
-        let mut theirs = in_kernel.nhs.clone();
-        ours.sort_unstable();
-        theirs.sort_unstable();
-        ours == theirs
+        match &self.nhs {
+            KernelNextHops::Group(id) => in_kernel.nh_group == Some(*id),
+            KernelNextHops::Inline(_) => {
+                let mut ours = fib_route(self, in_kernel.metric).nhs;
+                let mut theirs = in_kernel.nhs.clone();
+                ours.sort_unstable();
+                theirs.sort_unstable();
+                in_kernel.nh_group.is_none() && ours == theirs
+            }
+        }
     }
 }
 
@@ -379,17 +405,18 @@ mod tests {
         // A route through each gateway: its last octet, interface and weight.
         let route = |nhs: &[(u8, u32, u16)]| KernelRoute {
             prefix: "10.0.0.0/24".parse().unwrap(),
-            nhs: nhs
-                .iter()
-                .map(|(host, ifindex, weight)| KernelNextHop {
-                    gateway: Gateway {
-                        addr: IpAddr::from([192, 0, 2, *host]),
-                        ifindex: iface_index(*ifindex),
-                        onlink: false,
-                    },
-                    weight: Weight::new(*weight).unwrap(),
-                })
-                .collect(),
+            nhs: KernelNextHops::Inline(
+                nhs.iter()
+                    .map(|(host, ifindex, weight)| KernelNextHop {
+                        gateway: Gateway {
+                            addr: IpAddr::from([192, 0, 2, *host]),
+                            ifindex: iface_index(*ifindex),
+                            onlink: false,
+                        },
+                        weight: Weight::new(*weight).unwrap(),
+                    })
+                    .collect(),
+            ),
         };
         let ours = route(&[(1, 2, 1), (2, 2, 3), (3, 3, 1)]);
         // (name, next hops in the kernel, whether they match)
@@ -431,6 +458,22 @@ mod tests {
             ..fib_route(&ours, 20)
         };
         assert!(!ours.matches(&other), "another program's");
+
+        let in_group = |id: u32| KernelRoute {
+            nhs: KernelNextHops::Group(NextHopGroupId::new(id).unwrap()),
+            ..ours.clone()
+        };
+        // (name, route in the kernel, whether it matches)
+        let cases = [
+            ("same group", in_group(7), true),
+            ("another group", in_group(8), false),
+            ("no group", ours.clone(), false),
+        ];
+        let ours = in_group(7);
+        for (name, in_kernel, expected) in cases {
+            let in_kernel = fib_route(&in_kernel, 20);
+            assert_eq!(ours.matches(&in_kernel), expected, "{}", name);
+        }
     }
 
     #[test]

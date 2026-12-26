@@ -7,8 +7,8 @@ Nothing here is built yet. In order:
 
 1. [FreeBSD route writes](#freebsd-route-writes)
 2. [Fast external fallover](#fast-external-fallover)
-3. [Kernel next hop objects](#kernel-next-hop-objects)
-4. [Restarts](#restarts), then BGP graceful restart as restarting speaker
+3. [Restarts](#restarts), then BGP graceful restart as restarting speaker
+4. [Others' next hop objects](#others-next-hop-objects)
 5. `ggsh show krib` and `show interfaces`
 
 Later, when needed: a second protocol with admin distance, BGP
@@ -37,38 +37,15 @@ link stay in use, and the peer still shows as established.
   session at once.
 - On by default, with a per-peer switch to turn it off.
 
-## Kernel next hop objects
+## Others' next hop objects
 
-Each next hop group becomes a kernel object, and routes point to it.
+With `nexthop_compat_mode=0` the kernel lists a route through a next hop
+object by id only, and we skip the route. To resolve through it, krib reads
+others' next hop objects too (`ip nexthop show`, and next hop events), and an
+object that changes marks its routes changed.
 
-```
-ip nexthop add id 1 via 192.0.2.1 dev eth0 protocol 210
-ip nexthop add id 10 group 1/2 protocol 210
-ip route add 10.0.0.0/24 nhid 10 proto 210 metric 20
-ip nexthop replace id 1 via 192.0.2.9 dev eth0 protocol 210
-```
-
-**The gain**: when a next hop resolves differently, one `replace` moves
-every route through it, instead of one write per route. IPv6 also saves
-memory; IPv4 routes already share next hops in the kernel.
-
-**What we must do ourselves**:
-
-- Pick ids. They are host-wide and unowned, so we keep to a range.
-- Write the object before its first route, delete it after its last.
-- Create groups with protocol 210, never with `replace`: a group replace
-  keeps the old protocol.
-- On link down the kernel deletes its next hops. We create them again
-  when it comes back.
-- Delete our objects at startup, by protocol 210.
-
-Linux 5.3+. Without support (a next hop dump fails), FreeBSD and the
-memory kernel keep writing plain routes.
-
-**Reading others' objects**: with `nexthop_compat_mode=0` the kernel
-lists a route through an object by id only. To resolve through it, the
-krib reads next hop objects too (`ip nexthop show`, and next hop
-events), and an object that changes marks its routes changed.
+This also covers an object that someone deletes: the kernel then deletes its
+IPv4 routes without telling us, and we keep resolving through them.
 
 ## Restarts
 
