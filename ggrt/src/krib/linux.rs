@@ -34,7 +34,7 @@ use super::kernel::{
     FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, KernelEventSender,
     Neighbor, Via, WATCH_RETRY,
 };
-use super::netlink::{
+use super::linux_netlink::{
     align, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32,
     write_header, NetlinkSocket, NLMSG_HDRLEN,
 };

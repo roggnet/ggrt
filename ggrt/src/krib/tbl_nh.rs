@@ -23,7 +23,7 @@ use tracing::debug;
 
 use super::resolve::ResolvedNextHop;
 use super::rib::unlink;
-use super::table_route::NextHopGroup;
+use super::tbl_route::NextHopGroup;
 use super::{InterfaceIndex, NextHop, NextHopUpdate};
 use crate::net::prefix::PrefixTrie;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};

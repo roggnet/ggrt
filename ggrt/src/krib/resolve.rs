@@ -19,7 +19,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use super::kernel::{FibNextHop, FibRouteKind, Neighbor, Via};
-use super::table_route::{Destination, NextHopGroup, Route, RouteTable};
+use super::tbl_route::{Destination, NextHopGroup, Route, RouteTable};
 use super::{InterfaceIndex, NextHop, NextHopState, RouteLookup, Weight};
 
 /// Most neighbors of a route. The kernel has no limit of its own, but a route
@@ -407,7 +407,7 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::{FibRoute, KernelError};
     use crate::krib::rib::Rib;
-    use crate::krib::table_route::FibState;
+    use crate::krib::tbl_route::FibState;
     use crate::krib::{KribChange, ProtocolRoute, RouteProtocol};
 
     fn recursive(addr: &str) -> NextHop {

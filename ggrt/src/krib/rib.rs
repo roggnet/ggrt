@@ -25,8 +25,8 @@ use tracing::info;
 
 use super::kernel::FibRoute;
 use super::resolve::{split_weights, Neighbors, Resolver};
-use super::table_nh::NextHopTable;
-use super::table_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
+use super::tbl_nh::NextHopTable;
+use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
     InterfaceIndex, KernelNextHop, KernelRoute, NextHop, NextHopUpdate, ProtocolRoute,
     RouteProtocol, Weight,

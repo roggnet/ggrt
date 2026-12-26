@@ -23,7 +23,7 @@ use tracing::{error, warn};
 use super::iface::{InterfaceIndex, InterfaceInfo};
 use super::kernel::{Kernel, KernelError, KernelEvent, KernelEventSender};
 use super::rib::Rib;
-use super::table_route::FibState;
+use super::tbl_route::FibState;
 use super::{KernelRoute, KribClient, KribEvent, KribOp, KribStats, RouteInstall};
 use crate::net::IpNetwork;
 

@@ -15,36 +15,36 @@
 //! krib: the kernel's interfaces, routes from every protocol, selection
 //! between them, and route installs in the kernel.
 
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+mod bsd;
 mod iface;
 mod kernel;
-#[cfg(any(target_os = "freebsd", target_os = "macos"))]
-mod kernel_bsd;
 #[cfg(target_os = "linux")]
-mod kernel_linux;
-mod kernel_memory;
+mod linux;
 #[cfg(target_os = "linux")]
-mod netlink;
+mod linux_netlink;
+mod mem;
 mod resolve;
 mod rib;
-mod table_nh;
-mod table_route;
 mod task;
+mod tbl_nh;
+mod tbl_route;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
 
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+pub use bsd::BsdKernel;
 pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
 pub use kernel::{
     FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, KernelEventSender,
     Neighbor, Via,
 };
-#[cfg(any(target_os = "freebsd", target_os = "macos"))]
-pub use kernel_bsd::BsdKernel;
 #[cfg(target_os = "linux")]
-pub use kernel_linux::LinuxKernel;
-pub use kernel_memory::MemoryKernel;
+pub use linux::LinuxKernel;
+pub use mem::MemoryKernel;
 pub use rib::KribChange;
 pub use task::start;
 
