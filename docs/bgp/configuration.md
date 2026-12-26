@@ -24,7 +24,10 @@ service bgp {
   sys-name "ggrt router"            # Optional: BMP system name
   sys-descr "BGP daemon"             # Optional: BMP system description
   enhanced-rr-stale-ttl 360          # Optional: RFC 7313 stale TTL (seconds)
-  selection-deferral-time 120        # Optional: longest wait for peers' routes after a restart (seconds)
+
+  graceful-restart {                 # Optional: when we restart
+    selection-deferral-time 120      # Longest wait for peers' routes (seconds)
+  }
 }
 ```
 
@@ -116,7 +119,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `max-prefix` | `<N> [action terminate\|discard]` | Prefix limit for families without their own. |
 | `add-path-send` | `all\|disabled` | ADD-PATH send mode for families without their own. |
 
-`graceful-restart { ... }` sets Graceful Restart (RFC 4724): `enabled` (default `true`) and `restart-time` in seconds (default 120, at most 4095).
+`graceful-restart { ... }` in a peer sets Graceful Restart (RFC 4724): `enabled` (default `true`) and `restart-time` in seconds (default 120, at most 4095).
 
 `llgr { ... }` sets Long-Lived Graceful Restart (RFC 9494): `enabled` (default `true`), `stale-time` in seconds, and one `family <afi> <safi>` line per family. LLGR needs Graceful Restart. An `llgr` block in `service bgp` applies to every peer without its own.
 

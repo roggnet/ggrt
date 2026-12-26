@@ -70,6 +70,7 @@ pub enum BodyStmt {
     BgpLs(BgpLsBlock),
     Telemetry(TelemetryBlock),
     OriginateLs(OriginateLsBlock),
+    GracefulRestart(ServerGracefulRestartBlock),
     Llgr(LlgrBlock),
 }
 
@@ -233,6 +234,21 @@ impl BgpServiceBody {
         self.bgp_ls_blocks().next()
     }
 
+    /// The `graceful-restart` block.
+    pub fn graceful_restart(&self) -> Option<&ServerGracefulRestartBlock> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            BodyStmt::GracefulRestart(value) => Some(value),
+            _ => None,
+        })
+    }
+
+    pub fn graceful_restart_mut(&mut self) -> Option<&mut ServerGracefulRestartBlock> {
+        stmts_mut(&mut self.items).find_map(|stmt| match stmt {
+            BodyStmt::GracefulRestart(value) => Some(value),
+            _ => None,
+        })
+    }
+
     /// The `llgr` block.
     pub fn llgr(&self) -> Option<&LlgrBlock> {
         stmts(&self.items).find_map(|stmt| match stmt {
@@ -261,7 +277,6 @@ pub enum Setting {
     SysName(String),
     SysDescr(String),
     EnhancedRrStaleTtl(u64),
-    SelectionDeferralTime(u16),
     Address(String),
     RemoteAs(u32),
     Port(u16),
@@ -1257,13 +1272,13 @@ pub enum AddPathSendMode {
     Disabled,
 }
 
-/// `graceful-restart { ... }` block (RFC 4724).
+/// `graceful-restart { ... }` block of a peer (RFC 4724).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GracefulRestartBlock {
     pub items: Vec<Item<GracefulRestartStmt>>,
 }
 
-/// A statement of a `graceful-restart` block.
+/// A statement of a peer's `graceful-restart` block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GracefulRestartStmt {
     Enabled(bool),
@@ -1284,6 +1299,40 @@ impl GracefulRestartBlock {
             GracefulRestartStmt::RestartTime(value) => Some(*value),
             _ => None,
         })
+    }
+}
+
+/// `graceful-restart { ... }` block of `service bgp` (RFC 4724).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ServerGracefulRestartBlock {
+    pub items: Vec<Item<ServerGracefulRestartStmt>>,
+}
+
+/// A statement of the `graceful-restart` block of `service bgp`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerGracefulRestartStmt {
+    /// Seconds.
+    SelectionDeferralTime(u16),
+}
+
+impl ServerGracefulRestartStmt {
+    /// The key this statement sets.
+    pub fn key(&self) -> ServerGracefulRestartKey {
+        match self {
+            ServerGracefulRestartStmt::SelectionDeferralTime(_) => {
+                ServerGracefulRestartKey::SelectionDeferralTime
+            }
+        }
+    }
+}
+
+impl ServerGracefulRestartBlock {
+    pub fn selection_deferral_time(&self) -> Option<u16> {
+        stmts(&self.items)
+            .map(|stmt| match stmt {
+                ServerGracefulRestartStmt::SelectionDeferralTime(value) => *value,
+            })
+            .next()
     }
 }
 
@@ -2002,7 +2051,6 @@ impl fmt::Display for Setting {
             Setting::SysName(v) => write!(f, "sys-name {}", quote_word(v)),
             Setting::SysDescr(v) => write!(f, "sys-descr {}", quote_word(v)),
             Setting::EnhancedRrStaleTtl(v) => write!(f, "enhanced-rr-stale-ttl {}", v),
-            Setting::SelectionDeferralTime(v) => write!(f, "selection-deferral-time {}", v),
             Setting::Address(v) => write!(f, "addr {}", quote_word(v)),
             Setting::RemoteAs(v) => write!(f, "remote-as {}", v),
             Setting::Port(v) => write!(f, "port {}", v),
@@ -2079,6 +2127,22 @@ impl fmt::Display for GracefulRestartStmt {
         match self {
             GracefulRestartStmt::Enabled(value) => write!(f, "enabled {}", value),
             GracefulRestartStmt::RestartTime(value) => write!(f, "restart-time {}", value),
+        }
+    }
+}
+
+impl fmt::Display for ServerGracefulRestartBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_block(f, "graceful-restart", &self.items)
+    }
+}
+
+impl fmt::Display for ServerGracefulRestartStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServerGracefulRestartStmt::SelectionDeferralTime(value) => {
+                write!(f, "selection-deferral-time {}", value)
+            }
         }
     }
 }
@@ -2652,6 +2716,7 @@ impl fmt::Display for BodyStmt {
             BodyStmt::BmpServer(stmt) => write!(f, "{}", stmt),
             BodyStmt::RpkiCache(stmt) => write!(f, "{}", stmt),
             BodyStmt::BgpLs(stmt) => write!(f, "{}", stmt),
+            BodyStmt::GracefulRestart(stmt) => write!(f, "{}", stmt),
             BodyStmt::Llgr(stmt) => write!(f, "{}", stmt),
             BodyStmt::Telemetry(stmt) => write!(f, "{}", stmt),
             BodyStmt::OriginateLs(stmt) => write!(f, "{}", stmt),
@@ -2673,7 +2738,6 @@ impl Setting {
             "sys-name" => Setting::SysName(parse_value(key, value)?),
             "sys-descr" => Setting::SysDescr(parse_value(key, value)?),
             "enhanced-rr-stale-ttl" => Setting::EnhancedRrStaleTtl(parse_value(key, value)?),
-            "selection-deferral-time" => Setting::SelectionDeferralTime(parse_value(key, value)?),
             "addr" => Setting::Address(parse_value(key, value)?),
             "remote-as" => Setting::RemoteAs(parse_value(key, value)?),
             "port" => Setting::Port(parse_value(key, value)?),
@@ -2809,6 +2873,11 @@ pub(crate) fn parse_bgp_body(
                 check_once_block(&mut seen, key, line)?;
                 open_block(tokens, pos)?;
                 BodyStmt::BgpLs(parse_bgp_ls_block(tokens, pos)?)
+            }
+            "graceful-restart" => {
+                check_once_block(&mut seen, key, line)?;
+                open_block(tokens, pos)?;
+                BodyStmt::GracefulRestart(parse_server_graceful_restart_block(tokens, pos)?)
             }
             "llgr" => {
                 check_once_block(&mut seen, key, line)?;
@@ -3039,6 +3108,26 @@ fn parse_graceful_restart_block(
         }
     })?;
     Ok(GracefulRestartBlock { items })
+}
+
+fn parse_server_graceful_restart_block(
+    tokens: &[Token],
+    pos: &mut usize,
+) -> Result<ServerGracefulRestartBlock, ParseError> {
+    let mut seen = Vec::new();
+    let items = parse_items(tokens, pos, "graceful-restart", |key, line, tokens, pos| {
+        check_once(&mut seen, key, line)?;
+        match key {
+            "selection-deferral-time" => Ok(ServerGracefulRestartStmt::SelectionDeferralTime(
+                parse_scalar(key, line, tokens, pos)?,
+            )),
+            other => Err(parse_err(
+                line,
+                format!("unknown graceful-restart directive '{}'", other),
+            )),
+        }
+    })?;
+    Ok(ServerGracefulRestartBlock { items })
 }
 
 fn parse_llgr_block(tokens: &[Token], pos: &mut usize) -> Result<LlgrBlock, ParseError> {
@@ -4279,7 +4368,6 @@ pub enum TopKey {
     SysName,
     SysDescr,
     EnhancedRrStaleTtl,
-    SelectionDeferralTime,
 }
 
 impl TopKey {
@@ -4297,10 +4385,6 @@ impl TopKey {
                 | (TopKey::SysName, Setting::SysName(_))
                 | (TopKey::SysDescr, Setting::SysDescr(_))
                 | (TopKey::EnhancedRrStaleTtl, Setting::EnhancedRrStaleTtl(_))
-                | (
-                    TopKey::SelectionDeferralTime,
-                    Setting::SelectionDeferralTime(_)
-                )
         )
     }
 
@@ -4316,7 +4400,6 @@ impl TopKey {
             TopKey::SysName,
             TopKey::SysDescr,
             TopKey::EnhancedRrStaleTtl,
-            TopKey::SelectionDeferralTime,
         ]
     }
 
@@ -4332,7 +4415,6 @@ impl TopKey {
             TopKey::SysName => "sys-name",
             TopKey::SysDescr => "sys-descr",
             TopKey::EnhancedRrStaleTtl => "enhanced-rr-stale-ttl",
-            TopKey::SelectionDeferralTime => "selection-deferral-time",
         }
     }
 
@@ -4348,7 +4430,6 @@ impl TopKey {
             TopKey::SysName => ValueKind::String,
             TopKey::SysDescr => ValueKind::String,
             TopKey::EnhancedRrStaleTtl => ValueKind::U64,
-            TopKey::SelectionDeferralTime => ValueKind::U64,
         }
     }
 
@@ -4364,9 +4445,6 @@ impl TopKey {
             TopKey::SysName => "System name advertised in BMP / ops tooling",
             TopKey::SysDescr => "System description string",
             TopKey::EnhancedRrStaleTtl => "Enhanced route refresh stale TTL (seconds)",
-            TopKey::SelectionDeferralTime => {
-                "Longest wait for peers' routes after a restart (seconds)"
-            }
         }
     }
 }
@@ -4734,6 +4812,38 @@ impl RpkiCacheKey {
             RpkiCacheKey::RetryInterval => "Retry interval (seconds)",
             RpkiCacheKey::RefreshInterval => "Refresh interval (seconds)",
             RpkiCacheKey::ExpireInterval => "Expire interval (seconds)",
+        }
+    }
+}
+
+/// Directive keyword inside `graceful-restart { ... }` of `service bgp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServerGracefulRestartKey {
+    SelectionDeferralTime,
+}
+
+impl ServerGracefulRestartKey {
+    pub fn all() -> &'static [ServerGracefulRestartKey] {
+        &[ServerGracefulRestartKey::SelectionDeferralTime]
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ServerGracefulRestartKey::SelectionDeferralTime => "selection-deferral-time",
+        }
+    }
+
+    pub fn value_kind(&self) -> ValueKind {
+        match self {
+            ServerGracefulRestartKey::SelectionDeferralTime => ValueKind::U16,
+        }
+    }
+
+    pub fn help(&self) -> &'static str {
+        match self {
+            ServerGracefulRestartKey::SelectionDeferralTime => {
+                "Longest wait for peers' routes after a restart (seconds)"
+            }
         }
     }
 }
@@ -5292,11 +5402,6 @@ service bgp {
                 Setting::LocalAddr("2001:db8::1".parse().unwrap()),
             ),
             ("hold-time", Some("90"), Setting::HoldTime(90)),
-            (
-                "selection-deferral-time",
-                Some("300"),
-                Setting::SelectionDeferralTime(300),
-            ),
             ("next-hop-self", Some("true"), Setting::NextHopSelf(true)),
             ("passive", Some("false"), Setting::Passive(false)),
             ("rr-client", Some("true"), Setting::RrClient(true)),
@@ -5775,6 +5880,26 @@ service bgp {
             (
                 "service bgp { peer x { graceful-restart { }\n graceful-restart { } } }",
                 "duplicate 'graceful-restart' block",
+            ),
+            (
+                "service bgp { graceful-restart { }\n graceful-restart { } }",
+                "duplicate 'graceful-restart' block",
+            ),
+            (
+                "service bgp { graceful-restart { restart-time 120 } }",
+                "unknown graceful-restart directive 'restart-time'",
+            ),
+            (
+                "service bgp { graceful-restart { selection-deferral-time 70000 } }",
+                "invalid selection-deferral-time '70000'",
+            ),
+            (
+                "service bgp { peer x { graceful-restart { selection-deferral-time 120 } } }",
+                "unknown graceful-restart directive 'selection-deferral-time'",
+            ),
+            (
+                "service bgp { selection-deferral-time 120 }",
+                "unknown setting 'selection-deferral-time'",
             ),
             (
                 "service bgp { peer x { graceful-restart { weird 1 } } }",

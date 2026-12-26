@@ -23,9 +23,10 @@ use crate::conf::language_bgp::{
     MatchClause, MatchOptionKind, MatchSetRef, MaxPrefixActionKind, MedSet, NeighborSetBlock,
     OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt, PolicyBlock,
     PolicyRule, PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
-    RpkiCacheStmt, RpkiValidationKind, SetClause, Setting, StatementBlock, StatementStmt,
-    TelemetryBlock, TelemetryStmt, TunnelBlock, TunnelEncapSet, TunnelEndpointConfig,
-    TunnelLabelHandling, TunnelProtocol, TunnelSetBlock, TunnelStmt, TunnelTypeConfig,
+    RpkiCacheStmt, RpkiValidationKind, ServerGracefulRestartBlock, ServerGracefulRestartStmt,
+    SetClause, Setting, StatementBlock, StatementStmt, TelemetryBlock, TelemetryStmt, TunnelBlock,
+    TunnelEncapSet, TunnelEndpointConfig, TunnelLabelHandling, TunnelProtocol, TunnelSetBlock,
+    TunnelStmt, TunnelTypeConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1601,7 +1602,6 @@ impl BgpConfig {
                 Setting::SysName(val) => config.sys_name = Some(val.clone()),
                 Setting::SysDescr(val) => config.sys_descr = Some(val.clone()),
                 Setting::EnhancedRrStaleTtl(val) => config.enhanced_rr_stale_ttl = Some(*val),
-                Setting::SelectionDeferralTime(val) => config.selection_deferral_secs = *val,
                 Setting::Originate(route) => config.originate.push(route.as_ref().clone()),
                 _ => {}
             }
@@ -1615,6 +1615,12 @@ impl BgpConfig {
 
         if let Some(telemetry_block) = bgp.telemetry() {
             config.telemetry = Some(telemetry_config_from_block(telemetry_block));
+        }
+        if let Some(secs) = bgp
+            .graceful_restart()
+            .and_then(ServerGracefulRestartBlock::selection_deferral_time)
+        {
+            config.selection_deferral_secs = secs;
         }
         config.llgr = bgp.llgr().map(llgr_config);
 
@@ -1771,9 +1777,6 @@ impl BgpConfig {
                 settings.push(Setting::EnhancedRrStaleTtl(ttl));
             }
         }
-        if self.selection_deferral_secs != default_selection_deferral_time() {
-            settings.push(Setting::SelectionDeferralTime(self.selection_deferral_secs));
-        }
         for route in &self.originate {
             settings.push(Setting::Originate(Box::new(route.clone())));
         }
@@ -1859,6 +1862,12 @@ impl BgpConfig {
         );
         if let Some(telemetry) = &self.telemetry {
             blocks.push(BodyStmt::Telemetry(telemetry_block_from_config(telemetry)));
+        }
+        if self.selection_deferral_secs != default_selection_deferral_time() {
+            let secs = self.selection_deferral_secs;
+            blocks.push(BodyStmt::GracefulRestart(ServerGracefulRestartBlock {
+                items: lines([ServerGracefulRestartStmt::SelectionDeferralTime(secs)]),
+            }));
         }
         if let Some(llgr) = &self.llgr {
             blocks.push(BodyStmt::Llgr(llgr_block(llgr)));
