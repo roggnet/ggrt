@@ -39,7 +39,6 @@ crates:
 - `proto/bgp.proto` - the gRPC API, compiled by `ggrt/build.rs`.
 - `docker/` - Dockerfile and compose file.
 - `docs/` - user and developer docs, plain Markdown.
-- `docs/spec/` - design specs, one or two pages per feature.
 - `systests/` - shell system tests against release binaries (`linux.sh`
   needs root).
 - `loadtests/` - load tests against a release `ggbgpd` (excluded from
@@ -61,27 +60,34 @@ no CLI flags. `ggsh` is the operator shell, e.g. `ggsh show bgp summary`.
   `ggrt::ospf`). There is no crate per protocol.
 - One process: `ggrtd` runs krib and every protocol with a `service`
   block in `ggrt.conf`, as tasks. `ggbgpd` is BGP and krib, for users
-  who run just BGP. See [docs/spec/krib.md](docs/spec/krib.md).
+  who run just BGP. See [docs/krib/design.md](docs/krib/design.md).
 - One release tarball carries both binaries. Two Docker images:
   `roggnet/ggrt` runs `ggrtd`, `roggnet/ggbgpd` runs `ggbgpd`.
 
 ## Docs
 
-- [docs/architecture.md](docs/architecture.md) - BGP internals: server and
-  peer tasks, FSM, collisions, RIB and ADD-PATH, BMP, telemetry, and the
-  krib.
-- [docs/testing.md](docs/testing.md) - how to write tests, test helpers,
+`docs/` has one directory per section of the website: `ggrt`, `bgp`, `krib`
+and `contributing`. Each `_index.md` is only an index: one line and links.
+
+- [docs/ggrt/](docs/ggrt/_index.md) - what all protocols share:
+  configuration file, ggsh, metrics, Rust library, and
+  [architecture](docs/ggrt/architecture.md).
+- [docs/bgp/](docs/bgp/_index.md) - BGP
+  [configuration](docs/bgp/configuration.md), [policy](docs/bgp/policy.md)
+  and [architecture](docs/bgp/architecture.md): server and peer tasks, FSM,
+  collisions, RIB and ADD-PATH, BMP.
+- [docs/krib/](docs/krib/_index.md) - krib
+  [configuration](docs/krib/configuration.md), and its specs:
+  [design](docs/krib/design.md) (kernel installs, interfaces, the rib, next
+  hop groups and resolution) and [future work](docs/krib/future-work.md).
+- [docs/contributing/](docs/contributing/_index.md) -
+  [dev setup](docs/contributing/setup.md), building and testing, macOS via a
+  Lima VM, and
+  [testing](docs/contributing/testing.md): how to write tests, test helpers,
   `FakePeer`.
-- [docs/contributing.md](docs/contributing.md) - dev setup, building and
-  testing, macOS via a Lima VM.
-- User docs: [docs/configuration.md](docs/configuration.md),
-  [docs/policy.md](docs/policy.md), [docs/cli-reference.md](docs/cli-reference.md),
-  [docs/metrics.md](docs/metrics.md), [docs/library.md](docs/library.md).
-- Specs in `docs/spec/`: one page per feature for what it does today, and
-  one for future work if it needs it. [docs/spec/krib.md](docs/spec/krib.md) -
-  krib: kernel installs, interfaces, the rib, next hop groups and
-  resolution. [docs/spec/krib-future.md](docs/spec/krib-future.md) - what's
-  next for krib.
+
+Specs live in their protocol's directory: one page per feature for what it
+does today, and one for future work if it needs it.
 
 Read the relevant one before changing that area. Update it when you change
 behavior it describes. Before working on a feature with a spec, read it;
@@ -91,8 +97,9 @@ plain, and without every detail. Readers care about behavior, not code:
 don't name source files, functions or types, and don't describe how the
 code works or what a file contains. Pointing at examples and test helpers
 is fine.
-Specs in `docs/spec/` may also name types. Don't split a feature into
+Specs may also name types. Don't split a feature into
 many small pages. Use tables and bullets, no walls of text.
+Draw diagrams in Mermaid, not ASCII, with at most about 10 boxes.
 
 ## Commands
 
@@ -131,7 +138,7 @@ directly. Before you push, run `make ci` on the exact commit you push,
 including after a rebase.
 
 `make lint` and `make ci` must pass on Linux. On macOS, run them in a
-Linux VM, see [docs/contributing.md](docs/contributing.md). On a macOS
+Linux VM, see [docs/contributing/setup.md](docs/contributing/setup.md). On a macOS
 host, clippy fails on dead code in the Linux/BSD-only paths in `src/net`, and
 the socket tests need Linux.
 
@@ -186,7 +193,7 @@ the socket tests need Linux.
 - Use `FakePeer` when you need exact control over the FSM or want to send
   malformed messages.
 
-See [docs/testing.md](docs/testing.md) for the helpers.
+See [docs/contributing/testing.md](docs/contributing/testing.md) for the helpers.
 
 ## Gotchas
 

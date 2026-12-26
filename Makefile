@@ -41,7 +41,7 @@ test: lint
 # Everything CI runs: make test plus the Linux system tests (needs sudo).
 ci: test systest-linux
 
-# FreeBSD CI tests in the Lima VM "freebsd" (see docs/contributing.md).
+# FreeBSD CI tests in the Lima VM "freebsd" (see docs/contributing/setup.md).
 test-freebsd:
 	./script/test-freebsd-lima.sh
 

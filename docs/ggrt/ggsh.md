@@ -1,5 +1,5 @@
 ---
-title: ggsh Reference
+title: ggsh
 weight: 4
 ---
 
@@ -61,7 +61,7 @@ show version
 
 AFIs accepted in show commands: `ipv4`, `ipv6`, `ls`. SAFIs: `unicast`, `multicast`.
 
-Routes with tunnels ([Tunnel Encapsulation](tunnel-encapsulation.md)) show one line per tunnel:
+Routes with tunnels ([Tunnel Encapsulation](../bgp/tunnel-encapsulation.md)) show one line per tunnel:
 
 ```
 ggsh> show bgp routes 10.10.0.0/16
@@ -77,7 +77,7 @@ ggsh> show bgp routes 10.10.0.0/16
 Total routes: 1
 ```
 
-`encap:ip-in-ip(7)` is the Encapsulation extended community: a tunnel of that type to the next hop. Tunnels show their type by name and number, or `type <N>` (`encap:<N>`) for types ggrt doesn't decode. Tunnel parameters show as received, in order. Ones ggrt doesn't read, malformed ones and ones the tunnel type doesn't use show as `sub-tlv <code>`, and so do all parameters of tunnel types ggrt doesn't decode. See [Tunnel Encapsulation](tunnel-encapsulation.md) for which parameters count.
+`encap:ip-in-ip(7)` is the Encapsulation extended community: a tunnel of that type to the next hop. Tunnels show their type by name and number, or `type <N>` (`encap:<N>`) for types ggrt doesn't decode. Tunnel parameters show as received, in order. Ones ggrt doesn't read, malformed ones and ones the tunnel type doesn't use show as `sub-tlv <code>`, and so do all parameters of tunnel types ggrt doesn't decode. See [Tunnel Encapsulation](../bgp/tunnel-encapsulation.md) for which parameters count.
 
 `show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) from the peer's settings.
 

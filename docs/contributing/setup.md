@@ -1,11 +1,11 @@
 ---
-title: Contributing
-weight: 11
+title: Development Setup
+weight: 1
 ---
 
-How to set up a dev environment, build and test ggrt. Coding rules, commit
-messages and PR conventions are in [AGENTS.md](../AGENTS.md). They apply to
-humans too.
+How to set up a dev environment, build and test ggrt. The repository layout,
+coding rules, commit messages and PR conventions are in
+[AGENTS.md](../../AGENTS.md). They apply to humans too.
 
 ## Where to run things
 
@@ -52,7 +52,21 @@ ggsh tests run the real `ggbgpd` and `ggsh` binaries. `make test` builds them
 first. If you run `cargo test -p ggsh` directly, build them first with
 `cargo build --bin ggbgpd --bin ggsh`.
 
-See [testing.md](testing.md) for how to write tests.
+See [Testing](testing.md) for how to write tests.
+
+## AI
+
+You can use AI tools to work on ggrt. The same rules apply as for any other
+change: read what you submit, make sure you understand it, and run the tests.
+
+- [AGENTS.md](../../AGENTS.md) has the instructions for coding agents: the
+  layout, commands, coding rules and common mistakes. Claude Code reads it
+  through `CLAUDE.md`. With other tools, point them at it if they don't read
+  it on their own.
+- If an agent keeps making the same mistake, add a rule to `AGENTS.md`.
+- The website has every docs page as Markdown too: add `.md` to its address,
+  e.g. `/docs/bgp/policy.md`. [llms.txt](https://ggrt.roggnet.com/llms.txt)
+  lists the pages.
 
 ## macOS
 
