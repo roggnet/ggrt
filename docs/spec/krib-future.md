@@ -7,12 +7,9 @@ Nothing here is built yet. In order:
 
 1. [FreeBSD route writes](#freebsd-route-writes)
 2. [Fast external fallover](#fast-external-fallover)
-3. Connected check for single-hop eBGP (see
-   [Next hop tracking](#next-hop-tracking))
-4. [Kernel next hop objects](#kernel-next-hop-objects)
-5. [Restarts](#restarts), then BGP graceful restart as restarting speaker
-6. `ggsh show krib` and `show interfaces`
-7. [Next hop tracking](#next-hop-tracking) in BGP
+3. [Kernel next hop objects](#kernel-next-hop-objects)
+4. [Restarts](#restarts), then BGP graceful restart as restarting speaker
+5. `ggsh show krib` and `show interfaces`
 
 Later, when needed: a second protocol with admin distance, BGP
 multipath, VRFs, redistribution and the [other items](#later).
@@ -30,11 +27,12 @@ multipath, VRFs, redistribution and the [other items](#later).
 
 ## Fast external fallover
 
-When a link loses carrier, BGP doesn't know until the hold timer
-expires, up to 180 seconds. Its routes through the link stay best and
-advertised.
+When a link goes down or loses carrier, BGP stops using routes whose next
+hop is on it, but the session stays up until the hold timer expires, up to
+180 seconds. Until then, routes from that peer with a next hop on another
+link stay in use, and the peer still shows as established.
 
-- krib pushes interface changes to BGP: a snapshot, then events.
+- krib already tells BGP when an interface changes.
 - When a single-hop eBGP session's interface goes down, BGP drops the
   session at once.
 - On by default, with a per-peer switch to turn it off.
@@ -84,47 +82,6 @@ events), and an object that changes marks its routes changed.
   restarting speaker: selection waits for End-of-RIB (RFC 4724
   Section 4.1).
 
-## Next hop tracking
-
-A route whose next hop is unreachable must leave BGP's best path
-selection (RFC 4271 Section 9.1.2), and the IGP cost to the next hop
-breaks ties (Section 9.1.2.2 (e)). Today BGP treats every next hop as
-reachable.
-
-**Who does what**
-
-- krib resolves and tracks, and tells the protocol when a next hop
-  changes.
-- BGP selects: only it has every path to fall back to.
-
-```rust
-pub enum NextHopState {
-    Unreachable,
-    Resolved { gateway: IpAddr, ifindex: InterfaceIndex, cost: u32 },
-}
-
-impl KribClient {
-    pub async fn track(&self, protocol: RouteProtocol, next_hop: TrackedNextHop) -> NextHopState;
-    pub fn untrack(&self, protocol: RouteProtocol, next_hop: TrackedNextHop);
-    pub fn next_hop_events(&self, protocol: RouteProtocol)
-        -> mpsc::UnboundedReceiver<Vec<(TrackedNextHop, NextHopState)>>;
-}
-```
-
-**In BGP**
-
-- The first path with a new next hop tracks it; at 0 paths it untracks.
-- Selection skips `Unreachable` and compares `cost`.
-- On an event, BGP selects again for the prefixes through that next hop
-  and tells krib and its peers.
-
-**Order**
-
-1. Connected check for single-hop eBGP: the next hop must be on an up
-   interface's subnet.
-2. Resolution in krib (built).
-3. Tracking in BGP for every next hop.
-
 ## Later
 
 - **Route model**: table, admin distance, metric and tag on a route.
@@ -139,9 +96,9 @@ impl KribClient {
   for EVPN MAC routes.
 - **Resolving through encapsulated routes**: if the IGP's route to a next
   hop is `10.255.0.1/32 encap mpls 100 via 192.0.2.1`, write our route with
-  `encap mpls 100` too. Today we skip that route, so iBGP routes over an LDP
-  or segment routing core aren't installed, unless another route covers the
-  next hop.
+  `encap mpls 100` too. Today we skip that route, so BGP doesn't use iBGP
+  routes over an LDP or segment routing core, unless another route covers
+  the next hop.
 - **krib in its own process**, behind the same `KribClient`, if crashes
   ever call for it: snapshots then events, and a resync on restart.
 - **Route protocol name**: `ip route` shows `proto ggrt` instead of

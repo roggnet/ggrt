@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ggrt::bgp::table::{rank_paths, Path, PathAttrs, RouteSource};
+use ggrt::bgp::table::{rank_paths, AcceptedPath, Path, PathAttrs, RouteSource};
 use ggrt::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
 use ggrt::net::{IpNetwork, Ipv4Net};
 use rand::rngs::StdRng;
@@ -20,6 +20,7 @@ use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use thin_vec::ThinVec;
 
 /// Configuration for route generation
@@ -206,20 +207,23 @@ pub fn calculate_expected_best_paths(peer_route_sets: &[PeerRouteSet]) -> HashMa
     let mut best_paths = HashMap::new();
     for (prefix, peer_routes) in routes_by_prefix {
         // Convert all routes to Path objects
-        let mut paths: Vec<Path> = peer_routes
+        let mut paths: Vec<AcceptedPath> = peer_routes
             .iter()
             .map(|(peer_idx, route)| {
                 let peer_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1 + *peer_idx as u8));
                 // Use peer's router ID as next hop (same as sender in load test)
                 let next_hop = Ipv4Addr::new(2, 0, 0, 1 + *peer_idx as u8);
-                route.to_path(peer_ip, next_hop)
+                AcceptedPath {
+                    path: Arc::new(route.to_path(peer_ip, next_hop)),
+                    igp_metric: 0,
+                }
             })
             .collect();
 
         // Select best path using BGP best path selection
         rank_paths(&mut paths);
         if let Some(best) = paths.into_iter().next() {
-            best_paths.insert(prefix, best);
+            best_paths.insert(prefix, Arc::unwrap_or_clone(best.path));
         }
     }
 

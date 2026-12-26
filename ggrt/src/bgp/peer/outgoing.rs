@@ -943,7 +943,7 @@ mod tests {
     use crate::bgp::policy::statement::Condition;
     use crate::bgp::policy::Statement;
     use crate::bgp::rpki::vrp::RpkiValidation;
-    use crate::bgp::table::{PathAttrs, Rib, RouteKey, RoutePath, RouteSource};
+    use crate::bgp::table::{ImportDecision, PathAttrs, Rib, RouteKey, RoutePath, RouteSource};
     use crate::bgp::test_helpers::{ebgp_source, ibgp_source};
     use crate::bgp::wire::ext_community::{
         from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
@@ -2672,7 +2672,13 @@ mod tests {
                 RouteKey::Prefix(prefix),
                 path,
             ))];
-            rib.apply_update(peer_ip, &mut routes, &HashMap::new(), |_| {}, |_, _| true);
+            rib.apply_update(
+                peer_ip,
+                &mut routes,
+                &HashMap::new(),
+                |_| {},
+                |_, _| ImportDecision::Accept { igp_metric: 0 },
+            );
         }
         let loc_rib = rib.loc();
         assert_eq!(loc_rib.get_all_paths(&RouteKey::Prefix(prefix)).len(), 2);

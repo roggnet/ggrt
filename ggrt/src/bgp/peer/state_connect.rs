@@ -61,8 +61,8 @@ impl Peer {
             let md5_key = self.config.read_md5_key();
             let ttl_min = self.config.ttl_min;
             let if_index = match self.config.interface() {
-                Some(name) => match self.krib.interface(name).await {
-                    Some(interface) => Some(interface.index.get()),
+                Some(name) => match self.krib.iface(name).await {
+                    Some(iface) => Some(iface.index.get()),
                     None => {
                         error!(peer_ip = %self.addr, interface = %name, "interface not found");
                         self.try_process_event(&FsmEvent::TcpConnectionFails).await;

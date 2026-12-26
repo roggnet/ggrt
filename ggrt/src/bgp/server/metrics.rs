@@ -100,7 +100,7 @@ impl BgpServer {
             peers: peer_metrics,
             loc_rib_families: labeled(self.rib.loc().family_counts()),
             rss_bytes: process_rss_bytes(),
-            krib: self.krib.clone(),
+            krib: self.krib.client.clone(),
         }
     }
 

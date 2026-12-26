@@ -21,7 +21,8 @@ ggsh.
    +-----------+  best routes   +-----------+
    |    BGP    |--------------->|   krib    |---> kernel
    |   tasks   |<---------------|   task    |<--- kernel events
-   +-----------+  interfaces    +-----------+
+   +-----------+  interfaces,   +-----------+
+                  next hop states
 ```
 
 - **BGP** runs sessions, applies policy and picks its best paths. It
@@ -126,9 +127,13 @@ routes costs only as much as that peer's table.
    wrong first AS and route reflector loops. A path that fails is treated
    as withdrawn.
 3. A's import policy accepts, changes or rejects it.
-4. If accepted, it goes into the Loc-RIB, and the route's paths are ranked
-   again.
-5. If the best path changed, each other peer's export policy decides what
+4. With `service krib`, we check that its next hop can be reached. If it
+   can't, the path stays in the Adj-RIB-In and isn't used. When the next hop
+   becomes reachable, the path moves on to step 5. We don't wait for krib to
+   send the state of a new next hop: until it does, the peer's old path stays
+   in use.
+5. It goes into the Loc-RIB, and the route's paths are ranked again.
+6. If the best path changed, each other peer's export policy decides what
    to send it. Its Adj-RIB-Out records what was sent, so we know what to
    withdraw later.
 
@@ -139,6 +144,7 @@ changed or rejected it. That lets us:
 
 - run import policy again without asking the peer to resend, e.g. when an
   RPKI change makes a route valid or invalid.
+- start using a path again when its next hop becomes reachable.
 - show what a peer sent (`ggsh` and BMP).
 - remember which routes are stale during a graceful restart or route
   refresh (see below).
@@ -158,6 +164,10 @@ map in the table.
 Paths are ranked by the usual BGP rules (RFC 4271 Section 9.1.2.2). MED is
 only compared between paths from the same neighbor AS, so paths are ranked
 within each neighbor AS first, then merged.
+
+One of the rules prefers the path whose next hop is closest, by IGP metric.
+krib tells BGP that metric. Without `service krib` we don't know it, so the
+rule is skipped.
 
 ### ADD-PATH (RFC 7911)
 
@@ -422,7 +432,7 @@ protocol. Nothing else talks to the kernel.
 
 ```
    bgp
-     |  best routes   ^  interfaces
+     |  best routes   ^  interfaces, next hop states
      v                |
    krib: interfaces, next hop resolution, installs
      |
@@ -430,8 +440,9 @@ protocol. Nothing else talks to the kernel.
 ```
 
 - **Interfaces** are always on. krib follows links and addresses from
-  kernel events. BGP asks krib for an interface when it needs one, and
-  keeps no copy of its own.
+  kernel events. BGP looks up a session's interface in krib when the
+  session starts. With `service krib`, krib also sends BGP the interfaces
+  when a link or address changes, and BGP finds each session's again.
 - **Installs** are on with a `service krib { }` block. BGP's best route
   for each prefix goes into the kernel as a plain route.
 - **Next hops.** A next hop from a `multihop false` peer must be on a
@@ -439,6 +450,10 @@ protocol. Nothing else talks to the kernel.
   eBGP) is looked up in the kernel's routes and ours, and we install the
   gateway we find, never through the default route. If the route to a
   next hop changes, we rewrite our routes through it to match.
+- **Next hop tracking.** BGP subscribes to the next hop of every path it
+  receives. krib sends whether it can be reached and at what metric, and
+  sends it again when that changes. BGP then picks the best path again for
+  each prefix with that next hop, and updates krib and its peers.
 - **Our routes in the kernel** all use protocol 210 and one metric (20 by
   default, configurable), in the main table. The metric is ours: we may
   replace or delete any route at it. We never change routes at other
@@ -453,6 +468,8 @@ protocol. Nothing else talks to the kernel.
   from a crash when we start.
 - **Link down.** The kernel deletes routes through a link that goes down,
   without telling anyone. When a link goes down or comes back up, we
-  read the kernel's routes again and install the missing ones of ours. A
-  link that loses carrier keeps its routes in the kernel. BGP isn't told
-  about links: it notices when the session fails.
+  read the kernel's routes again and install the missing ones of ours. If
+  a link only loses carrier, the kernel keeps its routes, but we delete
+  ours. In both cases BGP learns that the next hops on the link are
+  unreachable and stops using their routes, but the session stays up until
+  its hold timer expires.

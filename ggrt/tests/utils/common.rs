@@ -55,7 +55,7 @@ use ggrt::bgp::Server;
 use ggrt::conf::bgp::BgpConfig;
 use ggrt::conf::fs::{bind_socket, prev_path_for};
 use ggrt::conf::testutil::TempDir;
-use ggrt::krib::{self, MemoryKernel, RunMode};
+use ggrt::krib::{self, MemoryKernel, RouteInstall};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ggrt::net::apply_gtsm;
 use ggrt::telemetry::CaptureSink;
@@ -637,7 +637,7 @@ async fn start_test_server_with(
     // Spawn BGP server, with krib on the same runtime
     runtime.spawn(async move {
         if let Some(kernel) = krib {
-            let krib = krib::start(kernel, RunMode::InstallRoutes { metric: 20 })
+            let krib = krib::start(kernel, RouteInstall::On { metric: 20 })
                 .await
                 .expect("start krib");
             server.set_krib(krib);

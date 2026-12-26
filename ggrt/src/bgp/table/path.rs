@@ -27,7 +27,6 @@ use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::msg_update_types::{AsPath, LargeCommunity, AS_TRANS};
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::bgp::wire::tunnel_encap::TunnelEncap;
-use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::net::IpAddr;
@@ -372,13 +371,21 @@ impl Path {
     }
 }
 
-impl Path {
+/// A path in the Loc-RIB.
+#[derive(Debug, Clone)]
+pub struct AcceptedPath {
+    pub path: Arc<Path>,
+    /// IGP metric of the next hop (RFC 4271 Section 9.1.2.2 (e)).
+    pub igp_metric: u32,
+}
+
+impl AcceptedPath {
     /// Compare two paths per RFC 4271 Section 9.1.2.2. Greater means self is
     /// better. Not a total order across neighbor ASes: use rank_paths.
     fn best_path_cmp(&self, other: &Self) -> Ordering {
         // RFC 9494: LLGR_STALE routes are least preferred
-        let self_llgr = self.attrs.communities.contains(&LLGR_STALE);
-        let other_llgr = other.attrs.communities.contains(&LLGR_STALE);
+        let self_llgr = self.path.attrs.communities.contains(&LLGR_STALE);
+        let other_llgr = other.path.attrs.communities.contains(&LLGR_STALE);
         if self_llgr != other_llgr {
             return if other_llgr {
                 Ordering::Greater
@@ -388,8 +395,8 @@ impl Path {
         }
 
         // RFC 4271 Section 9.1.1: Prefer the highest LOCAL_PREF
-        let self_local_pref = self.local_pref().unwrap_or(DEFAULT_LOCAL_PREF);
-        let other_local_pref = other.local_pref().unwrap_or(DEFAULT_LOCAL_PREF);
+        let self_local_pref = self.path.local_pref().unwrap_or(DEFAULT_LOCAL_PREF);
+        let other_local_pref = other.path.local_pref().unwrap_or(DEFAULT_LOCAL_PREF);
         match self_local_pref.cmp(&other_local_pref) {
             Ordering::Greater => return Ordering::Greater,
             Ordering::Less => return Ordering::Less,
@@ -397,15 +404,15 @@ impl Path {
         }
 
         // RFC 4271 Section 9.1.2.2 (a): Prefer the shortest AS_PATH. An AS_SET counts as 1
-        match other.as_path_length().cmp(&self.as_path_length()) {
+        match other.path.as_path_length().cmp(&self.path.as_path_length()) {
             Ordering::Greater => return Ordering::Greater,
             Ordering::Less => return Ordering::Less,
             Ordering::Equal => {}
         }
 
         // RFC 4271 Section 9.1.2.2 (b): Prefer the lowest ORIGIN (IGP < EGP < INCOMPLETE)
-        let self_origin = self.origin() as u8;
-        let other_origin = other.origin() as u8;
+        let self_origin = self.path.origin() as u8;
+        let other_origin = other.path.origin() as u8;
         match other_origin.cmp(&self_origin) {
             Ordering::Greater => return Ordering::Greater,
             Ordering::Less => return Ordering::Less,
@@ -414,11 +421,11 @@ impl Path {
 
         // RFC 4271 Section 9.1.2.2 (c): Prefer the lowest MED, only between routes
         // from the same neighboring AS
-        let self_neighbor = self.neighboring_as();
-        let other_neighbor = other.neighboring_as();
+        let self_neighbor = self.path.neighboring_as();
+        let other_neighbor = other.path.neighboring_as();
         if self_neighbor == other_neighbor {
-            let self_med = self.med().unwrap_or(0);
-            let other_med = other.med().unwrap_or(0);
+            let self_med = self.path.med().unwrap_or(0);
+            let other_med = other.path.med().unwrap_or(0);
             match other_med.cmp(&self_med) {
                 Ordering::Greater => return Ordering::Greater,
                 Ordering::Less => return Ordering::Less,
@@ -427,7 +434,7 @@ impl Path {
         }
 
         // RFC 4271 Section 9.1.2.2 (d): Prefer eBGP over iBGP routes
-        match (&self.source(), &other.source()) {
+        match (&self.path.source(), &other.path.source()) {
             (RouteSource::Ebgp { .. }, RouteSource::Ibgp { .. }) => return Ordering::Greater,
             (RouteSource::Ibgp { .. }, RouteSource::Ebgp { .. }) => return Ordering::Less,
             // Local routes are considered better than any BGP-learned route
@@ -438,6 +445,13 @@ impl Path {
                 return Ordering::Less
             }
             _ => {}
+        }
+
+        // RFC 4271 Section 9.1.2.2 (e): Prefer the lowest IGP metric to the next hop
+        match other.igp_metric.cmp(&self.igp_metric) {
+            Ordering::Greater => return Ordering::Greater,
+            Ordering::Less => return Ordering::Less,
+            Ordering::Equal => {}
         }
 
         // RFC 4271 Section 9.1.2.2 (f): Prefer the lowest BGP Identifier. A route's
@@ -451,10 +465,10 @@ impl Path {
                 bgp_id: other_bgp_id,
                 ..
             },
-        ) = (&self.source(), &other.source())
+        ) = (&self.path.source(), &other.path.source())
         {
-            let self_id = self.originator_id().unwrap_or(*self_bgp_id);
-            let other_id = other.originator_id().unwrap_or(*other_bgp_id);
+            let self_id = self.path.originator_id().unwrap_or(*self_bgp_id);
+            let other_id = other.path.originator_id().unwrap_or(*other_bgp_id);
             match other_id.cmp(&self_id) {
                 Ordering::Greater => return Ordering::Greater,
                 Ordering::Less => return Ordering::Less,
@@ -463,7 +477,12 @@ impl Path {
         }
 
         // RFC 4456 Section 9: Prefer the shorter CLUSTER_LIST, between steps (f) and (g)
-        match other.cluster_list().len().cmp(&self.cluster_list().len()) {
+        match other
+            .path
+            .cluster_list()
+            .len()
+            .cmp(&self.path.cluster_list().len())
+        {
             Ordering::Greater => return Ordering::Greater,
             Ordering::Less => return Ordering::Less,
             Ordering::Equal => {}
@@ -471,7 +490,7 @@ impl Path {
 
         // RFC 4271 Section 9.1.2.2 (f) for eBGP routes. iBGP routes with the same
         // ORIGINATOR_ID fall back to the peer's BGP Identifier
-        match (&self.source(), &other.source()) {
+        match (&self.path.source(), &other.path.source()) {
             (RouteSource::Ebgp { bgp_id: a, .. }, RouteSource::Ebgp { bgp_id: b, .. }) => {
                 b.cmp(a) // reverse for "prefer lower"
             }
@@ -486,12 +505,12 @@ impl Path {
 /// Order paths best first per RFC 4271 Section 9.1.2.2. MED only compares
 /// paths from the same neighbor AS, so we sort each neighbor AS's paths, then
 /// merge them by repeatedly taking the best head.
-pub fn rank_paths<P: Borrow<Path>>(paths: &mut Vec<P>) {
+pub fn rank_paths(paths: &mut Vec<AcceptedPath>) {
     let mut group_of: HashMap<Option<u32>, usize> = HashMap::new();
-    let mut groups: Vec<Group<P>> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
     for path in paths.drain(..) {
         let idx = *group_of
-            .entry(path.borrow().neighboring_as())
+            .entry(path.path.neighboring_as())
             .or_insert_with(|| {
                 groups.push(Group(Vec::new()));
                 groups.len() - 1
@@ -500,9 +519,7 @@ pub fn rank_paths<P: Borrow<Path>>(paths: &mut Vec<P>) {
     }
     // Worst first, so each group's best path is at the end.
     for group in &mut groups {
-        group
-            .0
-            .sort_by(|worse, better| worse.borrow().best_path_cmp(better.borrow()));
+        group.0.sort_by(|worse, better| worse.best_path_cmp(better));
     }
     let mut heap = BinaryHeap::from(groups);
     while let Some(mut group) = heap.pop() {
@@ -516,30 +533,30 @@ pub fn rank_paths<P: Borrow<Path>>(paths: &mut Vec<P>) {
 }
 
 /// Paths of one neighbor AS, worst first. Orders by best path.
-struct Group<P>(Vec<P>);
+struct Group(Vec<AcceptedPath>);
 
-impl<P: Borrow<Path>> Ord for Group<P> {
+impl Ord for Group {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self.0.last(), other.0.last()) {
-            (Some(mine), Some(theirs)) => mine.borrow().best_path_cmp(theirs.borrow()),
+            (Some(mine), Some(theirs)) => mine.best_path_cmp(theirs),
             _ => Ordering::Equal,
         }
     }
 }
 
-impl<P: Borrow<Path>> PartialOrd for Group<P> {
+impl PartialOrd for Group {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<P: Borrow<Path>> PartialEq for Group<P> {
+impl PartialEq for Group {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl<P: Borrow<Path>> Eq for Group<P> {}
+impl Eq for Group {}
 
 #[cfg(test)]
 mod tests {
@@ -556,6 +573,20 @@ mod tests {
 
     fn test_bgp_id(last: u8) -> Ipv4Addr {
         Ipv4Addr::new(1, 1, 1, last)
+    }
+
+    fn accepted(path: Path, igp_metric: u32) -> AcceptedPath {
+        AcceptedPath {
+            path: Arc::new(path),
+            igp_metric,
+        }
+    }
+
+    impl Path {
+        /// Compares the paths as if their next hops had the same IGP metric.
+        fn best_path_cmp(&self, other: &Self) -> Ordering {
+            accepted(self.clone(), 0).best_path_cmp(&accepted(other.clone(), 0))
+        }
     }
 
     fn make_base_path() -> Path {
@@ -616,7 +647,7 @@ mod tests {
         ];
 
         for (name, specs, expected) in tests {
-            let paths: Vec<Path> = specs
+            let paths: Vec<AcceptedPath> = specs
                 .into_iter()
                 .map(|(bgp_id, asn, med, local_pref)| {
                     let mut path = make_base_path();
@@ -626,7 +657,7 @@ mod tests {
                         attrs.med = Some(med);
                         attrs.local_pref = Some(local_pref);
                     });
-                    path
+                    accepted(path, 0)
                 })
                 .collect();
             let mut reversed = paths.clone();
@@ -635,13 +666,49 @@ mod tests {
                 rank_paths(&mut input);
                 let ranked: Vec<u8> = input
                     .iter()
-                    .filter_map(|path| match path.source() {
+                    .filter_map(|accepted| match accepted.path.source() {
                         RouteSource::Ebgp { bgp_id, .. } => Some(bgp_id.octets()[3]),
                         _ => None,
                     })
                     .collect();
                 assert_eq!(ranked, expected, "test case: {name}");
             }
+        }
+    }
+
+    #[test]
+    fn test_igp_metric_ordering() {
+        let ebgp = || ebgp_source(test_ip(1), test_bgp_id(1));
+        let ibgp = |last| ibgp_source(test_ip(last), test_bgp_id(last));
+        // (name, source and IGP metric of each path, expected)
+        let tests = [
+            (
+                "lower metric before lower BGP ID",
+                (ibgp(2), 10),
+                (ibgp(1), 20),
+                Ordering::Greater,
+            ),
+            (
+                "same metric: lower BGP ID",
+                (ibgp(2), 10),
+                (ibgp(1), 10),
+                Ordering::Less,
+            ),
+            (
+                "eBGP before lower metric",
+                (ebgp(), 20),
+                (ibgp(2), 10),
+                Ordering::Greater,
+            ),
+        ];
+        for (name, first, second, expected) in tests {
+            let [first, second] = [first, second].map(|(source, igp_metric)| {
+                let mut path = make_base_path();
+                path.update_attrs(|attrs| attrs.source = source);
+                accepted(path, igp_metric)
+            });
+            assert_eq!(first.best_path_cmp(&second), expected, "{}", name);
+            assert_eq!(second.best_path_cmp(&first), expected.reverse(), "{}", name);
         }
     }
 

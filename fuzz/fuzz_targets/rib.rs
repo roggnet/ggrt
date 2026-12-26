@@ -26,7 +26,7 @@ use ggrt::bgp::peer::PendingRoute;
 use ggrt::bgp::table::rib_loc::LocRib;
 use ggrt::bgp::table::RouteDelta;
 use ggrt::bgp::table::{
-    Path, PathAttrs, Rib, RouteKey, RoutePath, RouteSource, DEFAULT_LOCAL_PREF,
+    ImportDecision, Path, PathAttrs, Rib, RouteKey, RoutePath, RouteSource, DEFAULT_LOCAL_PREF,
 };
 use ggrt::bgp::wire::msg_update_types::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathId,
@@ -179,8 +179,13 @@ fn path(peer: u8, path_id: Option<PathId>, attrs: &Attrs) -> Path {
     .with_remote_path_id(path_id)
 }
 
-fn import(_key: &RouteKey, path: &mut Path) -> bool {
-    !path.attrs.communities.contains(&REJECT)
+/// Every accepted path has the same IGP metric.
+fn import(_key: &RouteKey, path: &mut Path) -> ImportDecision {
+    if path.attrs.communities.contains(&REJECT) {
+        ImportDecision::Reject
+    } else {
+        ImportDecision::Accept { igp_metric: 0 }
+    }
 }
 
 fn peer_of(path: &Path) -> Option<u8> {
@@ -401,7 +406,7 @@ fn check_order(model: &Model) {
             &mut vec![route],
             &HashMap::new(),
             |_| {},
-            |_, _| true,
+            |_, _| ImportDecision::Accept { igp_metric: 0 },
         );
     }
     for index in 0..6 {
@@ -425,15 +430,12 @@ fn check_sync(rib: &Rib, step: usize) {
             let Some(peer) = peer_of(&path) else {
                 continue;
             };
-            let in_adj_rib_in = rib
-                .adj_in(peer_ip(peer))
-                .get(&key)
-                .is_some_and(|route| {
-                    route
-                        .paths
-                        .iter()
-                        .any(|stored| stored.remote_path_id == path.remote_path_id)
-                });
+            let in_adj_rib_in = rib.adj_in(peer_ip(peer)).get(&key).is_some_and(|route| {
+                route
+                    .paths
+                    .iter()
+                    .any(|stored| stored.remote_path_id == path.remote_path_id)
+            });
             check!(
                 "rib-sync",
                 in_adj_rib_in,

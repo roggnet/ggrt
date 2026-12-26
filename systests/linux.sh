@@ -706,10 +706,11 @@ CONF
     local via="$ours | grep -qE '^10\\.99\\.0\\.0/24 via"
     poll_until "session did not establish" 30 \
         "ip netns exec $NS1 $GGSH --bgp-addr $p1_grpc show bgp summary | grep -q Established"
-    poll_until "route not received" 15 \
-        "ip netns exec $NS2 $GGSH --bgp-addr unix:$TMPDIR/peer2.sock show bgp routes | grep -q 10.99.0.0/24"
-    poll_while "installed through the default route" 5 "! $ours | grep -q 10.99.0.0/24"
-    echo "  not installed through the default route"
+    local p2_show="ip netns exec $NS2 $GGSH --bgp-addr unix:$TMPDIR/peer2.sock show bgp"
+    poll_until "route not received" 15 "$p2_show peers 10.200.0.1 in | grep -q 10.99.0.0/24"
+    poll_while "used through the default route" 5 \
+        "! $ours | grep -q 10.99.0.0/24 && ! $p2_show routes | grep -q 10.99.0.0/24"
+    echo "  not used through the default route"
 
     ip netns exec "$NS2" ip route add 10.255.0.0/16 via 10.200.0.3
     poll_until "route not installed via 10.200.0.3" 15 "$via 10\\.200\\.0\\.3 dev $VETH2 '"
@@ -722,7 +723,8 @@ CONF
     ip netns exec "$NS2" ip route del 10.255.0.1/32
     ip netns exec "$NS2" ip route del 10.255.0.0/16
     poll_until "route not deleted" 15 "! $ours | grep -q 10.99.0.0/24"
-    echo "  deleted when its next hop is gone"
+    poll_until "route still selected" 15 "! $p2_show routes | grep -q 10.99.0.0/24"
+    echo "  deleted and not selected when its next hop is gone"
 
     ggsh_configure "$NS1" "$p1_grpc" "originate 10.255.0.0/16 nexthop 10.200.0.5"
     poll_until "route not installed through a BGP route" 15 "$via 10\\.200\\.0\\.5 dev $VETH2 '"

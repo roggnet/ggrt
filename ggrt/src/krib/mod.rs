@@ -15,7 +15,7 @@
 //! krib: the kernel's interfaces, routes from every protocol, selection
 //! between them, and route installs in the kernel.
 
-mod interface;
+mod iface;
 mod kernel;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod kernel_bsd;
@@ -35,7 +35,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use tokio::sync::{mpsc, oneshot};
 
-pub use interface::{InterfaceIndex, InterfaceInfo, InterfaceName};
+pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
 pub use kernel::{
     FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, KernelEventSender,
     Neighbor, Via,
@@ -109,6 +109,63 @@ pub enum NextHop {
     LinkLocal(Ipv6Addr, InterfaceIndex),
 }
 
+/// What krib knows about a next hop that a protocol tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextHopState {
+    /// No route to it can be used.
+    Unreachable,
+    /// The routes to it need each other.
+    Loop,
+    Reachable {
+        /// 0 if directly connected, else the metric of the kernel route that
+        /// the last lookup matched. The lowest if there are several.
+        metric: u32,
+        /// Each address we looked up to resolve it, and the route it matched.
+        ///
+        /// Say the next hop is 10.0.0.1, and we have these routes:
+        /// - 10.0.0.0/24 via 10.1.0.1 metric 20, from BGP
+        /// - 10.1.0.0/16 via 192.0.2.1 metric 10, from the kernel
+        ///
+        /// ```text
+        /// lookups = [
+        ///     { addr: 10.0.0.1, prefix: 10.0.0.0/24, metric: 20 },
+        ///     { addr: 10.1.0.1, prefix: 10.1.0.0/16, metric: 10 },
+        /// ]
+        /// ```
+        ///
+        /// Empty for a direct or link-local next hop.
+        lookups: Vec<RouteLookup>,
+    },
+}
+
+/// A change that krib tells the protocols about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KribEvent {
+    /// New states of tracked next hops. Sent when a protocol starts to track a
+    /// next hop, and each time its state changes. If there are several updates
+    /// for the same next hop, the last one is the current state.
+    NextHopUpdates(Vec<NextHopUpdate>),
+    /// A link or address changed. Has every interface.
+    InterfacesChanged(Vec<InterfaceInfo>),
+}
+
+/// The state of a tracked next hop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextHopUpdate {
+    pub nh: NextHop,
+    pub state: NextHopState,
+}
+
+/// An address we looked up, and the route it matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteLookup {
+    pub addr: IpAddr,
+    /// Prefix of the route.
+    pub prefix: IpNetwork,
+    /// Kernel metric of the route.
+    pub metric: u32,
+}
+
 /// A protocol's route, as it gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolRoute {
@@ -148,22 +205,23 @@ impl KernelRoute {
     }
 }
 
-/// What krib does besides keeping interfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunMode {
-    /// Interfaces only. Routes from protocols are dropped, and the
-    /// kernel's routes are left alone.
-    InterfacesOnly,
-    /// Also selects routes and installs them with this kernel metric.
-    InstallRoutes { metric: u32 },
+/// Whether krib installs routes in the kernel. When off, routes from protocols
+/// are dropped and the kernel's routes are left alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteInstall {
+    Off,
+    /// With this kernel metric.
+    On {
+        metric: u32,
+    },
 }
 
-impl RunMode {
+impl RouteInstall {
     /// Kernel metric of our routes. 0 if we install none.
     fn metric(self) -> u32 {
         match self {
-            RunMode::InterfacesOnly => 0,
-            RunMode::InstallRoutes { metric } => metric,
+            RouteInstall::Off => 0,
+            RouteInstall::On { metric } => metric,
         }
     }
 }
@@ -181,6 +239,11 @@ pub enum KribOp {
     InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
+    /// Tracks next hops, and sends their states as an event.
+    TrackNextHops(Vec<NextHop>),
+    UntrackNextHops(Vec<NextHop>),
+    /// Send events to this channel.
+    Watch(mpsc::UnboundedSender<KribEvent>),
     /// Something changed in the kernel.
     KernelEvent(KernelEvent),
     /// Counts for metrics. None without installs.
@@ -208,13 +271,17 @@ pub type SystemKernel = BsdKernel;
 #[derive(Clone, Debug)]
 pub struct KribClient {
     tx: mpsc::UnboundedSender<KribOp>,
+    route_install: RouteInstall,
 }
 
 impl KribClient {
     /// A client with no krib behind it: it finds no interfaces.
     pub fn disconnected() -> Self {
         let (tx, _) = mpsc::unbounded_channel();
-        KribClient { tx }
+        KribClient {
+            tx,
+            route_install: RouteInstall::Off,
+        }
     }
 
     /// Applies changes to protocols' best routes. Does nothing if krib has stopped.
@@ -233,7 +300,7 @@ impl KribClient {
 
     /// The interface with this name. None if there is none or krib has
     /// stopped.
-    pub async fn interface(&self, name: &str) -> Option<InterfaceInfo> {
+    pub async fn iface(&self, name: &str) -> Option<InterfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let op = KribOp::InterfaceByName(name.to_string(), reply_tx);
         self.tx.send(op).ok()?;
@@ -242,7 +309,7 @@ impl KribClient {
 
     /// The interface that has this address of ours. None if there is none
     /// or krib has stopped.
-    pub async fn interface_with_addr(&self, addr: IpAddr) -> Option<InterfaceInfo> {
+    pub async fn iface_with_addr(&self, addr: IpAddr) -> Option<InterfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(KribOp::InterfaceWithAddr(addr, reply_tx))
@@ -257,6 +324,33 @@ impl KribClient {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx.send(KribOp::FibLookup(addr, reply_tx)).ok()?;
         reply_rx.await.ok()?
+    }
+
+    /// Whether krib installs routes. If not, it doesn't resolve next hops.
+    pub fn installs_routes(&self) -> bool {
+        self.route_install != RouteInstall::Off
+    }
+
+    /// Kernel metric of the routes krib installs. 0 if it installs none.
+    pub fn metric(&self) -> u32 {
+        self.route_install.metric()
+    }
+
+    /// Tracks next hops. Their states come as an event, also of those that
+    /// are already tracked.
+    pub fn track_nhs(&self, nhs: Vec<NextHop>) {
+        let _ = self.tx.send(KribOp::TrackNextHops(nhs));
+    }
+
+    pub fn untrack_nhs(&self, nhs: Vec<NextHop>) {
+        let _ = self.tx.send(KribOp::UntrackNextHops(nhs));
+    }
+
+    /// Receives what changes in krib from now on.
+    pub fn watch(&self) -> mpsc::UnboundedReceiver<KribEvent> {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let _ = self.tx.send(KribOp::Watch(events_tx));
+        events_rx
     }
 
     /// Counts for metrics. None without installs or if krib has stopped.
@@ -278,7 +372,7 @@ impl KribClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::krib::interface::interface_index;
+    use crate::krib::iface::iface_index;
 
     #[test]
     fn test_route_matches_kernel() {
@@ -290,7 +384,7 @@ mod tests {
                 .map(|(host, ifindex, weight)| KernelNextHop {
                     neighbor: Neighbor {
                         addr: IpAddr::from([192, 0, 2, *host]),
-                        ifindex: interface_index(*ifindex),
+                        ifindex: iface_index(*ifindex),
                         onlink: false,
                     },
                     weight: Weight::new(*weight).unwrap(),

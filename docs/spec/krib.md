@@ -428,8 +428,43 @@ Say BGP gives us `20.0.0.0/24` with next hop `10.5.0.1`, and two routes cover
 - We skip a next hop with encapsulation, e.g. `encap mpls 100`. We can't
   write the encapsulation yet, and without it the traffic would go out with
   no label. Writing it is [future work](krib-future.md#later).
-- When we don't install a route, BGP still selects and advertises it, until
-  we build [next hop tracking](krib-future.md#next-hop-tracking).
+- If a next hop can only be reached through a route that we skip, BGP
+  doesn't use the paths with that next hop. See
+  [Next hop tracking](#next-hop-tracking).
+
+### Why a next hop can go through BGP routes
+
+A next hop can be reached through a BGP route, whose own next hop can be
+reached through another BGP route, and so on. We allow many steps, to be
+flexible: we don't have to guess how a network is built. The only limit is that
+BGP doesn't use a path whose next hop is reached through more than 32 routes.
+
+Say an edge router connects to a provider, and sends us routes over iBGP
+without `next-hop-self`. OSPF gives us the route to the edge router's loopback:
+
+| Route | From | Next hop |
+|---|---|---|
+| `198.51.100.0/24`, learned from the provider | iBGP | `203.0.113.2`, the provider's router |
+| `203.0.113.0/30`, the link to the provider | iBGP | `10.255.0.1`, the edge router's loopback |
+| `10.255.0.1/32` | OSPF | `192.168.1.1`, directly connected |
+
+To install `198.51.100.0/24`, we take these steps:
+
+1. Its next hop `203.0.113.2` is inside `203.0.113.0/30`, a BGP route.
+2. The next hop of that route is `10.255.0.1`, which OSPF reaches through
+   `192.168.1.1`.
+3. We install `198.51.100.0/24` through `192.168.1.1`.
+
+We considered two simpler rules. Neither can install `198.51.100.0/24` in this
+example:
+
+- Never go through a BGP route.
+- Go through a BGP route only if its next hop is directly connected.
+
+With either rule, routes couldn't end up in a loop. With ours they can, so we
+have to detect loops. If we didn't, two routes that need each other could keep
+each other installed after the route they really depend on is gone, and traffic
+would be sent to a router that can't deliver it.
 
 ### Loops
 
@@ -441,7 +476,10 @@ Two routes can need each other (RFC 4271 Section 9.1.2.1):
 | `10.2.0.0/16` | BGP | next hop `10.1.0.1` |
 | `10.0.0.0/8` | OSPF | gateway `192.168.1.1` |
 
-We install neither BGP route, and we don't fall back to `10.0.0.0/8`.
+We install neither BGP route, and we don't fall back to `10.0.0.0/8`. krib
+tells BGP about the loop, and BGP removes one of the two routes. Then we can
+install the other. See
+[Two routes that need each other](#two-routes-that-need-each-other).
 
 To see the loop, we have to count our routes even before they are in the
 kernel. If we counted only installed ones:
@@ -479,7 +517,7 @@ see [When a route changes](#when-a-route-changes).
 ### The algorithm
 
 ```
-answers = {}      # for each next hop: its neighbors, UNREACHABLE or LOOP
+answers = {}      # for each next hop: its neighbors, BLACKHOLE, UNREACHABLE or LOOP
 
 resolve(next_hop):
   waiting = [next_hop]      # next hops that still need an answer
@@ -493,6 +531,9 @@ resolve(next_hop):
       answers[current] = UNREACHABLE
 
     else if route is a blackhole:
+      answers[current] = BLACKHOLE
+
+    else if route is an unreachable or prohibit route:
       answers[current] = UNREACHABLE
 
     else if route is from the kernel:
@@ -510,6 +551,8 @@ resolve(next_hop):
         answers[current] = LOOP
       else if a next hop of route has neighbors:
         answers[current] = neighbors of all next hops of route
+      else if the answer of a next hop of route is BLACKHOLE:
+        answers[current] = BLACKHOLE
       else:
         skip route for current, and try the next one
 
@@ -536,8 +579,9 @@ while we do. Say `10.5.0.1` and `10.6.0.1` both go through `10.9.0.1`: we
 resolve `10.9.0.1` for the first one, and use the same answer for the second.
 
 We compare each answer with the one the rib saved last time. If it is the
-same, there is nothing to do. If it is different, the rib saves the new one,
-and we write every route that uses this next hop again.
+same, there is nothing to do. If it is different, the rib saves the new one.
+If the neighbors changed, we write every route that uses this next hop again.
+If the next hop is tracked and its state changed, we tell BGP.
 
 `answers` is only for one round. The next change may make its answers wrong,
 so next time we start with it empty.
@@ -553,7 +597,7 @@ pub trait Kernel: Send + 'static {
     async fn delete_routes(&mut self, metric: u32, prefixes: &[IpNetwork]) -> Vec<Result<(), KernelError>>;
     async fn delete_all_routes(&mut self) -> Result<(), KernelError>; // ours, any metric
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError>;
-    async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError>;
+    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError>;
     fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError>;
 }
 
@@ -581,7 +625,10 @@ BGP is a client of krib, like every protocol:
 
 - To krib: its best routes, one batch per Loc-RIB change. The send never
   blocks the server loop.
-- From krib: interfaces, by asking. BGP never reads the kernel.
+- From krib: events. BGP subscribes to the next hops its peers use, and krib
+  sends the state of each one, and sends it again when it changes. krib also
+  sends the interfaces when one changes. BGP never reads the kernel.
+- When a session starts, BGP looks up its interface in krib.
 
 How a best path becomes a `ProtocolRoute`:
 
@@ -613,9 +660,174 @@ The session's interface: the peer's interface (`fe80::2%eth1`), else the
 one with our session address. While the session is down, the last
 session's.
 
+The interface can change while the session stays up: someone moves our address
+from eth0 to eth1, or deletes eth0 and creates it again, which gives it a new
+index. When a link or address changes, krib sends BGP all interfaces. BGP finds
+the one of each session again, and moves the peer's link-local next hops to the new one. While
+no interface matches, BGP keeps the old one.
+
+### Next hop tracking
+
+BGP must not use a path whose next hop can't be reached (RFC 4271
+Section 9.1.2). If two paths are otherwise equal, it prefers the one with
+the lower metric to its next hop (Section 9.1.2.2 (e)). krib knows whether a
+next hop can be reached and at what metric, so BGP subscribes to the next
+hop of every path it receives.
+
+```rust
+pub enum NextHopState {
+    Unreachable,
+    Loop,
+    Reachable {
+        metric: u32,
+        /// Each address we looked up to resolve it, and the route it matched.
+        lookups: Vec<RouteLookup>,
+    },
+}
+
+pub struct NextHopUpdate {
+    pub nh: NextHop,
+    pub state: NextHopState,
+}
+
+pub enum KribEvent {
+    NextHopUpdates(Vec<NextHopUpdate>),
+    InterfacesChanged(Vec<InterfaceInfo>),
+}
+
+impl KribClient {
+    pub fn track_nhs(&self, nhs: Vec<NextHop>);
+    pub fn untrack_nhs(&self, nhs: Vec<NextHop>);
+    pub fn watch(&self) -> mpsc::UnboundedReceiver<KribEvent>;
+}
+```
+
+Say a peer sends `10.0.0.0/24` with next hop `10.255.0.1`:
+
+1. BGP hasn't seen `10.255.0.1` before, so it subscribes to it with
+   `track_nhs`. BGP doesn't wait: it goes on with other work until krib sends
+   the first state. Here it is `Unreachable`.
+2. BGP keeps the path in the Adj-RIB-In, but not in the Loc-RIB. It isn't
+   installed or sent to other peers.
+3. OSPF adds a route to `10.255.0.1`. krib sends BGP the new state:
+   `Reachable`.
+4. BGP picks the best path again for every prefix with next hop
+   `10.255.0.1`, and updates krib and its peers.
+5. Later no peer sends a path with `10.255.0.1` anymore. BGP doesn't tell krib
+   right away. It cleans up unused next hops when a later UPDATE arrives and it
+   tracks more next hops than its peers send.
+
+If only the metric changes and the best path stays the same, we send peers
+nothing.
+
+BGP learns states only from these events. If several for a next hop are waiting
+to be read, the last one is right.
+
+In BGP, a next hop is in one of these states:
+
+| State | Next state | Paths with this next hop |
+|---|---|---|
+| `Pending`: krib hasn't sent a state yet | what krib sends, or `Unreachable` after 30 seconds | not used yet |
+| `Reachable` | what krib sends | used |
+| `Unreachable`, `Loop` | what krib sends | not used |
+
+While a next hop is `Pending`, the peer's old path stays in use. Say the peer
+moves `10.0.0.0/24` from `10.255.0.1` to `10.255.0.2`, which BGP hasn't seen
+before. BGP uses the path through `10.255.0.1` until krib sends the state. If it
+dropped the old path at once, peers would get a withdrawal, and right after it
+the same prefix again.
+
+krib decides the state like this:
+
+| Next hop | State | Metric |
+|---|---|---|
+| `Direct`, on a connected subnet of an up interface | `Reachable` | 0 |
+| `LinkLocal`, on an up interface | `Reachable` | 0 |
+| `Recursive`, on a connected subnet | `Reachable` | 0 |
+| `Recursive`, reached through a gateway | `Reachable` | metric of the kernel's route |
+| `Recursive`, reached through a BGP route | state of that BGP route's next hop | metric of that next hop |
+| `Recursive`, the route to it is a `blackhole` | `Reachable` | metric of the blackhole route |
+| `Recursive`, the route to it is `unreachable` or `prohibit` | `Unreachable` | |
+| `Recursive`, only the default route covers it, or no route does | `Unreachable` | |
+| `Recursive`, reached through more than 32 routes | `Unreachable` | |
+| `Recursive`, in a [loop](#loops), or reached through one | `Loop` | |
+
+- We don't install a route whose next hop is blackholed, but BGP does
+  advertise it. Operators use such routes to tell other routers which
+  traffic to drop.
+- Without `service krib`, BGP doesn't check next hops, and they all have the
+  same metric. A route reflector often has no routes to them.
+
+#### A route to its own next hop
+
+A router can announce its own loopback, `10.255.0.1/32`, with `10.255.0.1`
+itself as the next hop. If we installed that route, it would say: to reach
+`10.255.0.1`, go through `10.255.0.1`. That leads nowhere, so BGP doesn't use
+it (RFC 4271 Section 9.1.2.1).
+
+This matters most when BGP has another path to the loopback:
+
+| Path to `10.255.0.1/32` | Next hop |
+|---|---|
+| A | `192.0.2.1`, directly connected |
+| B, preferred | `10.255.0.1` |
+
+If BGP only checked whether B's next hop can be reached right now, it would
+switch between A and B forever:
+
+1. A is installed, so `10.255.0.1` can be reached. BGP switches to B.
+2. B replaces A. Now nothing leads to `10.255.0.1`, so BGP goes back to A.
+3. We are back at step 1.
+
+To avoid this, BGP asks one more question before it uses B: which route leads
+to `10.255.0.1` now, and would B be used instead of it? If so, BGP doesn't use
+B.
+
+| Route that leads to `10.255.0.1` now | Would B be used instead? | Does BGP use B? |
+|---|---|---|
+| `10.255.0.1/32`, path A | yes, B replaces A | no |
+| `10.255.0.0/16` from OSPF | yes, a `/32` is more specific than a `/16` | no |
+| `10.255.0.1/32` from OSPF, with a lower metric than ours | no, the kernel uses the lower metric | yes |
+
+#### Two routes that need each other
+
+Say an iBGP peer sends us two routes, and OSPF gives us a third:
+
+| Route | From | Next hop |
+|---|---|---|
+| `10.1.0.0/16` | BGP | `10.2.0.1` |
+| `10.2.0.0/16` | BGP | `10.1.0.1` |
+| `10.0.0.0/8` | OSPF | `192.168.1.1`, directly connected |
+
+The next hop of each BGP route is an address inside the other BGP route. To
+reach `10.2.0.1` we need the second route, and to reach `10.1.0.1` we need the
+first. With both in use, neither leads anywhere. This is a loop.
+
+With only one of them in use there is no loop. If we use only `10.1.0.0/16`,
+its next hop `10.2.0.1` is reached through OSPF's `10.0.0.0/8`.
+
+So BGP keeps one of the two:
+
+- If one is already in use when the other arrives, the first one stays.
+- If both become usable at the same time, BGP drops the route with the lowest
+  next hop. Here that is `10.2.0.0/16`, because `10.1.0.1` is lower than
+  `10.2.0.1`. Then it subscribes to `10.2.0.1` again, so that krib sends
+  its state once more. It isn't in a loop anymore, so `10.1.0.0/16` stays.
+
+Why not drop both? Two routes like these are almost always a misconfiguration,
+but there are two reasons to keep one:
+
+- One bad route could take down a good one. Say `10.1.0.0/16` works, and then a
+  peer sends `10.2.0.0/16` with next hop `10.1.0.1` by mistake. If we dropped
+  both, we would lose a route that was fine.
+- Without the two routes there is no loop, so both would look usable again. BGP
+  would add both back, and this would repeat forever.
+
+We log a warning when we don't use a route for this reason.
+
 ### Config
 
-- `service krib { }` turns installs on.
+- `service krib { }` turns installs and next hop tracking on.
 - `metric <n>`: default 20, not 0. Takes effect at restart.
 
 What comes next: [krib future work](krib-future.md).

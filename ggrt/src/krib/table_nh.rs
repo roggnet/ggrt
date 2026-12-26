@@ -21,26 +21,28 @@ use std::sync::Arc;
 
 use tracing::debug;
 
-use super::resolve::Resolved;
+use super::resolve::ResolvedNextHop;
 use super::rib::unlink;
 use super::table_route::NextHopGroup;
-use super::{InterfaceIndex, NextHop};
+use super::{InterfaceIndex, NextHop, NextHopUpdate};
 use crate::net::prefix::PrefixTrie;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// A next hop in use.
 #[derive(Default)]
-struct ResolvedNextHop {
+struct NextHopEntry {
     /// None until it is resolved.
-    result: Option<Resolved>,
+    result: Option<ResolvedNextHop>,
     /// Groups that have it.
     groups: HashSet<Arc<NextHopGroup>>,
 }
 
-/// The next hops of every group in use.
+/// The next hops of every group in use, and those a protocol tracks.
 #[derive(Default)]
 pub struct NextHopTable {
-    nhs: HashMap<NextHop, ResolvedNextHop>,
+    nhs: HashMap<NextHop, NextHopEntry>,
+    /// Next hops whose state a protocol wants to know.
+    tracked: HashSet<NextHop>,
     /// Addresses of direct and recursive next hops, to find those inside a
     /// prefix.
     ipv4: PrefixTrie<Ipv4Net, ()>,
@@ -50,11 +52,34 @@ pub struct NextHopTable {
     /// Next hops to resolve that are new, or whose interface went up or
     /// down.
     to_resolve: HashSet<NextHop>,
+    /// Tracked next hops that are new or whose state changed, to tell the
+    /// protocol.
+    changed: HashSet<NextHop>,
 }
 
 impl NextHopTable {
     /// Adds a next hop of `group`. A new one has to be resolved.
     pub fn add(&mut self, nh: NextHop, group: &Arc<NextHopGroup>) {
+        let resolved = self.get_or_insert(nh);
+        resolved.groups.insert(Arc::clone(group));
+    }
+
+    /// Tracks a next hop, and tells the protocol its state. A new one has to
+    /// be resolved.
+    pub fn track(&mut self, nh: NextHop) {
+        self.get_or_insert(nh);
+        self.tracked.insert(nh);
+        self.changed.insert(nh);
+    }
+
+    /// No protocol tracks `nh` anymore. Removes it if no group has it.
+    pub fn untrack(&mut self, nh: &NextHop) {
+        self.tracked.remove(nh);
+        self.changed.remove(nh);
+        self.remove_if_unused(nh);
+    }
+
+    fn get_or_insert(&mut self, nh: NextHop) -> &mut NextHopEntry {
         if !self.nhs.contains_key(&nh) {
             self.to_resolve.insert(nh);
             match nh {
@@ -69,17 +94,23 @@ impl NextHopTable {
                 }
             }
         }
-        let resolved = self.nhs.entry(nh).or_default();
-        resolved.groups.insert(Arc::clone(group));
+        self.nhs.entry(nh).or_default()
     }
 
-    /// `group` no longer has `nh`. Removes it if no other group does.
+    /// `group` no longer has `nh`. Removes it if nothing else uses it.
     pub fn remove(&mut self, nh: &NextHop, group: &Arc<NextHopGroup>) {
-        let Some(resolved) = self.nhs.get_mut(nh) else {
-            return;
-        };
-        resolved.groups.remove(group);
-        if !resolved.groups.is_empty() {
+        if let Some(resolved) = self.nhs.get_mut(nh) {
+            resolved.groups.remove(group);
+            self.remove_if_unused(nh);
+        }
+    }
+
+    fn remove_if_unused(&mut self, nh: &NextHop) {
+        let unused = self
+            .nhs
+            .get(nh)
+            .is_some_and(|entry| entry.groups.is_empty() && !self.tracked.contains(nh));
+        if !unused {
             return;
         }
         self.nhs.remove(nh);
@@ -122,7 +153,7 @@ impl NextHopTable {
 
     /// An interface went up or down: link-local next hops on it have to be
     /// resolved again.
-    pub fn interface_changed(&mut self, ifindex: &InterfaceIndex) {
+    pub fn iface_changed(&mut self, ifindex: &InterfaceIndex) {
         if let Some(nhs) = self.link_local.get(ifindex) {
             self.to_resolve.extend(nhs);
         }
@@ -137,24 +168,47 @@ impl NextHopTable {
     }
 
     /// What `nh` resolves to. None until it is resolved.
-    pub fn result(&self, nh: &NextHop) -> Option<&Resolved> {
+    pub fn result(&self, nh: &NextHop) -> Option<&ResolvedNextHop> {
         self.nhs.get(nh)?.result.as_ref()
     }
 
-    /// Saves what `nh` resolves to. Returns the groups that have it if it
-    /// resolved differently before.
+    /// The groups that have `nh`.
+    pub fn groups(&self, nh: &NextHop) -> impl Iterator<Item = &Arc<NextHopGroup>> {
+        self.nhs.get(nh).into_iter().flat_map(|entry| &entry.groups)
+    }
+
+    /// Saves what `nh` resolves to. Returns the old result if it was different.
     pub fn set_result(
         &mut self,
         nh: &NextHop,
-        result: &Resolved,
-    ) -> Option<&HashSet<Arc<NextHopGroup>>> {
+        result: &ResolvedNextHop,
+    ) -> Option<ResolvedNextHop> {
         let resolved = self.nhs.get_mut(nh)?;
         if resolved.result.as_ref() == Some(result) {
             return None;
         }
         let before = resolved.result.replace(result.clone())?;
         debug!(?nh, ?before, after = ?result, "next hop resolves differently");
-        Some(&resolved.groups)
+        if self.tracked.contains(nh) && before.state() != result.state() {
+            self.changed.insert(*nh);
+        }
+        Some(before)
+    }
+
+    /// Takes the tracked next hops that are new or changed, with their states.
+    pub fn take_changed(&mut self) -> Vec<NextHopUpdate> {
+        mem::take(&mut self.changed)
+            .into_iter()
+            .filter_map(|nh| {
+                let state = self.result(&nh)?.state();
+                Some(NextHopUpdate { nh, state })
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn iter(&self) -> impl Iterator<Item = &NextHop> {
+        self.nhs.keys()
     }
 
     #[cfg(test)]
@@ -162,7 +216,8 @@ impl NextHopTable {
         self.nhs.len()
     }
 
-    /// Asserts that it has exactly the next hops of `groups`.
+    /// Asserts that it has exactly the next hops of `groups` and the tracked
+    /// ones.
     #[cfg(test)]
     pub fn assert_consistent<'a>(
         &self,
@@ -172,16 +227,21 @@ impl NextHopTable {
         let mut expected: HashMap<NextHop, HashSet<Arc<NextHopGroup>>> = HashMap::new();
         let mut link_local: HashMap<InterfaceIndex, HashSet<NextHop>> = HashMap::new();
         let mut hosts = HashSet::new();
+        for nh in &self.tracked {
+            expected.entry(*nh).or_default();
+        }
         for group in groups {
             for nh in group.nhs.keys() {
                 expected.entry(*nh).or_default().insert(Arc::clone(group));
-                match nh {
-                    NextHop::Direct(addr) | NextHop::Recursive(addr) => {
-                        hosts.insert(IpNetwork::host(*addr));
-                    }
-                    NextHop::LinkLocal(_, ifindex) => {
-                        link_local.entry(*ifindex).or_default().insert(*nh);
-                    }
+            }
+        }
+        for nh in expected.keys() {
+            match nh {
+                NextHop::Direct(addr) | NextHop::Recursive(addr) => {
+                    hosts.insert(IpNetwork::host(*addr));
+                }
+                NextHop::LinkLocal(_, ifindex) => {
+                    link_local.entry(*ifindex).or_default().insert(*nh);
                 }
             }
         }

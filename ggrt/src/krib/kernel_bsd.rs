@@ -23,7 +23,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::time::sleep;
 use tracing::warn;
 
-use super::interface::{read_interfaces, InterfaceInfo};
+use super::iface::{read_ifaces, InterfaceInfo};
 use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, KernelEventSender, WATCH_RETRY};
 use super::KernelRoute;
 use crate::net::IpNetwork;
@@ -68,13 +68,13 @@ impl Kernel for BsdKernel {
         Err(KernelError::Unsupported)
     }
 
-    async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
-        read_interfaces().map_err(io_error)
+    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
+        read_ifaces().map_err(io_error)
     }
 
     fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
         let fd = open_route_socket()?;
-        tokio::spawn(watch_interfaces(fd, events_tx));
+        tokio::spawn(watch_ifaces(fd, events_tx));
         Ok(())
     }
 }
@@ -102,12 +102,12 @@ fn open_route_socket() -> Result<AsyncFd<OwnedFd>, KernelError> {
 /// Tells krib about each interface change, until krib is gone. After a
 /// socket error we open a new socket, and krib reads everything again since
 /// events may be lost.
-async fn watch_interfaces(mut fd: AsyncFd<OwnedFd>, events_tx: KernelEventSender) {
+async fn watch_ifaces(mut fd: AsyncFd<OwnedFd>, events_tx: KernelEventSender) {
     let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
         match recv(&fd, &mut buf).await {
             Ok(len) if len > RTM_TYPE_OFFSET => {
-                if !is_interface_change(buf[RTM_TYPE_OFFSET]) {
+                if !is_iface_change(buf[RTM_TYPE_OFFSET]) {
                     continue;
                 }
             }
@@ -135,7 +135,7 @@ async fn watch_interfaces(mut fd: AsyncFd<OwnedFd>, events_tx: KernelEventSender
 }
 
 /// Whether a routing message of this type changes interfaces or addresses.
-fn is_interface_change(rtm_type: u8) -> bool {
+fn is_iface_change(rtm_type: u8) -> bool {
     let rtm_type = i32::from(rtm_type);
     #[cfg(target_os = "freebsd")]
     if rtm_type == libc::RTM_IFANNOUNCE {
@@ -173,7 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_is_interface_change() {
+    fn test_is_iface_change() {
         let cases = [
             ("interface", RTM_IFINFO, true),
             ("new address", RTM_NEWADDR, true),
@@ -183,7 +183,7 @@ mod tests {
             ("interface arrival", libc::RTM_IFANNOUNCE, true),
         ];
         for (name, rtm_type, expected) in cases {
-            assert_eq!(is_interface_change(rtm_type as u8), expected, "{}", name);
+            assert_eq!(is_iface_change(rtm_type as u8), expected, "{}", name);
         }
     }
 }

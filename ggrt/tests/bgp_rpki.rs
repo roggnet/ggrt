@@ -988,6 +988,13 @@ async fn test_rpki_cache_tiers() {
                 .unwrap();
         }
 
+        // Wait for the data first, or the fallback may sync before it arrives.
+        for (idx, (_, mode)) in case.caches.iter().enumerate() {
+            if *mode == Mode::Expires {
+                poll_until(|| has_vrps(idx), case.name).await;
+            }
+        }
+
         for idx in &case.want {
             poll_until(|| has_vrps(*idx), case.name).await;
         }

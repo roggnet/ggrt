@@ -371,13 +371,32 @@ default) are looked up in the kernel's routing table, the IGP's routes
 and our own included, and we install the gateway they are reached
 through. The default route doesn't count. If the route to a next hop
 changes, for example the IGP moves it to another gateway, we rewrite
-our routes through it to match. A route whose next hop can't be reached
-isn't installed, but BGP still selects and advertises it. A future
-release will fix this: BGP will skip such routes and pick another path.
+our routes through it to match.
 
-When a link loses carrier but stays up, the kernel keeps routes through
-it and still forwards with them, until the BGP session fails. To make
-the kernel skip those routes right away, set:
+With `service krib`, BGP doesn't use a route whose next hop can't be
+reached. For example, two iBGP peers send `10.0.0.0/24`, one with next
+hop `10.255.0.1` and one with `10.255.0.2`. When the IGP loses its route
+to `10.255.0.1`, BGP switches to the path through `10.255.0.2` and tells
+its peers. When the IGP has the route again, BGP can use the first path
+again. `show bgp peers <peer> in` shows the routes a peer sent, also the
+ones we can't use.
+
+The metric of the kernel's route to the next hop also matters. If two
+paths have the same local preference, AS path length, origin and MED,
+and both come from iBGP or both from eBGP, BGP prefers the one whose next
+hop has the lower metric. A next hop on a connected subnet counts as
+metric 0.
+
+- If the kernel's route to a next hop is a `blackhole` route, BGP uses
+  and advertises the route but we don't install it. This lets a router
+  pass blackhole routes on to its peers.
+- Without `service krib`, for example on a route reflector or a route
+  server, BGP doesn't check next hops.
+
+When a link goes down or loses carrier, the next hops on it can't be
+reached: BGP picks other paths, and we delete our routes through the link.
+On carrier loss the kernel keeps other programs' routes through it and
+still forwards with them. To make the kernel skip those too, set:
 
 ```
 sysctl -w net.ipv4.conf.all.ignore_routes_with_linkdown=1

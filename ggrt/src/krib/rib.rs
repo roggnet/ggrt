@@ -24,11 +24,12 @@ use std::sync::Arc;
 use tracing::info;
 
 use super::kernel::FibRoute;
-use super::resolve::{split_weights, Neighbors, Resolved, Resolver};
+use super::resolve::{split_weights, Neighbors, Resolver};
 use super::table_nh::NextHopTable;
 use super::table_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
-    InterfaceIndex, KernelNextHop, KernelRoute, NextHop, ProtocolRoute, RouteProtocol, Weight,
+    InterfaceIndex, KernelNextHop, KernelRoute, NextHop, NextHopUpdate, ProtocolRoute,
+    RouteProtocol, Weight,
 };
 use crate::net::IpNetwork;
 
@@ -49,8 +50,8 @@ pub struct Rib {
     /// Every group in use, and the prefixes of its routes.
     group_routes: HashMap<Arc<NextHopGroup>, HashSet<IpNetwork>>,
     /// By interface index, prefixes of the kernel's routes through it.
-    interface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
-    up_interfaces: HashSet<InterfaceIndex>,
+    iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
+    up_ifaces: HashSet<InterfaceIndex>,
     /// Prefixes whose routes changed, ours or others': next hops inside them
     /// have to be resolved again.
     to_resolve: HashSet<IpNetwork>,
@@ -184,7 +185,7 @@ impl Rib {
     /// one that resolves differently changed too, and have to be written.
     pub fn resolve_next_hops(&mut self) {
         // The routes don't change in here, so its answers stay right.
-        let mut resolver = Resolver::new(&self.routes, &self.up_interfaces);
+        let mut resolver = Resolver::new(&self.routes, &self.up_ifaces);
         while self.needs_resolving() {
             let mut nhs = self.next_hops.take_to_resolve();
             for prefix in mem::take(&mut self.to_resolve) {
@@ -192,30 +193,53 @@ impl Rib {
             }
             for nh in nhs {
                 let result = resolver.resolve(nh);
-                let Some(groups) = self.next_hops.set_result(&nh, result) else {
+                let Some(before) = self.next_hops.set_result(&nh, result) else {
                     // The same, or new: a new one's routes are new too, so
                     // already in both sets.
                     continue;
                 };
-                for group in groups {
+                let neighbors_changed = before.neighbors() != result.neighbors();
+                for group in self.next_hops.groups(&nh) {
                     if let Some(routes) = self.group_routes.get(group) {
                         self.to_resolve.extend(routes);
-                        self.to_write.extend(routes);
+                        if neighbors_changed {
+                            self.to_write.extend(routes);
+                        }
                     }
                 }
             }
         }
     }
 
+    /// Starts to track next hops.
+    pub fn track_nhs(&mut self, nhs: &[NextHop]) {
+        for nh in nhs {
+            self.next_hops.track(*nh);
+        }
+        self.resolve_next_hops();
+    }
+
+    pub fn untrack_nhs(&mut self, nhs: &[NextHop]) {
+        for nh in nhs {
+            self.next_hops.untrack(nh);
+        }
+    }
+
+    /// Takes the states to send to the protocol: of next hops that it just
+    /// started to track, and of those that changed.
+    pub fn take_changed_nhs(&mut self) -> Vec<NextHopUpdate> {
+        self.next_hops.take_changed()
+    }
+
     /// Sets which interfaces are up.
-    pub fn set_up_interfaces(&mut self, up_interfaces: HashSet<InterfaceIndex>) {
-        for ifindex in &self.up_interfaces ^ &up_interfaces {
-            if let Some(routes) = self.interface_routes.get(&ifindex) {
+    pub fn set_up_ifaces(&mut self, up_ifaces: HashSet<InterfaceIndex>) {
+        for ifindex in &self.up_ifaces ^ &up_ifaces {
+            if let Some(routes) = self.iface_routes.get(&ifindex) {
                 self.to_resolve.extend(routes);
             }
-            self.next_hops.interface_changed(&ifindex);
+            self.next_hops.iface_changed(&ifindex);
         }
-        self.up_interfaces = up_interfaces;
+        self.up_ifaces = up_ifaces;
     }
 
     /// A route was added to the kernel. Returns false if we can't tell which
@@ -351,18 +375,18 @@ impl Rib {
         update: impl FnOnce(&mut Destination) -> bool,
     ) {
         let dest = self.routes.get_or_insert(prefix);
-        let before = dest.interfaces();
+        let before = dest.ifaces();
         let updated = update(dest);
-        let after = dest.interfaces();
+        let after = dest.ifaces();
         self.routes.remove_if_empty(&prefix);
         if !updated {
             return;
         }
         for ifindex in before.difference(&after) {
-            unlink(&mut self.interface_routes, ifindex, &prefix);
+            unlink(&mut self.iface_routes, ifindex, &prefix);
         }
         for ifindex in after {
-            let routes = self.interface_routes.entry(ifindex).or_default();
+            let routes = self.iface_routes.entry(ifindex).or_default();
             routes.insert(prefix);
         }
         self.to_resolve.insert(prefix);
@@ -429,10 +453,7 @@ impl Rib {
         let resolved: Vec<(Weight, &Neighbors)> = group
             .nhs
             .iter()
-            .filter_map(|(nh, weight)| match self.next_hops.result(nh)? {
-                Resolved::Neighbors(neighbors) => Some((*weight, neighbors)),
-                Resolved::Unreachable | Resolved::Loop => None,
-            })
+            .filter_map(|(nh, weight)| Some((*weight, self.next_hops.result(nh)?.neighbors()?)))
             .collect();
         if resolved.is_empty() {
             return None;
@@ -487,8 +508,9 @@ pub(super) fn unlink<V: Eq + Hash>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::krib::interface::interface_index;
+    use crate::krib::iface::iface_index;
     use crate::krib::kernel::{fib_route, FibNextHop, FibRouteKind, KernelError, Neighbor, Via};
+    use crate::krib::NextHopState;
     use crate::net::prefix::Prefix;
     use crate::net::Ipv4Net;
     use rand::rngs::StdRng;
@@ -549,7 +571,7 @@ mod tests {
     /// A rib with interfaces 1 and 2 up, and 192.0.2.0/24 on 1.
     fn rib() -> Rib {
         let mut rib = Rib::new(20);
-        rib.set_up_interfaces(HashSet::from([1, 2].map(interface_index)));
+        rib.set_up_ifaces(HashSet::from([1, 2].map(iface_index)));
         rib.kernel_route_added(kernel_route("192.0.2.0/24", 0, None, 1));
         rib.resolve_next_hops();
         rib
@@ -557,7 +579,7 @@ mod tests {
 
     /// Another program's route, or the kernel's own.
     fn kernel_route(prefix: &str, metric: u32, gateway: Option<&str>, ifindex: u32) -> FibRoute {
-        let ifindex = interface_index(ifindex);
+        let ifindex = iface_index(ifindex);
         FibRoute {
             prefix: net(prefix),
             metric,
@@ -598,23 +620,23 @@ mod tests {
     /// that every next hop has the result a fresh resolve gives.
     fn assert_consistent(rib: &Rib, context: &str) {
         let mut group_routes: HashMap<Arc<NextHopGroup>, HashSet<IpNetwork>> = HashMap::new();
-        let mut interface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>> = HashMap::new();
+        let mut iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>> = HashMap::new();
         for (prefix, dest) in rib.routes.iter() {
             for (_, group) in dest.protocol_routes() {
                 let routes = group_routes.entry(Arc::clone(group)).or_default();
                 routes.insert(prefix);
             }
-            for ifindex in dest.interfaces() {
-                interface_routes.entry(ifindex).or_default().insert(prefix);
+            for ifindex in dest.ifaces() {
+                iface_routes.entry(ifindex).or_default().insert(prefix);
             }
         }
         assert_eq!(rib.group_routes, group_routes, "{}", context);
-        assert_eq!(rib.interface_routes, interface_routes, "{}", context);
+        assert_eq!(rib.iface_routes, iface_routes, "{}", context);
 
         rib.next_hops
             .assert_consistent(group_routes.keys(), context);
-        for nh in group_routes.keys().flat_map(|group| group.nhs.keys()) {
-            let mut resolver = Resolver::new(&rib.routes, &rib.up_interfaces);
+        for nh in rib.next_hops.iter() {
+            let mut resolver = Resolver::new(&rib.routes, &rib.up_ifaces);
             assert_eq!(
                 rib.next_hops.result(nh),
                 Some(resolver.resolve(*nh)),
@@ -936,12 +958,12 @@ mod tests {
             ),
             (
                 "the interface goes down",
-                Box::new(|rib| rib.set_up_interfaces(HashSet::from([interface_index(2)]))),
+                Box::new(|rib| rib.set_up_ifaces(HashSet::from([iface_index(2)]))),
                 vec!["10.0.0.0/24", "10.5.0.0/16", "20.0.0.0/24", "30.0.0.0/24"],
             ),
             (
                 "the interface comes back up",
-                Box::new(|rib| rib.set_up_interfaces(HashSet::from([1, 2].map(interface_index)))),
+                Box::new(|rib| rib.set_up_ifaces(HashSet::from([1, 2].map(iface_index)))),
                 vec!["10.0.0.0/24", "10.5.0.0/16", "20.0.0.0/24", "30.0.0.0/24"],
             ),
             (
@@ -1052,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn test_same_subnet_on_two_interfaces() {
+    fn test_same_subnet_on_two_ifaces() {
         let on = |ifindex| kernel_route("192.0.2.0/24", 0, None, ifindex);
         // (name, interfaces up, interface we go through)
         let cases = [
@@ -1064,7 +1086,7 @@ mod tests {
         for (name, up, expected) in cases {
             let mut rib = rib();
             rib.replace_kernel_routes(vec![on(1), on(2)]);
-            rib.set_up_interfaces(up.into_iter().map(interface_index).collect());
+            rib.set_up_ifaces(up.into_iter().map(iface_index).collect());
             rib.apply(vec![set(Bgp, "10.0.0.0/24", "192.0.2.1")]);
             rib.resolve_next_hops();
             let expected: Vec<_> = expected
@@ -1133,16 +1155,27 @@ mod tests {
                 0 => recursive("192.0.2.1"),
                 1 => NextHop::Direct("192.0.2.2".parse().unwrap()),
                 2 => {
-                    let ifindex = interface_index(random.gen_range(1..3));
+                    let ifindex = iface_index(random.gen_range(1..3));
                     NextHop::LinkLocal("fe80::2".parse().unwrap(), ifindex)
                 }
                 3 => NextHop::Direct(addr),
                 _ => NextHop::Recursive(addr),
             }
         };
+        // What a protocol that tracks next hops knows.
+        let mut tracked: HashMap<NextHop, NextHopState> = HashMap::new();
         for step in 0..20_000 {
             let prefix = prefix(&mut random);
-            match random.gen_range(0..10) {
+            match random.gen_range(0..11) {
+                10 => {
+                    let nh = next_hop(&mut random);
+                    if tracked.remove(&nh).is_some() {
+                        rib.untrack_nhs(&[nh]);
+                    } else {
+                        rib.track_nhs(&[nh]);
+                        tracked.insert(nh, NextHopState::Unreachable);
+                    }
+                }
                 0..=3 => {
                     let count = random.gen_range(1..4);
                     let nhs = (0..count).map(|_| {
@@ -1183,7 +1216,7 @@ mod tests {
                 }
                 7 => {
                     let up = [1, 2].into_iter().filter(|_| random.gen_bool(0.7));
-                    rib.set_up_interfaces(up.map(interface_index).collect());
+                    rib.set_up_ifaces(up.map(iface_index).collect());
                 }
                 _ if rib.kernel_route(&prefix).is_some() => {
                     let state = match random.gen_range(0..3) {
@@ -1203,6 +1236,13 @@ mod tests {
             if random.gen_bool(0.5) {
                 rib.resolve_next_hops();
                 assert_consistent(&rib, &format!("step {}", step));
+                for NextHopUpdate { nh, state } in rib.take_changed_nhs() {
+                    assert!(tracked.insert(nh, state).is_some(), "step {}", step);
+                }
+                for (nh, state) in &tracked {
+                    let result = rib.next_hops.result(nh).unwrap();
+                    assert_eq!(*state, result.state(), "step {} {:?}", step, nh);
+                }
                 let kept: usize = rib
                     .routes
                     .iter()
@@ -1216,6 +1256,9 @@ mod tests {
             }
         }
 
+        for nh in tracked.keys() {
+            rib.untrack_nhs(&[*nh]);
+        }
         rib.remove_protocol(Bgp);
         for prefix in rib.take_to_write(usize::MAX) {
             rib.set_fib_state(&prefix, FibState::NotInstalled);

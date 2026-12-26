@@ -42,7 +42,7 @@ pub use server::{
     AdminState, ConfigSnapshot, Error, GetPeerResponse, GetPeersResponse, PolicyDirection,
     ResetType, Server, ServerInfo, Table,
 };
-pub use table::{rank_paths, Path, PathAttrs, Route, RouteKey, RouteSource};
+pub use table::{rank_paths, AcceptedPath, Path, PathAttrs, Route, RouteKey, RouteSource};
 pub use wire::bgpls_attr::LsAttr;
 pub use wire::bgpls_nlri::LsNlri;
 pub use wire::large_community::LargeCommunity;

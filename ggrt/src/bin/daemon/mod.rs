@@ -25,7 +25,7 @@ use ggrt::conf::language_krib::KribServiceBody;
 use ggrt::krib::BsdKernel;
 #[cfg(target_os = "linux")]
 use ggrt::krib::LinuxKernel;
-use ggrt::krib::{self, KribClient, RunMode};
+use ggrt::krib::{self, KribClient, RouteInstall};
 use std::error::Error;
 use std::ffi::c_char;
 use std::fs;
@@ -116,14 +116,14 @@ async fn serve(
     server: Option<BgpServer>,
     krib_body: Option<KribServiceBody>,
 ) -> Result<(), Box<dyn Error>> {
-    let run_mode = match &krib_body {
-        Some(body) => RunMode::InstallRoutes {
+    let route_install = match &krib_body {
+        Some(body) => RouteInstall::On {
             metric: body.metric(),
         },
-        None => RunMode::InterfacesOnly,
+        None => RouteInstall::Off,
     };
-    let krib = start_krib(run_mode).await?;
-    info!(?run_mode, "krib started");
+    let krib = start_krib(route_install).await?;
+    info!(?route_install, "krib started");
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -279,19 +279,19 @@ fn read_krib_config(path: &Path) -> Result<Option<KribServiceBody>, String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn start_krib(run_mode: RunMode) -> Result<KribClient, String> {
+async fn start_krib(route_install: RouteInstall) -> Result<KribClient, String> {
     let krib_error = |e| format!("krib: {}", e);
     let kernel = LinuxKernel::new().map_err(krib_error)?;
-    krib::start(kernel, run_mode).await.map_err(krib_error)
+    krib::start(kernel, route_install).await.map_err(krib_error)
 }
 
 /// Starts krib. Installing routes isn't supported here yet.
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
-async fn start_krib(run_mode: RunMode) -> Result<KribClient, String> {
-    if run_mode != RunMode::InterfacesOnly {
+async fn start_krib(route_install: RouteInstall) -> Result<KribClient, String> {
+    if route_install != RouteInstall::Off {
         return Err("krib: installing routes is only supported on Linux for now".to_string());
     }
     let krib_error = |e| format!("krib: {}", e);
     let kernel = BsdKernel::new().map_err(krib_error)?;
-    krib::start(kernel, run_mode).await.map_err(krib_error)
+    krib::start(kernel, route_install).await.map_err(krib_error)
 }
