@@ -492,6 +492,13 @@ impl Rib {
     /// group's installed one already. If it has none, they have to be deleted,
     /// or fail.
     fn write_routes_of(&mut self, groups: &[Arc<NextHopGroup>]) {
+        if self.nh_mode() == NextHopMode::Inline {
+            // Each route has the gateways itself, so all of them change.
+            for group in groups {
+                self.changed_prefixes.extend(self.groups.routes(group));
+            }
+            return;
+        }
         for group in groups {
             let installed = self.groups.installed_id(group);
             let routes = self.groups.routes(group).filter(|prefix| {
