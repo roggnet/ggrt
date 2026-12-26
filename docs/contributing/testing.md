@@ -1,10 +1,10 @@
 ---
 title: Testing
-weight: 12
+weight: 2
 ---
 
 How to write tests for ggrt. For the commands that run them, see
-[AGENTS.md](../AGENTS.md).
+[AGENTS.md](../../AGENTS.md).
 
 | Where | What | Runs |
 |---|---|---|

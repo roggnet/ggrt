@@ -1,5 +1,5 @@
 ---
-title: krib
+title: Design
 weight: 1
 ---
 
@@ -12,23 +12,19 @@ kernel. It is one task with two parts:
   selects a route per prefix, resolves its next hops and installs it in
   the kernel. Installs are on only with a `service krib { }` block.
 
-```
- bgp   (ospf, static later)
-  ^
-  |  routes down, interfaces up
-  v
- krib: interfaces, rib, next hop resolution
-  ^
-  |  our routes down; links, addresses and routes up (Kernel trait)
-  v
- Linux (netlink) | FreeBSD | memory (tests)
+```mermaid
+flowchart TD
+  bgp["BGP (OSPF, static later)"] -->|routes| krib["krib: interfaces, rib, next hop resolution"]
+  krib -->|interfaces, next hop states| bgp
+  krib -->|our routes| kernel["Kernel trait: Linux (netlink), FreeBSD, memory (tests)"]
+  kernel -->|links, addresses, routes| krib
 ```
 
 - Protocols reach krib only through `KribClient`: plain data on a
   channel, no shared state.
 - Nothing but krib talks to the kernel.
 - Kernel installs work on Linux. On FreeBSD krib reads only interfaces
-  for now: [route writes](krib-future.md#freebsd-route-writes) come later.
+  for now: [route writes](future-work.md#freebsd-route-writes) come later.
 - Both binaries run krib: `ggrtd` with every protocol, `ggbgpd` with BGP.
 
 ## Kernel rules
@@ -300,10 +296,11 @@ traffic for routes we no longer have.
 
 Routes with the same next hops share one group.
 
-```
- 10.0.0.0/24 --+
- 10.0.1.0/24 --+--> group [10.255.0.1, 10.255.0.2]
- 10.0.2.0/24 --+
+```mermaid
+flowchart LR
+  a["10.0.0.0/24"] --> group["group: 10.255.0.1, 10.255.0.2"]
+  b["10.0.1.0/24"] --> group
+  c["10.0.2.0/24"] --> group
 ```
 
 - Two routes share a group if they have the same next hops with the same
@@ -427,7 +424,7 @@ Say BGP gives us `20.0.0.0/24` with next hop `10.5.0.1`, and two routes cover
   too, or the kernel would refuse it.
 - We skip a next hop with encapsulation, e.g. `encap mpls 100`. We can't
   write the encapsulation yet, and without it the traffic would go out with
-  no label. Writing it is [future work](krib-future.md#later).
+  no label. Writing it is [future work](future-work.md#later).
 - If a next hop can only be reached through a route that we skip, BGP
   doesn't use the paths with that next hop. See
   [Next hop tracking](#next-hop-tracking).
@@ -830,4 +827,4 @@ We log a warning when we don't use a route for this reason.
 - `service krib { }` turns installs and next hop tracking on.
 - `metric <n>`: default 20, not 0. Takes effect at restart.
 
-What comes next: [krib future work](krib-future.md).
+What comes next: [krib future work](future-work.md).

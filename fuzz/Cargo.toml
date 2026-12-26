@@ -1,4 +1,4 @@
-# Fuzz targets for ggrt (cargo-fuzz). See docs/testing.md, "Fuzzing".
+# Fuzz targets for ggrt (cargo-fuzz). See docs/contributing/testing.md, "Fuzzing".
 # Own workspace: needs nightly to run, so it stays out of the main build.
 [package]
 name = "ggrt-fuzz"

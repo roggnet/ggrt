@@ -1,6 +1,6 @@
 ---
-title: krib future work
-weight: 2
+title: Future Work
+weight: 3
 ---
 
 Nothing here is built yet. In order:

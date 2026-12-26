@@ -16,7 +16,36 @@ metrics is rendered in three formats:
 
 JSON and CloudWatch EMF are push sinks and are mutually exclusive. Prometheus
 is a separate pull endpoint and can run alongside either. Enable a sink with a
-`telemetry` block - see [Configuration](configuration.md#telemetry).
+`telemetry` block.
+
+## Configuration
+
+Emit operational metrics to a sink. `json` and `cloudwatch-emf` are push sinks
+and mutually exclusive; `prometheus` is a pull endpoint and can run alongside
+either:
+
+```
+telemetry {
+  cloudwatch-emf {
+    namespace Ggrt/Bgp
+  }
+  prometheus {
+    listen 127.0.0.1:9273
+  }
+}
+```
+
+Use `telemetry { json {} }` for plain JSON lines, or `prometheus {}` to default
+the listener to `127.0.0.1:9273`. See [Output formats](#output-formats)
+for what each sink emits.
+
+The `prometheus` block also limits scrape connections:
+
+| Directive | Default | Meaning |
+|---|---|---|
+| `max-connections` | 32 | Most connections open at once. New ones beyond that are closed. |
+| `idle-timeout` | 10 | Seconds a connection may wait for a request before it is closed. |
+| `max-connection-age` | 60 | Seconds after which a connection is closed, once its request is answered. |
 
 ## Naming
 
@@ -61,7 +90,7 @@ bgpgg_session_state{peer="10.0.0.1"} 6
 The Prometheus endpoint serves the text format at `/metrics`. Default port is
 9273 (loopback, unauthenticated by convention). It limits how many scrape
 connections are open and how long they stay open; see
-[Configuration](configuration.md#telemetry).
+[Configuration](#configuration).
 
 ## Event metrics
 
