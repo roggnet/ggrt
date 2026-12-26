@@ -300,14 +300,14 @@ impl RouteTable {
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::kernel::{Neighbor, Via};
+    use crate::krib::kernel::{Gateway, Via};
 
     fn kernel_route(metric: u32, gateway: &str) -> Route {
         Route::Kernel {
             metric,
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
-                via: Via::Gateway(Neighbor {
+                via: Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: iface_index(1),
                     onlink: false,
@@ -405,7 +405,7 @@ mod tests {
                 .map(|route| match route.kind {
                     FibRouteKind::Blackhole => "blackhole".to_string(),
                     _ => match route.nhs[0].via {
-                        Via::Gateway(neighbor) => neighbor.addr.to_string(),
+                        Via::Gateway(gateway) => gateway.addr.to_string(),
                         Via::Interface(_) => "interface".to_string(),
                     },
                 });

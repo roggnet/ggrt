@@ -39,8 +39,8 @@ use tokio::sync::{mpsc, oneshot};
 pub use bsd::BsdKernel;
 pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
 pub use kernel::{
-    FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, KernelEventSender,
-    Neighbor, Via,
+    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent,
+    KernelEventSender, Via,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxKernel;
@@ -186,7 +186,7 @@ pub struct KernelRoute {
 /// A next hop as we write it to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelNextHop {
-    pub neighbor: Neighbor,
+    pub gateway: Gateway,
     pub weight: Weight,
 }
 
@@ -382,7 +382,7 @@ mod tests {
             nhs: nhs
                 .iter()
                 .map(|(host, ifindex, weight)| KernelNextHop {
-                    neighbor: Neighbor {
+                    gateway: Gateway {
                         addr: IpAddr::from([192, 0, 2, *host]),
                         ifindex: iface_index(*ifindex),
                         onlink: false,

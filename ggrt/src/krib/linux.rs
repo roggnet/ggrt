@@ -31,8 +31,8 @@ use tracing::warn;
 
 use super::iface::{read_ifaces, InterfaceIndex, InterfaceInfo};
 use super::kernel::{
-    FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, KernelEventSender,
-    Neighbor, Via, WATCH_RETRY,
+    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent,
+    KernelEventSender, Via, WATCH_RETRY,
 };
 use super::linux_netlink::{
     align, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32,
@@ -328,14 +328,14 @@ fn push_gateway(buf: &mut Vec<u8>, prefix: &IpNetwork, gateway: IpAddr) {
 /// minus one, interface), then the gateway.
 fn push_rtnexthop(buf: &mut Vec<u8>, prefix: &IpNetwork, next_hop: &KernelNextHop) {
     let start = buf.len();
-    let flags = if next_hop.neighbor.onlink {
+    let flags = if next_hop.gateway.onlink {
         RTNH_F_ONLINK
     } else {
         0
     };
     buf.extend_from_slice(&[0, 0, flags, next_hop.weight.to_kernel()]);
-    buf.extend_from_slice(&next_hop.neighbor.ifindex.get().to_ne_bytes());
-    push_gateway(buf, prefix, next_hop.neighbor.addr);
+    buf.extend_from_slice(&next_hop.gateway.ifindex.get().to_ne_bytes());
+    push_gateway(buf, prefix, next_hop.gateway.addr);
     let len = (buf.len() - start) as u16;
     buf[start..start + 2].copy_from_slice(&len.to_ne_bytes());
 }
@@ -464,7 +464,7 @@ fn decode_next_hop(
     }
     let ifindex = ifindex?;
     let via = match gateway {
-        Some(addr) => Via::Gateway(Neighbor {
+        Some(addr) => Via::Gateway(Gateway {
             addr,
             ifindex,
             onlink: flags & RTNH_F_ONLINK != 0,
@@ -539,7 +539,7 @@ mod tests {
             nhs: nhs
                 .iter()
                 .map(|(gateway, ifindex)| KernelNextHop {
-                    neighbor: Neighbor {
+                    gateway: Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex: iface_index(*ifindex),
                         onlink: false,
@@ -598,7 +598,7 @@ mod tests {
             &KernelRoute {
                 nhs: vec![
                     KernelNextHop {
-                        neighbor: Neighbor {
+                        gateway: Gateway {
                             addr: "192.0.2.1".parse().unwrap(),
                             ifindex: iface_index(2),
                             onlink: false,
@@ -606,7 +606,7 @@ mod tests {
                         weight: Weight::ONE,
                     },
                     KernelNextHop {
-                        neighbor: Neighbor {
+                        gateway: Gateway {
                             addr: "192.0.2.2".parse().unwrap(),
                             ifindex: iface_index(3),
                             onlink: false,
@@ -656,7 +656,7 @@ mod tests {
         let ifindex = iface_index(ifindex);
         FibNextHop {
             via: gateway.map_or(Via::Interface(ifindex), |gateway| {
-                Via::Gateway(Neighbor {
+                Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex,
                     onlink: false,
@@ -681,7 +681,7 @@ mod tests {
     /// A next hop through an onlink gateway.
     fn onlink(gateway: &str, ifindex: u32) -> FibNextHop {
         FibNextHop {
-            via: Via::Gateway(Neighbor {
+            via: Via::Gateway(Gateway {
                 addr: gateway.parse().unwrap(),
                 ifindex: iface_index(ifindex),
                 onlink: true,
@@ -697,7 +697,7 @@ mod tests {
             ("2001:db8::/32", "2001:db8:1::1"),
         ] {
             let mut route = route(prefix, gateway, 2);
-            route.nhs[0].neighbor.onlink = true;
+            route.nhs[0].gateway.onlink = true;
             let decoded = decode_route(&encode_add(20, &route)[NLMSG_HDRLEN..]).unwrap();
             assert_eq!(decoded.nhs, vec![onlink(gateway, 2)]);
             assert!(route.matches(&decoded), "{}", prefix);

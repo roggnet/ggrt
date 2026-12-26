@@ -298,7 +298,7 @@ impl FailedInstalls {
                     gateways = ?route
                         .nhs
                         .iter()
-                        .map(|next_hop| next_hop.neighbor.addr)
+                        .map(|next_hop| next_hop.gateway.addr)
                         .collect::<Vec<_>>(),
                     %err,
                     "failed to install routes"
@@ -328,7 +328,7 @@ mod tests {
 
     use crate::krib::iface::iface_index;
     use crate::krib::{
-        FibNextHop, FibRoute, FibRouteKind, KernelNextHop, KribChange, MemoryKernel, Neighbor,
+        FibNextHop, FibRoute, FibRouteKind, Gateway, KernelNextHop, KribChange, MemoryKernel,
         NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteLookup, RouteProtocol, Via,
         Weight,
     };
@@ -356,7 +356,7 @@ mod tests {
             nhs: gateways
                 .iter()
                 .map(|gateway| KernelNextHop {
-                    neighbor: Neighbor {
+                    gateway: Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex: iface_index(2),
                         onlink: false,
@@ -372,7 +372,7 @@ mod tests {
         KernelRoute {
             prefix: net(prefix),
             nhs: vec![KernelNextHop {
-                neighbor: Neighbor {
+                gateway: Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: iface_index(ifindex),
                     onlink: false,
@@ -442,7 +442,7 @@ mod tests {
             ours: false,
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
-                via: Via::Gateway(Neighbor {
+                via: Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: iface_index(2),
                     onlink: false,
@@ -863,7 +863,7 @@ mod tests {
         };
         let mut extra_next_hop = ours(20, "192.0.2.1");
         extra_next_hop.nhs.push(FibNextHop {
-            via: Via::Gateway(Neighbor {
+            via: Via::Gateway(Gateway {
                 addr: "192.0.2.9".parse().unwrap(),
                 ifindex: iface_index(2),
                 onlink: false,
@@ -938,7 +938,7 @@ mod tests {
         task.write_routes().await;
 
         let global = KernelNextHop {
-            neighbor: Neighbor {
+            gateway: Gateway {
                 addr: "2001:db8::1".parse().unwrap(),
                 ifindex: iface_index(5),
                 onlink: false,
@@ -946,7 +946,7 @@ mod tests {
             weight: Weight::new(2).unwrap(),
         };
         let on = |ifindex: u32| KernelNextHop {
-            neighbor: Neighbor {
+            gateway: Gateway {
                 addr: "fe80::2".parse().unwrap(),
                 ifindex: iface_index(ifindex),
                 onlink: false,
@@ -1034,7 +1034,7 @@ mod tests {
         for (name, step, expected) in steps {
             step(&kernel);
             let found = krib.fib_lookup(addr).await.map(|route| route.nhs[0].via);
-            let expected = Via::Gateway(Neighbor {
+            let expected = Via::Gateway(Gateway {
                 addr: expected.parse().unwrap(),
                 ifindex: iface_index(2),
                 onlink: false,

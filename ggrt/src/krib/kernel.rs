@@ -68,9 +68,10 @@ impl KernelEventSender {
     }
 }
 
-/// A neighbor on an interface, e.g. `192.0.2.1 dev eth0`.
+/// A gateway on an interface, e.g. `via 192.0.2.1 dev eth0`. For a directly
+/// connected next hop, it is the next hop itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Neighbor {
+pub struct Gateway {
     pub addr: IpAddr,
     pub ifindex: InterfaceIndex,
     /// On the link even if no connected subnet covers it.
@@ -82,7 +83,7 @@ pub struct Neighbor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Via {
     /// To a router, e.g. `via 192.0.2.1 dev eth0`.
-    Gateway(Neighbor),
+    Gateway(Gateway),
     /// Straight out of the interface, e.g. a connected subnet.
     Interface(InterfaceIndex),
 }
@@ -90,7 +91,7 @@ pub enum Via {
 impl Via {
     pub fn ifindex(self) -> InterfaceIndex {
         match self {
-            Via::Gateway(neighbor) => neighbor.ifindex,
+            Via::Gateway(gateway) => gateway.ifindex,
             Via::Interface(ifindex) => ifindex,
         }
     }
@@ -156,7 +157,7 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
             .nhs
             .iter()
             .map(|next_hop| FibNextHop {
-                via: Via::Gateway(next_hop.neighbor),
+                via: Via::Gateway(next_hop.gateway),
                 weight: next_hop.weight,
             })
             .collect(),

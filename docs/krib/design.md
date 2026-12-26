@@ -114,14 +114,14 @@ struct NextHopGroup {                 // shared by routes with the same next hop
 
 enum FibRouteKind { Unicast, Blackhole, Unreachable, Prohibit }
 
-struct Neighbor {                     // an address on an interface
+struct Gateway {                      // via 192.0.2.1 dev eth0
     addr: IpAddr,
     ifindex: InterfaceIndex,
     onlink: bool,                     // on the link even if no connected subnet covers it
 }
 
 enum Via {
-    Gateway(Neighbor),                // to a router: via 192.0.2.1 dev eth0
+    Gateway(Gateway),                 // to a router: via 192.0.2.1 dev eth0
     Interface(InterfaceIndex),        // straight out of the interface: dev eth0
 }
 
@@ -317,9 +317,9 @@ flowchart LR
 
 ### What we write to the kernel
 
-The kernel doesn't get our next hops. It gets the neighbors they are reached
-through: the gateway, or the next hop itself if it is directly connected. Say
-we have:
+The kernel doesn't get our next hops. It gets the gateways they are reached
+through. If a next hop is directly connected, it is its own gateway. Say we
+have:
 
 | Route | From | Next hops |
 |---|---|---|
@@ -327,10 +327,10 @@ we have:
 | `10.255.0.0/16` | OSPF | gateways `192.0.2.1` and `192.0.2.2`, weight 1 each |
 | `192.0.2.0/24` | connected | eth0 |
 
-A next hop's weight is split between its neighbors. `10.255.0.1` has two, so
+A next hop's weight is split between its gateways. `10.255.0.1` has two, so
 each gets half of 3:
 
-| Next hop | Neighbor | Share | Weight we write |
+| Next hop | Gateway | Share | Weight we write |
 |---|---|---|---|
 | `10.255.0.1` | `192.0.2.1` | 1.5 | 3 |
 | `10.255.0.1` | `192.0.2.2` | 1.5 | 3 |
@@ -343,13 +343,13 @@ same proportions. `10.255.0.1` gets 6 of 8, the 75% that BGP asked for.
   between them. If only those weights change, we write our route again.
 - Linux accepts weights from 1 to 256. If the numbers don't fit, we scale
   them down and round, but never below 1.
-- A route has at most 256 neighbors. If there are more, we keep the lowest
+- A route has at most 256 gateways. If there are more, we keep the lowest
   addresses, so it is always the same ones.
 
-Two next hops can be reached through the same neighbor. Say BGP's second next hop is
+Two next hops can be reached through the same gateway. Say BGP's second next hop is
 `192.0.2.1` instead of `192.0.2.7`:
 
-| Next hop | Neighbor | Share |
+| Next hop | Gateway | Share |
 |---|---|---|
 | `10.255.0.1` | `192.0.2.1` | 1.5 |
 | `10.255.0.1` | `192.0.2.2` | 1.5 |
@@ -514,7 +514,7 @@ see [When a route changes](#when-a-route-changes).
 ### The algorithm
 
 ```
-answers = {}      # for each next hop: its neighbors, BLACKHOLE, UNREACHABLE or LOOP
+answers = {}      # for each next hop: its gateways, BLACKHOLE, UNREACHABLE or LOOP
 
 resolve(next_hop):
   waiting = [next_hop]      # next hops that still need an answer
@@ -535,7 +535,7 @@ resolve(next_hop):
 
     else if route is from the kernel:
       if one of its interfaces is up:
-        answers[current] = neighbors of route
+        answers[current] = gateways of route
       else:
         skip route for current, and try the next one
 
@@ -546,8 +546,8 @@ resolve(next_hop):
         add that next hop to waiting, to resolve it first
       else if the answer of a next hop of route is LOOP:
         answers[current] = LOOP
-      else if a next hop of route has neighbors:
-        answers[current] = neighbors of all next hops of route
+      else if a next hop of route has gateways:
+        answers[current] = gateways of all next hops of route
       else if the answer of a next hop of route is BLACKHOLE:
         answers[current] = BLACKHOLE
       else:
@@ -577,7 +577,7 @@ resolve `10.9.0.1` for the first one, and use the same answer for the second.
 
 We compare each answer with the one the rib saved last time. If it is the
 same, there is nothing to do. If it is different, the rib saves the new one.
-If the neighbors changed, we write every route that uses this next hop again.
+If the gateways changed, we write every route that uses this next hop again.
 If the next hop is tracked and its state changed, we tell BGP.
 
 `answers` is only for one round. The next change may make its answers wrong,

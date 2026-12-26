@@ -16,8 +16,8 @@
 //! next hops.
 
 use ggrt::krib::{
-    self, FibNextHop, FibRoute, FibRouteKind, InterfaceIndex, InterfaceInfo, Kernel, KernelError,
-    KernelEvent, KernelEventSender, KernelRoute, KribChange, Neighbor, NextHop, ProtocolRoute,
+    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, Kernel,
+    KernelError, KernelEvent, KernelEventSender, KernelRoute, KribChange, NextHop, ProtocolRoute,
     RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
@@ -98,7 +98,7 @@ fn kernel_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
         kind: FibRouteKind::Unicast,
         nhs: vec![FibNextHop {
             via: gateway.map_or(Via::Interface(eth0_index()), |gateway| {
-                Via::Gateway(Neighbor {
+                Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: eth0_index(),
                     onlink: false,

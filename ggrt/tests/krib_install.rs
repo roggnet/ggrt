@@ -19,8 +19,8 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{ListRoutesRequest, RibType, Route, SessionConfig};
 use ggrt::krib::{
-    self, FibNextHop, FibRoute, FibRouteKind, InterfaceIndex, InterfaceInfo, KernelNextHop,
-    KernelRoute, KribChange, MemoryKernel, Neighbor, NextHop, ProtocolRoute, RouteInstall,
+    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo,
+    KernelNextHop, KernelRoute, KribChange, MemoryKernel, NextHop, ProtocolRoute, RouteInstall,
     RouteProtocol, Via, Weight,
 };
 use ggrt::net::IpNetwork;
@@ -70,7 +70,7 @@ fn installed(prefixes: &[&str], gateway: &str) -> HashMap<IpNetwork, KernelRoute
             let route = KernelRoute {
                 prefix,
                 nhs: vec![KernelNextHop {
-                    neighbor: Neighbor {
+                    gateway: Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex: lo_index(),
                         onlink: false,
@@ -209,7 +209,7 @@ async fn test_link_local_nh_follows_session_iface() {
         let route = KernelRoute {
             prefix,
             nhs: vec![KernelNextHop {
-                neighbor: Neighbor {
+                gateway: Gateway {
                     addr: IpAddr::V6(link_local),
                     ifindex: InterfaceIndex::new(idx).unwrap(),
                     onlink: false,
@@ -273,7 +273,7 @@ fn other_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
         kind: FibRouteKind::Unicast,
         nhs: vec![FibNextHop {
             via: gateway.map_or(Via::Interface(lo_index()), |gateway| {
-                Via::Gateway(Neighbor {
+                Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: lo_index(),
                     onlink: false,
@@ -336,7 +336,7 @@ async fn test_ibgp_next_hop_resolves_through_kernel_routes() {
         let route = KernelRoute {
             prefix,
             nhs: vec![KernelNextHop {
-                neighbor: Neighbor {
+                gateway: Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: lo_index(),
                     onlink: false,

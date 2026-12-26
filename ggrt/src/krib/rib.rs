@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use super::kernel::FibRoute;
-use super::resolve::{split_weights, Neighbors, Resolver};
+use super::resolve::{split_weights, Gateways, Resolver};
 use super::tbl_nh::NextHopTable;
 use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
@@ -198,11 +198,11 @@ impl Rib {
                     // already in both sets.
                     continue;
                 };
-                let neighbors_changed = before.neighbors() != result.neighbors();
+                let gateways_changed = before.gateways() != result.gateways();
                 for group in self.next_hops.groups(&nh) {
                     if let Some(routes) = self.group_routes.get(group) {
                         self.to_resolve.extend(routes);
-                        if neighbors_changed {
+                        if gateways_changed {
                             self.to_write.extend(routes);
                         }
                     }
@@ -446,21 +446,21 @@ impl Rib {
         }
     }
 
-    /// What to write to the kernel for `prefix`: the neighbors of its selected
+    /// What to write to the kernel for `prefix`: the gateways of its selected
     /// route's next hops. None if there is no route or nothing resolves.
     pub fn kernel_route(&self, prefix: &IpNetwork) -> Option<KernelRoute> {
         let (_, group) = self.routes.get(prefix)?.selected()?;
-        let resolved: Vec<(Weight, &Neighbors)> = group
+        let resolved: Vec<(Weight, &Gateways)> = group
             .nhs
             .iter()
-            .filter_map(|(nh, weight)| Some((*weight, self.next_hops.result(nh)?.neighbors()?)))
+            .filter_map(|(nh, weight)| Some((*weight, self.next_hops.result(nh)?.gateways()?)))
             .collect();
         if resolved.is_empty() {
             return None;
         }
         let nhs = split_weights(&resolved)
             .into_iter()
-            .map(|(neighbor, weight)| KernelNextHop { neighbor, weight })
+            .map(|(gateway, weight)| KernelNextHop { gateway, weight })
             .collect();
         Some(KernelRoute {
             prefix: *prefix,
@@ -509,7 +509,7 @@ pub(super) fn unlink<V: Eq + Hash>(
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::kernel::{fib_route, FibNextHop, FibRouteKind, KernelError, Neighbor, Via};
+    use crate::krib::kernel::{fib_route, FibNextHop, FibRouteKind, Gateway, KernelError, Via};
     use crate::krib::NextHopState;
     use crate::net::prefix::Prefix;
     use crate::net::Ipv4Net;
@@ -587,7 +587,7 @@ mod tests {
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
                 via: gateway.map_or(Via::Interface(ifindex), |gateway| {
-                    Via::Gateway(Neighbor {
+                    Via::Gateway(Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex,
                         onlink: false,
@@ -1068,8 +1068,8 @@ mod tests {
     fn gateways(rib: &Rib, prefix: &str) -> Vec<(String, u32)> {
         let route = rib.kernel_route(&net(prefix));
         let nhs = route.into_iter().flat_map(|route| route.nhs);
-        nhs.map(|next_hop| next_hop.neighbor)
-            .map(|neighbor| (neighbor.addr.to_string(), neighbor.ifindex.get()))
+        nhs.map(|next_hop| next_hop.gateway)
+            .map(|gateway| (gateway.addr.to_string(), gateway.ifindex.get()))
             .collect()
     }
 
