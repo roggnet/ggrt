@@ -203,14 +203,11 @@ Ours has then changed too, so routes with a next hop inside it may need the
 same:
 
 ```
-while a prefix is in to_resolve:
-  take it
-  for each next hop inside it:
-    resolve the next hop again
-    if the result is the same: nothing to do
-    else:
-      add the routes that use it to to_resolve
-      if its gateways changed: mark the groups that have it as changed
+nhs = the next hops inside the prefixes in to_resolve
+if any of them resolves differently now: nhs = all next hops
+for each next hop in nhs:
+  resolve it again
+  if its gateways changed: mark the groups that have it as changed
 ```
 
 The table can have a million routes, so we don't search all of it on every
@@ -748,7 +745,7 @@ pub enum KernelEvent {
 
 | Implementation | Notes |
 |---|---|
-| Linux | netlink over `libc`, no crate. One route per request, ACK before the next. The event socket filters out echoes of our own writes and has a 32 MB buffer. |
+| Linux | netlink over `libc`, no crate. Up to 128 routes per send. The kernel replies to those that fail and to the last. The event socket filters out echoes of our own writes and has a 32 MB buffer. |
 | FreeBSD | interfaces and their events over the routing socket. Route calls fail with `Unsupported`. |
 | Memory | a map of routes for tests, with injected errors, others' routes and lost events. Next hops and groups are optional. |
 
