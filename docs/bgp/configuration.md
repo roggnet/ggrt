@@ -24,8 +24,11 @@ service bgp {
   sys-name "ggrt router"            # Optional: BMP system name
   sys-descr "BGP daemon"             # Optional: BMP system description
   enhanced-rr-stale-ttl 360          # Optional: RFC 7313 stale TTL (seconds)
+  selection-deferral-time 120        # Optional: longest wait for peers' routes after a restart (seconds)
 }
 ```
+
+`selection-deferral-time` is the Selection_Deferral_Timer of RFC 4724. It matters only with `service krib`, when we start and our routes from before are still in the kernel. See [Restarting](architecture.md#restarting).
 
 `listen-addr` is only where we accept connections. A `listen-addr` of `[::]` accepts both IPv4 and IPv6 peers. To set the source IP of the connections we open, use `local-addr` on the peer.
 

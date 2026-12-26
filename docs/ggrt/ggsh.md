@@ -112,6 +112,7 @@ cluster-id <IPv4>
 sys-name <string>
 sys-descr <string>
 enhanced-rr-stale-ttl <seconds>
+selection-deferral-time <seconds>
 ```
 
 ### Originate

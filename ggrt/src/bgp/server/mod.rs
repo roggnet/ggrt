@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod config;
+mod deferral;
 mod handle;
 mod krib;
 pub(crate) mod metrics;
@@ -37,7 +38,7 @@ use crate::bgp::rpki::vrp::VrpTable;
 use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::types::PeerDownReason;
-use crate::bgp::wire::msg::{Message, MessageFormat, PRE_OPEN_FORMAT};
+use crate::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
@@ -63,6 +64,7 @@ use crate::net::{create_tcp_listener, IpNetwork};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
+use deferral::SelectionDeferral;
 use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
@@ -282,7 +284,7 @@ pub struct ConnectionState {
     /// Wall-clock time the session reached Established. None when it isn't.
     pub established_at: Option<SystemTime>,
     /// The peer task's session number.
-    pub session: u64,
+    pub session_num: u64,
 }
 
 impl ConnectionState {
@@ -593,6 +595,11 @@ pub struct BgpServer {
     pub(crate) prometheus_listener: Option<(PrometheusConfig, JoinHandle<()>)>,
     /// The krib client, and what krib sent us.
     krib: Krib,
+    /// Address families whose routes the kernel preserved over our restart.
+    preserved_afi_safis: AfiSafiMask,
+    /// Set if our routes were still in the kernel at start, until every address
+    /// family is selected.
+    deferral: Option<SelectionDeferral>,
 }
 
 /// The `service` block this daemon owns in ggrt.conf.
@@ -669,6 +676,8 @@ impl BgpServer {
             telemetry,
             prometheus_listener: None,
             krib: Krib::disconnected(),
+            preserved_afi_safis: AfiSafiMask::NONE,
+            deferral: None,
         })
     }
 
@@ -813,6 +822,7 @@ impl BgpServer {
                 .map_err(krib_error)?;
         }
         self.start_nh_tracking();
+        self.start_deferral().await;
         self.init_configured_peers();
         self.init_configured_bmp_servers();
         self.init_configured_rpki_caches();
@@ -827,7 +837,9 @@ impl BgpServer {
         metrics_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            self.check_deferral();
             let pending_nh_deadline = self.krib.pending_nh_deadline();
+            let deferral_deadline = self.deferral_deadline();
             tokio::select! {
                 // Handle incoming BGP connections
                 Ok((stream, _)) = listener.accept() => {
@@ -859,6 +871,9 @@ impl BgpServer {
 
                 now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now).await,
 
+                // Checked at the top of the loop.
+                _ = wait_until(deferral_deadline) => {}
+
                 _ = metrics_interval.tick() => {
                     let snapshot = self.collect_metrics_snapshot();
                     self.emit_periodic_metrics(&snapshot);
@@ -875,11 +890,13 @@ impl BgpServer {
         }
     }
 
-    /// Send Cease to every peer and wait for the peer tasks to exit, then
-    /// stop BMP, RTR and Prometheus tasks.
+    /// Close every session and wait for the peer tasks to exit, then stop BMP,
+    /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        self.krib.remove_protocol(RouteProtocol::Bgp);
+        if !self.krib.retains_fib() {
+            self.krib.remove_protocol(RouteProtocol::Bgp);
+        }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
         for peer_tx in &peer_txs {
             let _ = peer_tx.send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown));
@@ -1315,11 +1332,11 @@ impl BgpServer {
             connect_retry_secs: self.config.connect_retry_secs,
         };
         let peer = Peer::new(
-            addr.ip(),
-            addr.port(),
+            addr,
             peer_rx,
             self.op_tx.clone(),
             local_config,
+            self.preserved_afi_safis,
             config,
             self.krib.client.clone(),
         );
@@ -1812,7 +1829,7 @@ mod tests {
             .handle_server_op(ServerOp::PeerStateChanged {
                 peer_ip,
                 state: BgpState::Established,
-                session: 7,
+                session_num: 7,
             })
             .await;
         add_local_route(&mut server, "10.2.0.0/24").await;
@@ -1823,8 +1840,8 @@ mod tests {
         let mut ops = Vec::new();
         while let Ok(op) = peer_rx.try_recv() {
             match op {
-                PeerOp::SendUpdate { session, .. } => ops.push(("update", session)),
-                PeerOp::LocalRibSent { session, .. } => ops.push(("loc-rib sent", session)),
+                PeerOp::SendUpdate { session_num, .. } => ops.push(("update", session_num)),
+                PeerOp::LocalRibSent { session_num, .. } => ops.push(("loc-rib sent", session_num)),
                 _ => {}
             }
         }

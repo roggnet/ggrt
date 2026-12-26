@@ -569,6 +569,10 @@ fn default_enhanced_rr_stale_ttl() -> Option<u64> {
     Some(360)
 }
 
+fn default_selection_deferral_time() -> u16 {
+    120
+}
+
 fn default_port() -> u16 {
     179
 }
@@ -1365,6 +1369,9 @@ pub struct BgpConfig {
     /// RFC 7313: Max seconds to retain stale routes after BoRR. None = no limit.
     #[serde(default = "default_enhanced_rr_stale_ttl")]
     pub enhanced_rr_stale_ttl: Option<u64>,
+    /// Selection_Deferral_Timer (RFC 4724 Section 4.1), in seconds.
+    #[serde(default = "default_selection_deferral_time")]
+    pub selection_deferral_secs: u16,
     /// BGP-LS operational configuration (RFC 9552).
     #[serde(default)]
     pub bgp_ls: BgpLsConfig,
@@ -1594,6 +1601,7 @@ impl BgpConfig {
                 Setting::SysName(val) => config.sys_name = Some(val.clone()),
                 Setting::SysDescr(val) => config.sys_descr = Some(val.clone()),
                 Setting::EnhancedRrStaleTtl(val) => config.enhanced_rr_stale_ttl = Some(*val),
+                Setting::SelectionDeferralTime(val) => config.selection_deferral_secs = *val,
                 Setting::Originate(route) => config.originate.push(route.as_ref().clone()),
                 _ => {}
             }
@@ -1711,6 +1719,7 @@ impl Default for BgpConfig {
             cluster_id: None,
             llgr: None,
             enhanced_rr_stale_ttl: default_enhanced_rr_stale_ttl(),
+            selection_deferral_secs: default_selection_deferral_time(),
             bgp_ls: BgpLsConfig::default(),
             originate: Vec::new(),
             originate_ls: Vec::new(),
@@ -1761,6 +1770,9 @@ impl BgpConfig {
             if Some(ttl) != default_enhanced_rr_stale_ttl() {
                 settings.push(Setting::EnhancedRrStaleTtl(ttl));
             }
+        }
+        if self.selection_deferral_secs != default_selection_deferral_time() {
+            settings.push(Setting::SelectionDeferralTime(self.selection_deferral_secs));
         }
         for route in &self.originate {
             settings.push(Setting::Originate(Box::new(route.clone())));
@@ -3154,6 +3166,7 @@ service bgp {
         config.sys_name = Some("test-router".to_string());
         config.sys_descr = Some("test-build".to_string());
         config.enhanced_rr_stale_ttl = Some(120);
+        config.selection_deferral_secs = 300;
         config.bgp_ls.instance_id = 99;
         config
             .insert_peer(PeerConfig {
@@ -3182,6 +3195,10 @@ service bgp {
         assert_eq!(reparsed.sys_name, config.sys_name);
         assert_eq!(reparsed.sys_descr, config.sys_descr);
         assert_eq!(reparsed.enhanced_rr_stale_ttl, config.enhanced_rr_stale_ttl);
+        assert_eq!(
+            reparsed.selection_deferral_secs,
+            config.selection_deferral_secs
+        );
         assert_eq!(reparsed.bgp_ls.instance_id, config.bgp_ls.instance_id);
 
         assert_eq!(reparsed.peers.len(), 1);

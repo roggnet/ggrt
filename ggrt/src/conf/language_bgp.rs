@@ -261,6 +261,7 @@ pub enum Setting {
     SysName(String),
     SysDescr(String),
     EnhancedRrStaleTtl(u64),
+    SelectionDeferralTime(u16),
     Address(String),
     RemoteAs(u32),
     Port(u16),
@@ -2001,6 +2002,7 @@ impl fmt::Display for Setting {
             Setting::SysName(v) => write!(f, "sys-name {}", quote_word(v)),
             Setting::SysDescr(v) => write!(f, "sys-descr {}", quote_word(v)),
             Setting::EnhancedRrStaleTtl(v) => write!(f, "enhanced-rr-stale-ttl {}", v),
+            Setting::SelectionDeferralTime(v) => write!(f, "selection-deferral-time {}", v),
             Setting::Address(v) => write!(f, "addr {}", quote_word(v)),
             Setting::RemoteAs(v) => write!(f, "remote-as {}", v),
             Setting::Port(v) => write!(f, "port {}", v),
@@ -2671,6 +2673,7 @@ impl Setting {
             "sys-name" => Setting::SysName(parse_value(key, value)?),
             "sys-descr" => Setting::SysDescr(parse_value(key, value)?),
             "enhanced-rr-stale-ttl" => Setting::EnhancedRrStaleTtl(parse_value(key, value)?),
+            "selection-deferral-time" => Setting::SelectionDeferralTime(parse_value(key, value)?),
             "addr" => Setting::Address(parse_value(key, value)?),
             "remote-as" => Setting::RemoteAs(parse_value(key, value)?),
             "port" => Setting::Port(parse_value(key, value)?),
@@ -4276,6 +4279,7 @@ pub enum TopKey {
     SysName,
     SysDescr,
     EnhancedRrStaleTtl,
+    SelectionDeferralTime,
 }
 
 impl TopKey {
@@ -4293,6 +4297,10 @@ impl TopKey {
                 | (TopKey::SysName, Setting::SysName(_))
                 | (TopKey::SysDescr, Setting::SysDescr(_))
                 | (TopKey::EnhancedRrStaleTtl, Setting::EnhancedRrStaleTtl(_))
+                | (
+                    TopKey::SelectionDeferralTime,
+                    Setting::SelectionDeferralTime(_)
+                )
         )
     }
 
@@ -4308,6 +4316,7 @@ impl TopKey {
             TopKey::SysName,
             TopKey::SysDescr,
             TopKey::EnhancedRrStaleTtl,
+            TopKey::SelectionDeferralTime,
         ]
     }
 
@@ -4323,6 +4332,7 @@ impl TopKey {
             TopKey::SysName => "sys-name",
             TopKey::SysDescr => "sys-descr",
             TopKey::EnhancedRrStaleTtl => "enhanced-rr-stale-ttl",
+            TopKey::SelectionDeferralTime => "selection-deferral-time",
         }
     }
 
@@ -4338,6 +4348,7 @@ impl TopKey {
             TopKey::SysName => ValueKind::String,
             TopKey::SysDescr => ValueKind::String,
             TopKey::EnhancedRrStaleTtl => ValueKind::U64,
+            TopKey::SelectionDeferralTime => ValueKind::U64,
         }
     }
 
@@ -4353,6 +4364,9 @@ impl TopKey {
             TopKey::SysName => "System name advertised in BMP / ops tooling",
             TopKey::SysDescr => "System description string",
             TopKey::EnhancedRrStaleTtl => "Enhanced route refresh stale TTL (seconds)",
+            TopKey::SelectionDeferralTime => {
+                "Longest wait for peers' routes after a restart (seconds)"
+            }
         }
     }
 }
@@ -5278,6 +5292,11 @@ service bgp {
                 Setting::LocalAddr("2001:db8::1".parse().unwrap()),
             ),
             ("hold-time", Some("90"), Setting::HoldTime(90)),
+            (
+                "selection-deferral-time",
+                Some("300"),
+                Setting::SelectionDeferralTime(300),
+            ),
             ("next-hop-self", Some("true"), Setting::NextHopSelf(true)),
             ("passive", Some("false"), Setting::Passive(false)),
             ("rr-client", Some("true"), Setting::RrClient(true)),
