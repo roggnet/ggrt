@@ -13,10 +13,10 @@
 // limitations under the License.
 
 pub(crate) mod config;
-mod deferral;
 mod handle;
 mod krib;
 pub(crate) mod metrics;
+mod restart;
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
 pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
@@ -38,7 +38,7 @@ use crate::bgp::rpki::vrp::VrpTable;
 use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::types::PeerDownReason;
-use crate::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, PRE_OPEN_FORMAT};
+use crate::bgp::wire::msg::{Message, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
@@ -64,10 +64,10 @@ use crate::net::{create_tcp_listener, IpNetwork};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
-use deferral::SelectionDeferral;
 use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
+use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
@@ -595,11 +595,7 @@ pub struct BgpServer {
     pub(crate) prometheus_listener: Option<(PrometheusConfig, JoinHandle<()>)>,
     /// The krib client, and what krib sent us.
     krib: Krib,
-    /// Address families whose routes the kernel preserved over our restart.
-    preserved_afi_safis: AfiSafiMask,
-    /// Set if our routes were still in the kernel at start, until every address
-    /// family is selected.
-    deferral: Option<SelectionDeferral>,
+    restart_mgr: RestartManager,
 }
 
 /// The `service` block this daemon owns in ggrt.conf.
@@ -676,8 +672,7 @@ impl BgpServer {
             telemetry,
             prometheus_listener: None,
             krib: Krib::disconnected(),
-            preserved_afi_safis: AfiSafiMask::NONE,
-            deferral: None,
+            restart_mgr: RestartManager::new(),
         })
     }
 
@@ -1336,7 +1331,7 @@ impl BgpServer {
             peer_rx,
             self.op_tx.clone(),
             local_config,
-            self.preserved_afi_safis,
+            self.restart_mgr.preserved_afi_safis(),
             config,
             self.krib.client.clone(),
         );

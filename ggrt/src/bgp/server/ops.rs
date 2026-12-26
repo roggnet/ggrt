@@ -232,7 +232,7 @@ impl BgpServer {
                 self.clear_stale_afi_safi(peer_ip, afi_safi).await;
             }
             ServerOp::EndOfRib { peer_ip, afi_safi } => {
-                self.handle_end_of_rib(peer_ip, afi_safi);
+                self.restart_mgr.add_eor(peer_ip, afi_safi);
             }
             ServerOp::LlgrTimerExpired { peer_ip, afi_safi } => {
                 info!(%peer_ip, %afi_safi, "LLGR stale timer expired");
@@ -576,7 +576,7 @@ impl BgpServer {
         // Send full loc-rib to the newly established peer
         let mut negotiated_afi_safis = capabilities.afi_safis();
         // The deferred ones are sent once their routes are selected.
-        negotiated_afi_safis.retain(|afi_safi| !self.is_deferred(afi_safi));
+        negotiated_afi_safis.retain(|afi_safi| !self.restart_mgr.is_deferred(afi_safi));
         for afi_safi in &negotiated_afi_safis {
             let start = Instant::now();
             self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
@@ -784,7 +784,7 @@ impl BgpServer {
     ) {
         let afi_safi = AfiSafi::new(afi, safi);
         // Every route is sent once it is selected.
-        if self.is_deferred(&afi_safi) {
+        if self.restart_mgr.is_deferred(&afi_safi) {
             return;
         }
         let Some(peer_info) = self.peers.get_mut(&peer_ip) else {

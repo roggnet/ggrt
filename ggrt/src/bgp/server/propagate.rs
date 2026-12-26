@@ -47,7 +47,7 @@ impl BgpServer {
         let loc = self.rib.loc();
         let changes: Vec<KribChange> = keys
             .iter()
-            .filter(|key| !self.is_deferred(&key.afi_safi()))
+            .filter(|key| !self.restart_mgr.is_deferred(&key.afi_safi()))
             .filter_map(|key| {
                 let best = loc.get_best_path(key);
                 let iface = best
@@ -78,7 +78,7 @@ impl BgpServer {
     /// - rr_client: whether peer is an RR client
     pub(crate) async fn propagate_routes(&mut self, mut delta: RouteDelta) {
         for keys in [&mut delta.changed, &mut delta.best_changed] {
-            keys.retain(|key| !self.is_deferred(&key.afi_safi()));
+            keys.retain(|key| !self.restart_mgr.is_deferred(&key.afi_safi()));
         }
         if !delta.has_changes() {
             return;
@@ -151,7 +151,7 @@ impl BgpServer {
             warn!(?afi, ?safi, "unsupported AFI/SAFI");
             return;
         }
-        if self.is_deferred(&AfiSafi::new(afi, safi)) {
+        if self.restart_mgr.is_deferred(&AfiSafi::new(afi, safi)) {
             return;
         }
         let (

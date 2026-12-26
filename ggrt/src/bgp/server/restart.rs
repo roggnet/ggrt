@@ -24,19 +24,125 @@ use crate::bgp::peer::PeerOp;
 use crate::bgp::table::RouteKey;
 use crate::bgp::wire::msg::AfiSafiMask;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
-use crate::conf::bgp::PeerConfig;
+use crate::conf::bgp::{BgpConfig, PeerConfig};
 use crate::krib::RouteFamilies;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Duration;
 use tokio::time::Instant;
 
-pub(super) struct SelectionDeferral {
+/// Our restart.
+pub(super) struct RestartManager {
+    /// Address families whose routes the kernel preserved.
+    preserved_afi_safis: AfiSafiMask,
+    /// Set until every address family is selected.
+    deferral: Option<SelectionDeferral>,
+}
+
+struct SelectionDeferral {
     started: Instant,
     /// Address families that still wait.
     families: HashSet<AfiSafi>,
     /// End-of-RIBs received since the start.
     eors: HashSet<(IpAddr, AfiSafi)>,
+}
+
+impl RestartManager {
+    pub(super) fn new() -> Self {
+        RestartManager {
+            preserved_afi_safis: AfiSafiMask::NONE,
+            deferral: None,
+        }
+    }
+
+    /// Defers the selection of `families`.
+    fn start(&mut self, preserved_afi_safis: AfiSafiMask, families: HashSet<AfiSafi>) {
+        self.preserved_afi_safis = preserved_afi_safis;
+        self.deferral = Some(SelectionDeferral {
+            started: Instant::now(),
+            families,
+            eors: HashSet::new(),
+        });
+    }
+
+    pub(super) fn preserved_afi_safis(&self) -> AfiSafiMask {
+        self.preserved_afi_safis
+    }
+
+    /// Whether the family's routes aren't selected yet.
+    pub(super) fn is_deferred(&self, afi_safi: &AfiSafi) -> bool {
+        let deferral = self.deferral.as_ref();
+        deferral.is_some_and(|deferral| deferral.families.contains(afi_safi))
+    }
+
+    pub(super) fn add_eor(&mut self, peer_ip: IpAddr, afi_safi: AfiSafi) {
+        if let Some(deferral) = &mut self.deferral {
+            deferral.eors.insert((peer_ip, afi_safi));
+        }
+    }
+
+    /// Families that wait for no peer. None if all of them still wait.
+    fn ready_families(
+        &self,
+        peers: &HashMap<IpAddr, PeerInfo>,
+        config: &BgpConfig,
+    ) -> Option<Vec<AfiSafi>> {
+        let deferral = self.deferral.as_ref()?;
+        let waits_for = |peer_ip: &IpAddr, peer: &PeerInfo, afi_safi: &AfiSafi| {
+            !deferral.eors.contains(&(*peer_ip, *afi_safi))
+                && sends_eor(config, *peer_ip, peer, afi_safi)
+        };
+        let families = deferral.families.iter().copied();
+        let ready: Vec<AfiSafi> = families
+            .filter(|afi_safi| {
+                let mut peers = peers.iter();
+                !peers.any(|(peer_ip, peer)| waits_for(peer_ip, peer, afi_safi))
+            })
+            .collect();
+        let all_wait = ready.is_empty() && !deferral.families.is_empty();
+        (!all_wait).then_some(ready)
+    }
+
+    fn deferred_families(&self) -> Vec<AfiSafi> {
+        let deferral = self.deferral.iter();
+        deferral
+            .flat_map(|deferral| deferral.families.iter().copied())
+            .collect()
+    }
+
+    /// Stops deferring these families. Returns whether none is left.
+    fn finish(&mut self, ready: &[AfiSafi]) -> bool {
+        if let Some(deferral) = &mut self.deferral {
+            deferral
+                .families
+                .retain(|afi_safi| !ready.contains(afi_safi));
+            if !deferral.families.is_empty() {
+                return false;
+            }
+        }
+        self.deferral = None;
+        true
+    }
+}
+
+/// Whether we expect End-of-RIB for the family from the peer. Not without
+/// graceful restart, or if it restarted too (RFC 4724 Section 4.1).
+fn sends_eor(config: &BgpConfig, peer_ip: IpAddr, peer: &PeerInfo, afi_safi: &AfiSafi) -> bool {
+    if peer.admin_state != AdminState::Up {
+        return false;
+    }
+    let conn = peer.established_conn();
+    match conn.and_then(|conn| conn.capabilities.as_ref()) {
+        Some(capabilities) => {
+            let graceful_restart = capabilities.graceful_restart.as_ref();
+            graceful_restart.is_some_and(|capability| !capability.restart_state)
+                && capabilities.supports_afi_safi(afi_safi)
+        }
+        None => {
+            let peer_config = config.find_peer(peer_ip);
+            peer_config.is_some_and(|peer| peer.advertised_afi_safis().contains(afi_safi))
+        }
+    }
 }
 
 /// The unicast AFI/SAFIs of krib's address families.
@@ -55,106 +161,54 @@ impl BgpServer {
     /// Defers route selection if the kernel kept our routes over the restart.
     pub(super) async fn start_deferral(&mut self) {
         let stale_families = self.krib.stale_families().await.unwrap_or_default();
-        self.preserved_afi_safis = unicast_afi_safis(stale_families);
-        if self.preserved_afi_safis.is_empty() {
+        let preserved_afi_safis = unicast_afi_safis(stale_families);
+        if preserved_afi_safis.is_empty() {
             self.krib.converged();
             return;
         }
         info!("routes left in the kernel, waiting for the peers' routes");
         let peers = self.config.peers.iter();
-        self.deferral = Some(SelectionDeferral {
-            started: Instant::now(),
-            families: peers.flat_map(PeerConfig::advertised_afi_safis).collect(),
-            eors: HashSet::new(),
-        });
+        let families = peers.flat_map(PeerConfig::advertised_afi_safis).collect();
+        self.restart_mgr.start(preserved_afi_safis, families);
     }
 
     /// When to stop waiting: the Selection_Deferral_Timer.
     pub(super) fn deferral_deadline(&self) -> Option<Instant> {
-        let deferral = self.deferral.as_ref()?;
+        let deferral = self.restart_mgr.deferral.as_ref()?;
         let secs = self.config.selection_deferral_secs;
         Some(deferral.started + Duration::from_secs(secs.into()))
-    }
-
-    /// Whether the family's routes aren't selected yet.
-    pub(super) fn is_deferred(&self, afi_safi: &AfiSafi) -> bool {
-        let deferral = self.deferral.as_ref();
-        deferral.is_some_and(|deferral| deferral.families.contains(afi_safi))
-    }
-
-    pub(super) fn handle_end_of_rib(&mut self, peer_ip: IpAddr, afi_safi: AfiSafi) {
-        if let Some(deferral) = &mut self.deferral {
-            deferral.eors.insert((peer_ip, afi_safi));
-        }
     }
 
     /// Selects the routes of each family that has nothing left to wait for.
     /// After the last one, krib can delete what is still stale.
     pub(super) fn check_deferral(&mut self) {
-        let (Some(deferral), Some(deadline)) = (&self.deferral, self.deferral_deadline()) else {
+        let Some(deadline) = self.deferral_deadline() else {
             return;
         };
         let expired = Instant::now() >= deadline;
-        let mut done = deferral.families.clone();
-        if !expired {
-            for (peer_ip, peer) in &self.peers {
-                done.retain(|afi_safi| !self.awaits_eor(deferral, *peer_ip, peer, afi_safi));
-            }
-            let waiting = done.is_empty() && !deferral.families.is_empty();
+        let ready = if expired {
+            self.restart_mgr.deferred_families()
+        } else {
+            let ready = self.restart_mgr.ready_families(&self.peers, &self.config);
             // Paths with a pending next hop can't be selected yet.
-            if waiting || self.krib.has_pending_nhs() {
-                return;
+            match ready.filter(|_| !self.krib.has_pending_nhs()) {
+                Some(ready) => ready,
+                None => return,
             }
-        }
-
-        let Some(deferral) = &mut self.deferral else {
-            return;
         };
-        deferral
-            .families
-            .retain(|afi_safi| !done.contains(afi_safi));
-        let finished = deferral.families.is_empty();
-        if finished {
-            self.deferral = None;
-        }
-        for afi_safi in done {
+
+        let finished = self.restart_mgr.finish(&ready);
+        for afi_safi in ready {
             info!(%afi_safi, expired, "selecting routes after the restart");
-            self.select_deferred(afi_safi);
+            self.install_and_advertise(afi_safi);
         }
         if finished {
             self.krib.converged();
         }
     }
 
-    /// Whether the peer still has to send End-of-RIB for the family. We don't
-    /// wait for a peer without graceful restart, or one that restarted too
-    /// (RFC 4724 Section 4.1).
-    fn awaits_eor(
-        &self,
-        deferral: &SelectionDeferral,
-        peer_ip: IpAddr,
-        peer: &PeerInfo,
-        afi_safi: &AfiSafi,
-    ) -> bool {
-        if peer.admin_state != AdminState::Up || deferral.eors.contains(&(peer_ip, *afi_safi)) {
-            return false;
-        }
-        let conn = peer.established_conn();
-        match conn.and_then(|conn| conn.capabilities.as_ref()) {
-            Some(capabilities) => {
-                let graceful_restart = capabilities.graceful_restart.as_ref();
-                graceful_restart.is_some_and(|capability| !capability.restart_state)
-                    && capabilities.supports_afi_safi(afi_safi)
-            }
-            None => {
-                let config = self.config.find_peer(peer_ip);
-                config.is_some_and(|config| config.advertised_afi_safis().contains(afi_safi))
-            }
-        }
-    }
-
     /// Installs and advertises the family's best routes, then sends End-of-RIB.
-    fn select_deferred(&mut self, afi_safi: AfiSafi) {
+    fn install_and_advertise(&mut self, afi_safi: AfiSafi) {
         let routes = self.rib.loc().routes(Some(afi_safi));
         let keys: Vec<RouteKey> = routes.map(|dest| dest.key.clone()).collect();
         self.install_best_routes(&keys);
@@ -188,8 +242,6 @@ mod tests {
     use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_open_types::GracefulRestartCapability;
     use crate::bgp::wire::msg_update::NextHopAddr;
-    use crate::bgp::wire::multiprotocol::{Afi, Safi};
-    use crate::conf::bgp::BgpConfig;
     use crate::krib::{
         self, Gateway, InterfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute,
         MemoryKernel, RouteInstall, Weight,
@@ -232,8 +284,8 @@ mod tests {
                 families: vec![],
             })
         };
-        // (name, the peer's capability, End-of-RIB received, timer in seconds,
-        // routes selected)
+        // (name, the peer's capability, End-of-RIB received,
+        // selection-deferral-time, routes selected)
         let cases = [
             ("no End-of-RIB", graceful_restart(false), false, 120, false),
             ("End-of-RIB", graceful_restart(false), true, 120, true),
@@ -249,9 +301,9 @@ mod tests {
         ];
         let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
         let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
-        for (name, graceful_restart, eor, timer, selected) in cases {
+        for (name, graceful_restart, eor_received, deferral_secs, selected) in cases {
             let mut config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1));
-            config.selection_deferral_secs = timer;
+            config.selection_deferral_secs = deferral_secs;
             config.peers.push(PeerConfig {
                 addr: Some("10.0.0.1".parse().unwrap()),
                 ..Default::default()
@@ -259,7 +311,7 @@ mod tests {
             let mut server = BgpServer::from_config(config).unwrap();
             server.set_krib(restarted_krib().await);
             server.start_deferral().await;
-            assert!(server.deferral.is_some(), "{}", name);
+            assert!(server.restart_mgr.deferral.is_some(), "{}", name);
 
             let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
             let mut peer = PeerInfo::new(false, peer_tx);
@@ -277,10 +329,10 @@ mod tests {
                 .add_local_route(prefix, PathAttrs::local(next_hop))
                 .unwrap();
             server.apply_delta(delta).await;
-            if timer > 0 {
+            if deferral_secs > 0 {
                 // The session isn't up yet.
                 server.check_deferral();
-                assert!(server.is_deferred(&ipv4), "{}", name);
+                assert!(server.restart_mgr.is_deferred(&ipv4), "{}", name);
             }
             server
                 .handle_server_op(ServerOp::PeerStateChanged {
@@ -291,7 +343,7 @@ mod tests {
                 .await;
             assert!(peer_rx.try_recv().is_err(), "{}: sent too early", name);
 
-            if eor {
+            if eor_received {
                 let eor = ServerOp::EndOfRib {
                     peer_ip,
                     afi_safi: ipv4,
@@ -299,7 +351,7 @@ mod tests {
                 server.handle_server_op(eor).await;
             }
             server.check_deferral();
-            assert_eq!(server.deferral.is_none(), selected, "{}", name);
+            assert_eq!(server.restart_mgr.deferral.is_none(), selected, "{}", name);
             let sent_route = matches!(peer_rx.try_recv(), Ok(PeerOp::SendUpdate { .. }));
             let sent_eor = matches!(peer_rx.try_recv(), Ok(PeerOp::LocalRibSent { .. }));
             assert_eq!((sent_route, sent_eor), (selected, selected), "{}", name);
