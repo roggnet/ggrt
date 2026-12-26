@@ -12,21 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Next hop resolution: the neighbors a next hop is reached through.
+//! Next hop resolution: the gateways a next hop is reached through.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use super::kernel::{FibNextHop, FibRouteKind, Neighbor, Via};
-use super::table_route::{Destination, NextHopGroup, Route, RouteTable};
+use super::kernel::{FibNextHop, FibRouteKind, Gateway, Via};
+use super::tbl_route::{Destination, NextHopGroup, Route, RouteTable};
 use super::{InterfaceIndex, NextHop, NextHopState, RouteLookup, Weight};
 
-/// Most neighbors of a route. The kernel has no limit of its own, but a route
-/// must fit in one netlink message: about 1000 IPv6 neighbors.
-pub const MAX_NEIGHBORS: usize = 256;
+/// Most gateways of a route. The kernel has no limit of its own, but a route
+/// must fit in one netlink message: about 1000 IPv6 gateways.
+pub const MAX_GATEWAYS: usize = 256;
 
-/// Largest common denominator of the neighbors' shares, e.g. 6 for 1/2 and
+/// Largest common denominator of the gateways' shares, e.g. 6 for 1/2 and
 /// 1/3. Keeps the math within a u64. Past it, shares are rounded.
 const MAX_SHARE_DENOMINATOR: u64 = 1 << 32;
 
@@ -34,15 +34,15 @@ const MAX_SHARE_DENOMINATOR: u64 = 1 << 32;
 /// chain is.
 const MAX_LOOKUPS: usize = 32;
 
-/// Neighbors, each with its weight against the others.
-pub type Neighbors = BTreeMap<Neighbor, Weight>;
+/// Gateways, each with its weight against the others.
+pub type Gateways = BTreeMap<Gateway, Weight>;
 
 /// What a next hop resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedNextHop {
     Reachable {
         /// Several if the route to it is ECMP. Never empty.
-        neighbors: Neighbors,
+        gateways: Gateways,
         /// 0 if directly connected, else the metric of the kernel's route at
         /// the end.
         metric: u32,
@@ -64,10 +64,10 @@ pub enum ResolvedNextHop {
 }
 
 impl ResolvedNextHop {
-    /// The neighbors to send packets to. None if there are none.
-    pub fn neighbors(&self) -> Option<&Neighbors> {
+    /// The gateways to send packets to. None if there are none.
+    pub fn gateways(&self) -> Option<&Gateways> {
         match self {
-            ResolvedNextHop::Reachable { neighbors, .. } => Some(neighbors),
+            ResolvedNextHop::Reachable { gateways, .. } => Some(gateways),
             ResolvedNextHop::Blackhole { .. }
             | ResolvedNextHop::Unreachable
             | ResolvedNextHop::Loop => None,
@@ -205,7 +205,7 @@ impl<'a> Resolver<'a> {
         lookup: RouteLookup,
         group: &NextHopGroup,
     ) -> Result<ResolvedNextHop, NextHop> {
-        let mut weighted: Vec<(Weight, &Neighbors)> = Vec::new();
+        let mut weighted: Vec<(Weight, &Gateways)> = Vec::new();
         let mut metrics = Vec::new();
         let mut lookups = vec![lookup];
         for (nh, weight) in &group.nhs {
@@ -220,7 +220,7 @@ impl<'a> Resolver<'a> {
                     metric,
                     lookups: nh_lookups,
                 } => {
-                    weighted.extend(resolved.neighbors().map(|neighbors| (*weight, neighbors)));
+                    weighted.extend(resolved.gateways().map(|gateways| (*weight, gateways)));
                     metrics.push(*metric);
                     for lookup in nh_lookups {
                         if lookups.len() <= MAX_LOOKUPS && !lookups.contains(lookup) {
@@ -239,7 +239,7 @@ impl<'a> Resolver<'a> {
             return Ok(ResolvedNextHop::Blackhole { metric, lookups });
         }
         Ok(ResolvedNextHop::Reachable {
-            neighbors: split_weights(&weighted),
+            gateways: split_weights(&weighted),
             metric,
             lookups,
         })
@@ -250,16 +250,16 @@ impl<'a> Resolver<'a> {
     fn through_kernel_route(&self, lookup: RouteLookup, nhs: &[FibNextHop]) -> ResolvedNextHop {
         let mut shares = BTreeMap::new();
         for nh in nhs {
-            let neighbor = match nh.via {
-                Via::Gateway(neighbor) => neighbor,
-                Via::Interface(ifindex) => Neighbor {
+            let gateway = match nh.via {
+                Via::Gateway(gateway) => gateway,
+                Via::Interface(ifindex) => Gateway {
                     addr: lookup.addr,
                     ifindex,
                     onlink: false,
                 },
             };
-            if self.up_ifaces.contains(&neighbor.ifindex) {
-                *shares.entry(neighbor).or_default() += u64::from(nh.weight.get());
+            if self.up_ifaces.contains(&gateway.ifindex) {
+                *shares.entry(gateway).or_default() += u64::from(nh.weight.get());
             }
         }
         if shares.is_empty() {
@@ -267,7 +267,7 @@ impl<'a> Resolver<'a> {
         }
         let connected = nhs.iter().all(|nh| matches!(nh.via, Via::Interface(_)));
         ResolvedNextHop::Reachable {
-            neighbors: to_weights(shares),
+            gateways: to_weights(shares),
             metric: if connected { 0 } else { lookup.metric },
             lookups: vec![lookup],
         }
@@ -288,37 +288,37 @@ fn can_resolve(dest: &Destination, route: &Route, nh: &NextHop) -> bool {
     }
 }
 
-/// The neighbors of several next hops together. Each next hop's weight is
-/// split between its neighbors, by their weights.
-pub fn split_weights(nhs: &[(Weight, &Neighbors)]) -> Neighbors {
+/// The gateways of several next hops together. Each next hop's weight is
+/// split between its gateways, by their weights.
+pub fn split_weights(nhs: &[(Weight, &Gateways)]) -> Gateways {
     let totals: Vec<u64> = nhs
         .iter()
-        .map(|(_, neighbors)| total_weight(neighbors))
+        .map(|(_, gateways)| total_weight(gateways))
         .collect();
     let denominator = totals.iter().fold(1, |denominator, total| {
         lcm(denominator, *total).min(MAX_SHARE_DENOMINATOR)
     });
     let mut shares = BTreeMap::new();
-    for ((weight, neighbors), total) in nhs.iter().zip(totals) {
-        for (neighbor, part) in *neighbors {
+    for ((weight, gateways), total) in nhs.iter().zip(totals) {
+        for (gateway, part) in *gateways {
             let share = u64::from(weight.get()) * u64::from(part.get()) * denominator / total;
-            *shares.entry(*neighbor).or_default() += share;
+            *shares.entry(*gateway).or_default() += share;
         }
     }
     to_weights(shares)
 }
 
-fn total_weight(neighbors: &Neighbors) -> u64 {
-    neighbors
+fn total_weight(gateways: &Gateways) -> u64 {
+    gateways
         .values()
         .map(|weight| u64::from(weight.get()))
         .sum()
 }
 
 /// The smallest weights with the same proportions, rounded if they don't fit
-/// in 1 to 256. Keeps the lowest `MAX_NEIGHBORS`, so it's always the same ones.
-fn to_weights(mut shares: BTreeMap<Neighbor, u64>) -> Neighbors {
-    while shares.len() > MAX_NEIGHBORS {
+/// in 1 to 256. Keeps the lowest `MAX_GATEWAYS`, so it's always the same ones.
+fn to_weights(mut shares: BTreeMap<Gateway, u64>) -> Gateways {
+    while shares.len() > MAX_GATEWAYS {
         shares.pop_last();
     }
     reduce(&mut shares);
@@ -333,12 +333,12 @@ fn to_weights(mut shares: BTreeMap<Neighbor, u64>) -> Neighbors {
     }
     shares
         .into_iter()
-        .map(|(neighbor, share)| (neighbor, Weight::clamped(share)))
+        .map(|(gateway, share)| (gateway, Weight::clamped(share)))
         .collect()
 }
 
 /// Divides the shares by their greatest common divisor.
-fn reduce(shares: &mut BTreeMap<Neighbor, u64>) {
+fn reduce(shares: &mut BTreeMap<Gateway, u64>) {
     let divisor = shares.values().copied().fold(0, gcd).max(1);
     for share in shares.values_mut() {
         *share /= divisor;
@@ -361,13 +361,13 @@ fn lcm(left: u64, right: u64) -> u64 {
 fn on_iface(addr: IpAddr, ifindex: Option<InterfaceIndex>) -> ResolvedNextHop {
     match ifindex {
         Some(ifindex) => {
-            let neighbor = Neighbor {
+            let gateway = Gateway {
                 addr,
                 ifindex,
                 onlink: false,
             };
             ResolvedNextHop::Reachable {
-                neighbors: BTreeMap::from([(neighbor, Weight::ONE)]),
+                gateways: BTreeMap::from([(gateway, Weight::ONE)]),
                 metric: 0,
                 lookups: Vec::new(),
             }
@@ -407,7 +407,8 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::{FibRoute, KernelError};
     use crate::krib::rib::Rib;
-    use crate::krib::table_route::FibState;
+    use crate::krib::tbl_group::NextHopMode;
+    use crate::krib::tbl_route::FibState;
     use crate::krib::{KribChange, ProtocolRoute, RouteProtocol};
 
     fn recursive(addr: &str) -> NextHop {
@@ -436,7 +437,7 @@ mod tests {
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
                 via: gateway.map_or(Via::Interface(ifindex), |gateway| {
-                    Via::Gateway(Neighbor {
+                    Via::Gateway(Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex,
                         onlink: false,
@@ -444,12 +445,13 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
+            nh_group: None,
         }
     }
 
     /// A rib with these routes in the kernel, and interfaces 1 and 3 up.
     fn rib(kernel_routes: Vec<FibRoute>) -> Rib {
-        let mut rib = Rib::new(20);
+        let mut rib = Rib::new(20, NextHopMode::Inline);
         rib.set_up_ifaces(HashSet::from([1, 3].map(iface_index)));
         rib.replace_kernel_routes(kernel_routes);
         rib
@@ -466,13 +468,13 @@ mod tests {
     /// route for `prefix`.
     fn resolved(rib: &mut Rib, prefix: &str) -> Vec<(String, u32)> {
         rib.resolve_next_hops();
-        rib.kernel_route(&prefix.parse().unwrap())
+        rib.route_nhs(&prefix.parse().unwrap())
             .into_iter()
-            .flat_map(|route| route.nhs)
+            .flatten()
             .map(|next_hop| {
                 (
-                    next_hop.neighbor.addr.to_string(),
-                    next_hop.neighbor.ifindex.get(),
+                    next_hop.gateway.addr.to_string(),
+                    next_hop.gateway.ifindex.get(),
                 )
             })
             .collect()
@@ -897,7 +899,7 @@ mod tests {
                 nhs: gateways
                     .iter()
                     .map(|(gateway, share)| FibNextHop {
-                        via: Via::Gateway(Neighbor {
+                        via: Via::Gateway(Gateway {
                             addr: gateway.parse().unwrap(),
                             ifindex: iface_index(1),
                             onlink: false,
@@ -916,11 +918,10 @@ mod tests {
                     .collect(),
             })]);
             rib.resolve_next_hops();
-            let route = rib.kernel_route(&"20.0.0.0/24".parse().unwrap()).unwrap();
-            let written: Vec<(String, u16)> = route
-                .nhs
+            let nhs = rib.route_nhs(&"20.0.0.0/24".parse().unwrap()).unwrap();
+            let written: Vec<(String, u16)> = nhs
                 .iter()
-                .map(|next_hop| (next_hop.neighbor.addr.to_string(), next_hop.weight.get()))
+                .map(|next_hop| (next_hop.gateway.addr.to_string(), next_hop.weight.get()))
                 .collect();
             let expected: Vec<(String, u16)> = expected
                 .iter()
@@ -930,10 +931,11 @@ mod tests {
         }
 
         // Only the weights of the route it goes through change.
-        rib.take_to_write(usize::MAX);
+        rib.take_group_writes(usize::MAX);
+        rib.take_changed_prefixes(usize::MAX);
         let mut other_weights = fib_route("10.255.0.0/16", Some("192.0.2.1"), 1);
         other_weights.nhs.push(FibNextHop {
-            via: Via::Gateway(Neighbor {
+            via: Via::Gateway(Gateway {
                 addr: "192.0.2.2".parse().unwrap(),
                 ifindex: iface_index(1),
                 onlink: false,
@@ -942,32 +944,33 @@ mod tests {
         });
         rib.kernel_route_replaced(other_weights);
         rib.resolve_next_hops();
-        let mut to_write = rib.take_to_write(usize::MAX);
+        rib.take_group_writes(usize::MAX);
+        let mut to_write = rib.take_changed_prefixes(usize::MAX);
         to_write.sort_by_key(|prefix| prefix.to_string());
         let expected = ["10.254.0.0/16", "20.0.0.0/24"].map(|prefix| prefix.parse().unwrap());
         assert_eq!(to_write, expected);
     }
 
-    /// Many next hops whose neighbors have no small common denominator.
+    /// Many next hops whose gateways have no small common denominator.
     #[test]
     fn test_weights_with_large_denominator() {
-        let neighbor = |host: u8| Neighbor {
+        let gateway = |host: u8| Gateway {
             addr: IpAddr::from([192, 0, 2, host]),
             ifindex: iface_index(1),
             onlink: false,
         };
         // Next hop `index` goes half through 192.0.2.1, or nearly.
-        let resolved: Vec<Neighbors> = (100..200)
+        let resolved: Vec<Gateways> = (100..200)
             .map(|index| {
                 BTreeMap::from([
-                    (neighbor(1), Weight::new(index).unwrap()),
-                    (neighbor(2), Weight::new(index + 1).unwrap()),
+                    (gateway(1), Weight::new(index).unwrap()),
+                    (gateway(2), Weight::new(index + 1).unwrap()),
                 ])
             })
             .collect();
-        let nhs: Vec<(Weight, &Neighbors)> = resolved
+        let nhs: Vec<(Weight, &Gateways)> = resolved
             .iter()
-            .map(|neighbors| (Weight::MAX, neighbors))
+            .map(|gateways| (Weight::MAX, gateways))
             .collect();
         let weights: Vec<u16> = split_weights(&nhs)
             .values()
@@ -981,14 +984,12 @@ mod tests {
         let subnet = fib_route("192.168.0.0/16", None, 1);
         let mut rib = rib(vec![subnet]);
         let gateway = |index: usize| format!("192.168.{}.{}", index / 256, index % 256);
-        let nhs = (0..MAX_NEIGHBORS + 50).map(|index| recursive(&gateway(index)));
+        let nhs = (0..MAX_GATEWAYS + 50).map(|index| recursive(&gateway(index)));
         rib.apply(vec![
             set("10.0.0.0/16", nhs.collect()),
             set("20.0.0.0/24", vec![recursive("10.0.0.1")]),
         ]);
-        let expected: Vec<_> = (0..MAX_NEIGHBORS)
-            .map(|index| (gateway(index), 1))
-            .collect();
+        let expected: Vec<_> = (0..MAX_GATEWAYS).map(|index| (gateway(index), 1)).collect();
         for prefix in ["10.0.0.0/16", "20.0.0.0/24"] {
             assert_eq!(resolved(&mut rib, prefix), expected, "{}", prefix);
         }

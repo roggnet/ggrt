@@ -16,15 +16,16 @@
 
 use std::error::Error;
 use std::fmt;
-use std::future::Future;
+use std::future::{self, Future};
 use std::io;
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use tokio::sync::mpsc::WeakUnboundedSender;
 
 use super::iface::{InterfaceIndex, InterfaceInfo};
-use super::{KernelRoute, KribOp, Weight};
+use super::{KernelNextHops, KernelRoute, KribOp, Weight};
 use crate::net::IpNetwork;
 
 /// Wait before opening a new watch socket after an error.
@@ -44,6 +45,9 @@ pub enum KernelEvent {
     RouteDeleted(FibRoute),
     /// Route events were lost. Read routes again.
     RoutesLost,
+    /// Another process changed or deleted next hop groups of ours. Read them
+    /// again.
+    NextHopGroupsChanged,
 }
 
 /// Sends kernel events to krib, in the same queue as its clients' ops. Doesn't
@@ -68,13 +72,64 @@ impl KernelEventSender {
     }
 }
 
-/// A neighbor on an interface, e.g. `192.0.2.1 dev eth0`.
+/// A gateway on an interface, e.g. `via 192.0.2.1 dev eth0`. For a directly
+/// connected next hop, it is the next hop itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Neighbor {
+pub struct Gateway {
     pub addr: IpAddr,
     pub ifindex: InterfaceIndex,
     /// On the link even if no connected subnet covers it.
     pub onlink: bool,
+}
+
+/// The kernel's id of a next hop, e.g. `ip nexthop add id 9 via 192.0.2.1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NextHopId(NonZeroU32);
+
+impl From<NonZeroU32> for NextHopId {
+    fn from(id: NonZeroU32) -> Self {
+        NextHopId(id)
+    }
+}
+
+impl From<NextHopId> for NonZeroU32 {
+    fn from(id: NextHopId) -> Self {
+        id.0
+    }
+}
+
+/// The kernel's id of a next hop group, e.g. `ip route add 10.0.0.0/24 nhid 10`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NextHopGroupId(NonZeroU32);
+
+impl NextHopGroupId {
+    /// None if `id` is 0.
+    pub fn new(id: u32) -> Option<Self> {
+        NonZeroU32::new(id).map(NextHopGroupId)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl From<NonZeroU32> for NextHopGroupId {
+    fn from(id: NonZeroU32) -> Self {
+        NextHopGroupId(id)
+    }
+}
+
+impl From<NextHopGroupId> for NonZeroU32 {
+    fn from(id: NextHopGroupId) -> Self {
+        id.0
+    }
+}
+
+/// A next hop or group of ours in the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextHopObject {
+    NextHop(NextHopId, Gateway),
+    Group(NextHopGroupId, Vec<(NextHopId, Weight)>),
 }
 
 /// How a route in the kernel's table sends traffic, and out of which
@@ -82,7 +137,7 @@ pub struct Neighbor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Via {
     /// To a router, e.g. `via 192.0.2.1 dev eth0`.
-    Gateway(Neighbor),
+    Gateway(Gateway),
     /// Straight out of the interface, e.g. a connected subnet.
     Interface(InterfaceIndex),
 }
@@ -90,7 +145,7 @@ pub enum Via {
 impl Via {
     pub fn ifindex(self) -> InterfaceIndex {
         match self {
-            Via::Gateway(neighbor) => neighbor.ifindex,
+            Via::Gateway(gateway) => gateway.ifindex,
             Via::Interface(ifindex) => ifindex,
         }
     }
@@ -127,13 +182,15 @@ pub struct FibRoute {
     pub kind: FibRouteKind,
     /// Several with ECMP. None unless unicast.
     pub nhs: Vec<FibNextHop>,
+    /// The next hop group it uses, if it is ours.
+    pub nh_group: Option<NextHopGroupId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KernelError {
     /// Gateway not on a connected subnet (ENETUNREACH).
     Unreachable,
-    /// Someone else's route is in the way (EEXIST).
+    /// The prefix or next hop id is already in use (EEXIST).
     Exists,
     /// No such route on delete (ESRCH, ENOENT).
     NotFound,
@@ -145,21 +202,26 @@ pub enum KernelError {
     Io(i32),
 }
 
-/// Our route as the kernel's table has it.
+/// Our route as the kernel's table has it. One with a group has no next hops
+/// of its own.
 pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
+    let nhs = match &route.nhs {
+        KernelNextHops::Group(_) => &[],
+        KernelNextHops::Inline(nhs) => nhs.as_slice(),
+    };
     FibRoute {
         prefix: route.prefix,
         metric,
         ours: true,
         kind: FibRouteKind::Unicast,
-        nhs: route
-            .nhs
+        nhs: nhs
             .iter()
             .map(|next_hop| FibNextHop {
-                via: Via::Gateway(next_hop.neighbor),
+                via: Via::Gateway(next_hop.gateway),
                 weight: next_hop.weight,
             })
             .collect(),
+        nh_group: route.nhs.nh_group(),
     }
 }
 
@@ -217,6 +279,58 @@ pub trait Kernel: Send + 'static {
 
     /// Every route in the main table, ours and others'.
     fn routes(&mut self) -> impl Future<Output = Result<Vec<FibRoute>, KernelError>> + Send;
+
+    /// Every next hop and group of ours. A kernel supports all the next hop
+    /// calls or none: with `Unsupported`, we write each route's gateways with it.
+    fn nh_objects(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<NextHopObject>, KernelError>> + Send {
+        future::ready(Err(KernelError::Unsupported))
+    }
+
+    /// Creates a next hop. `Exists` if the id is taken, also by a group or
+    /// another program.
+    fn create_nh(
+        &mut self,
+        _id: NextHopId,
+        _gateway: &Gateway,
+    ) -> impl Future<Output = Result<(), KernelError>> + Send {
+        future::ready(Err(KernelError::Unsupported))
+    }
+
+    /// Creates a group that routes can use by its id. `Exists` like `create_nh`.
+    fn create_nh_group(
+        &mut self,
+        _id: NextHopGroupId,
+        _members: &[(NextHopId, Weight)],
+    ) -> impl Future<Output = Result<(), KernelError>> + Send {
+        future::ready(Err(KernelError::Unsupported))
+    }
+
+    /// Replaces the next hops of a group. That moves every route that uses it.
+    fn replace_nh_group(
+        &mut self,
+        _id: NextHopGroupId,
+        _members: &[(NextHopId, Weight)],
+    ) -> impl Future<Output = Result<(), KernelError>> + Send {
+        future::ready(Err(KernelError::Unsupported))
+    }
+
+    /// Deletes a next hop that no group has. `NotFound` if it is gone.
+    fn delete_nh(
+        &mut self,
+        _id: NextHopId,
+    ) -> impl Future<Output = Result<(), KernelError>> + Send {
+        future::ready(Err(KernelError::Unsupported))
+    }
+
+    /// Deletes a group that no route uses. `NotFound` if it is gone.
+    fn delete_nh_group(
+        &mut self,
+        _id: NextHopGroupId,
+    ) -> impl Future<Output = Result<(), KernelError>> + Send {
+        future::ready(Err(KernelError::Unsupported))
+    }
 
     /// Every interface and its addresses.
     fn ifaces(&mut self) -> impl Future<Output = Result<Vec<InterfaceInfo>, KernelError>> + Send;

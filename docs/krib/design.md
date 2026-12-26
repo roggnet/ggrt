@@ -43,10 +43,12 @@ How our routes look in the kernel.
   metric, even someone else's. Their routes at other metrics stay.
 - Others' routes never take part in selection. The kernel picks between
   theirs and ours by metric.
+- On Linux 5.3+ our routes point to next hop objects, which are ours too:
+  see [Next hop objects](#next-hop-objects).
 - An IPv4 route with an IPv6 gateway uses `RTA_VIA` (Linux 5.2+).
-- On carrier loss the kernel keeps routes through the link, flagged
+- On carrier loss the kernel keeps routes with their own gateway, flagged
   `linkdown`. `net.ipv4.conf.all.ignore_routes_with_linkdown=1` makes it
-  skip them.
+  skip them. Next hop objects on the link are deleted, as when it goes down.
 
 ## Interfaces
 
@@ -114,14 +116,14 @@ struct NextHopGroup {                 // shared by routes with the same next hop
 
 enum FibRouteKind { Unicast, Blackhole, Unreachable, Prohibit }
 
-struct Neighbor {                     // an address on an interface
+struct Gateway {                      // via 192.0.2.1 dev eth0
     addr: IpAddr,
     ifindex: InterfaceIndex,
     onlink: bool,                     // on the link even if no connected subnet covers it
 }
 
 enum Via {
-    Gateway(Neighbor),                // to a router: via 192.0.2.1 dev eth0
+    Gateway(Gateway),                 // to a router: via 192.0.2.1 dev eth0
     Interface(InterfaceIndex),        // straight out of the interface: dev eth0
 }
 
@@ -130,7 +132,10 @@ struct FibNextHop {
     weight: Weight,
 }
 
-enum FibState { NotInstalled, Installed, Failed(KernelError) }
+struct NextHopGroupId(NonZeroU32);    // the kernel's id of a next hop group
+
+// Installed has the group our route points to, if any
+enum FibState { NotInstalled, Installed(Option<NextHopGroupId>), Failed(KernelError) }
 
 enum KernelError { Unreachable, Exists, NotFound, Permission, Unsupported, Io(i32) }
 ```
@@ -203,7 +208,9 @@ while a prefix is in to_resolve:
   for each next hop inside it:
     resolve the next hop again
     if the result is the same: nothing to do
-    else: add the routes that use it to to_resolve and to_write
+    else:
+      add the routes that use it to to_resolve
+      if its gateways changed: mark the groups that have it as changed
 ```
 
 The table can have a million routes, so we don't search all of it on every
@@ -235,18 +242,30 @@ A prefix of ours must be written to the kernel when:
 - one of its next hops resolves differently,
 - or the kernel lost or changed our route.
 
+With [next hop objects](#next-hop-objects), a next hop that resolves
+differently usually doesn't change the routes. krib changes the group
+instead.
+
 krib repeats these steps:
 
 1. Read every message that is waiting: route changes from BGP, and events
    from the kernel. They share one queue and are handled in the order they
    came. Update the table.
 2. Resolve the next hops that those changes affect.
-3. Write up to 1000 of the prefixes in `to_write` to the kernel.
+3. Write one batch to the kernel, the first of these that has any:
+   1. Next hop groups that changed, up to 1000. Routes point to them, so they
+      go first.
+   2. Routes, up to 1000.
+   3. Deletes of next hop groups that no route uses anymore.
+
+The rib picks the batch, and the task only writes it and reports the results.
+Without next hop objects there are no groups to write: when a group's gateways
+change, its routes are written instead.
 
 Why only 1000: BGP can send a million routes at once, and writing them all
-takes a while. By stopping every 1000, krib sees new changes in between. If
-BGP changes `10.0.0.0/24` five times before its turn comes, we write it
-once, with the last route.
+takes a while. By stopping after each batch, krib sees new changes in
+between. If BGP changes `10.0.0.0/24` five times before its turn comes, we
+write it once, with the last route.
 
 | Selected and resolved | In the kernel | Write |
 |---|---|---|
@@ -279,9 +298,9 @@ deleted.
 
 ### Startup and shutdown
 
-- Startup deletes any routes of ours left from a crash, at any metric. If
-  we don't have permission to delete them, the daemon exits.
-- Shutdown deletes every route we installed.
+- Startup deletes any routes and next hop objects of ours left from a crash,
+  at any metric. If we don't have permission to delete them, the daemon exits.
+- Shutdown deletes every route and next hop object we installed.
 
 So after a restart we can't forward traffic until BGP has learned its routes
 again. We tell our peers that with the graceful restart capability (RFC 4724
@@ -317,9 +336,9 @@ flowchart LR
 
 ### What we write to the kernel
 
-The kernel doesn't get our next hops. It gets the neighbors they are reached
-through: the gateway, or the next hop itself if it is directly connected. Say
-we have:
+The kernel doesn't get our next hops. It gets the gateways they are reached
+through. If a next hop is directly connected, it is its own gateway. Say we
+have:
 
 | Route | From | Next hops |
 |---|---|---|
@@ -327,10 +346,10 @@ we have:
 | `10.255.0.0/16` | OSPF | gateways `192.0.2.1` and `192.0.2.2`, weight 1 each |
 | `192.0.2.0/24` | connected | eth0 |
 
-A next hop's weight is split between its neighbors. `10.255.0.1` has two, so
+A next hop's weight is split between its gateways. `10.255.0.1` has two, so
 each gets half of 3:
 
-| Next hop | Neighbor | Share | Weight we write |
+| Next hop | Gateway | Share | Weight we write |
 |---|---|---|---|
 | `10.255.0.1` | `192.0.2.1` | 1.5 | 3 |
 | `10.255.0.1` | `192.0.2.2` | 1.5 | 3 |
@@ -343,13 +362,13 @@ same proportions. `10.255.0.1` gets 6 of 8, the 75% that BGP asked for.
   between them. If only those weights change, we write our route again.
 - Linux accepts weights from 1 to 256. If the numbers don't fit, we scale
   them down and round, but never below 1.
-- A route has at most 256 neighbors. If there are more, we keep the lowest
+- A route has at most 256 gateways. If there are more, we keep the lowest
   addresses, so it is always the same ones.
 
-Two next hops can be reached through the same neighbor. Say BGP's second next hop is
+Two next hops can be reached through the same gateway. Say BGP's second next hop is
 `192.0.2.1` instead of `192.0.2.7`:
 
-| Next hop | Neighbor | Share |
+| Next hop | Gateway | Share |
 |---|---|---|
 | `10.255.0.1` | `192.0.2.1` | 1.5 |
 | `10.255.0.1` | `192.0.2.2` | 1.5 |
@@ -357,6 +376,108 @@ Two next hops can be reached through the same neighbor. Say BGP's second next ho
 
 We don't write `192.0.2.1` twice. We add its shares, 1.5 + 1 = 2.5, and
 write `192.0.2.1` with weight 5 and `192.0.2.2` with weight 3.
+
+### Next hop objects
+
+On Linux 5.3 and later, a route doesn't have to contain its gateway. It can point
+to a group, and the group to one or more next hops. Linux calls these next hop
+objects.
+
+Say 100,000 BGP routes have next hop `10.255.0.1`, which is reached through
+`192.0.2.1`. krib writes one next hop, one group, and the routes:
+
+```
+ip nexthop add id 210000000 via 192.0.2.1 dev eth0 protocol 210
+ip nexthop add id 210000001 group 210000000 protocol 210
+ip route add 20.0.0.0/24 nhid 210000001 proto 210 metric 20
+...
+```
+
+When OSPF moves `10.255.0.1` to gateway `192.0.2.9`, two writes move all
+100,000 routes:
+
+```
+ip nexthop add id 210000002 via 192.0.2.9 dev eth0 protocol 210
+ip nexthop replace id 210000001 group 210000002 protocol 210
+```
+
+A route always points to a group, even if there is only one gateway.
+
+**Sharing groups.** BGP next hops with the same gateways and weights share one
+group. If 1000 BGP next hops are all reached through `192.0.2.1`, one write moves
+all their routes. This matters for IPv4, as the kernel walks its whole route
+table each time a group changes.
+
+- If only some of those 1000 move, they get another group, and we rewrite their
+  routes. The others keep theirs.
+- Two groups can end up the same. Say `10.255.0.1` is reached through
+  `192.0.2.1`, and `10.255.0.2` through `192.0.2.9`, so each has its own group.
+  Then `192.0.2.1` fails, and OSPF moves `10.255.0.1` to `192.0.2.9` too. We
+  change its group, which is one write, and now both groups have `192.0.2.9`.
+  The kernel allows that. We don't merge them, as every route of one would have
+  to be rewritten to point to the other.
+
+**Writing them.**
+
+- We write next hops first, then groups, then routes. We delete a group after
+  the last route that uses it.
+- All programs on the host share the ids. Ours start at 210000000. If another
+  program has an id already, we take the next one.
+- If the kernel refuses a group, no route that points to it can be installed.
+  All of them become `Failed`, and we delete any that are in the kernel, as
+  they would still use the old gateway. We try the group again when its gateways
+  change, and on every interface event.
+
+**What we remember.** krib thinks in gateways, such as `192.0.2.1` on `eth0`,
+but a group in the kernel lists its next hops by id. So krib keeps a record of
+what we have in the kernel:
+
+```rust
+struct InstalledNextHops {
+    nh_by_gateway: HashMap<Gateway, InstalledNextHop>,
+    gateways_by_group: HashMap<NextHopGroupId, Vec<Gateway>>,
+}
+
+struct InstalledNextHop {
+    id: NextHopId,                    // the kernel's id of this next hop
+    groups: usize,                    // how many groups have it: at 0 we delete it
+}
+```
+
+In the example above, after OSPF moves `10.255.0.1` to `192.0.2.9`:
+
+1. `192.0.2.9` isn't in `nh_by_gateway`, so we create a next hop for it, with
+   id 210000002. If another group had one already, we would use that id.
+2. We replace group 210000001, which now lists 210000002.
+3. `gateways_by_group` says that the group had `192.0.2.1` before. No other
+   group has it, so we delete that next hop from the kernel.
+
+After a link or address event, we read our next hops and groups from the kernel
+and replace this record with what we find.
+
+**When a link goes down** or loses carrier, the kernel deletes the next hops on
+it. Say 100,000 routes use a group whose only next hop is `192.0.2.1` on `eth0`,
+and `eth0` goes down and comes straight back up:
+
+1. `eth0` goes down. The kernel deletes the next hop, the group, as it is now
+   empty, and the 100,000 routes that use the group. It doesn't tell us that the
+   next hop and the group are gone.
+2. `eth0` comes back up. The kernel doesn't restore any of them.
+3. krib hears that `eth0` changed. But when it looks, `eth0` is up with the
+   same addresses as before, as if nothing had happened.
+
+So after every link or address event, krib asks the kernel which of its groups
+and next hops still exist. Here they are missing, so krib writes the next hop,
+the group and the 100,000 routes again.
+
+If the group also had a next hop on `eth1`, the group and its routes would stay
+and use only `eth1`. krib then writes only the missing next hop and the group.
+
+krib does the same when another program changes or deletes our groups or next
+hops. The check is quick, as there are far fewer of them than routes.
+
+**On older Linux**, we write the gateways into each route, and write every route
+again when they change.
 
 ## Next hop resolution
 
@@ -514,7 +635,7 @@ see [When a route changes](#when-a-route-changes).
 ### The algorithm
 
 ```
-answers = {}      # for each next hop: its neighbors, BLACKHOLE, UNREACHABLE or LOOP
+answers = {}      # for each next hop: its gateways, BLACKHOLE, UNREACHABLE or LOOP
 
 resolve(next_hop):
   waiting = [next_hop]      # next hops that still need an answer
@@ -535,7 +656,7 @@ resolve(next_hop):
 
     else if route is from the kernel:
       if one of its interfaces is up:
-        answers[current] = neighbors of route
+        answers[current] = gateways of route
       else:
         skip route for current, and try the next one
 
@@ -546,8 +667,8 @@ resolve(next_hop):
         add that next hop to waiting, to resolve it first
       else if the answer of a next hop of route is LOOP:
         answers[current] = LOOP
-      else if a next hop of route has neighbors:
-        answers[current] = neighbors of all next hops of route
+      else if a next hop of route has gateways:
+        answers[current] = gateways of all next hops of route
       else if the answer of a next hop of route is BLACKHOLE:
         answers[current] = BLACKHOLE
       else:
@@ -577,7 +698,7 @@ resolve `10.9.0.1` for the first one, and use the same answer for the second.
 
 We compare each answer with the one the rib saved last time. If it is the
 same, there is nothing to do. If it is different, the rib saves the new one.
-If the neighbors changed, we write every route that uses this next hop again.
+If the gateways changed, we write every route that uses this next hop again.
 If the next hop is tracked and its state changed, we tell BGP.
 
 `answers` is only for one round. The next change may make its answers wrong,
@@ -594,6 +715,13 @@ pub trait Kernel: Send + 'static {
     async fn delete_routes(&mut self, metric: u32, prefixes: &[IpNetwork]) -> Vec<Result<(), KernelError>>;
     async fn delete_all_routes(&mut self) -> Result<(), KernelError>; // ours, any metric
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError>;
+    // next hops and groups; Unsupported by default
+    async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError>;
+    async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError>;
+    async fn create_nh_group(&mut self, id: NextHopGroupId, members: &[(NextHopId, Weight)]) -> Result<(), KernelError>;
+    async fn replace_nh_group(&mut self, id: NextHopGroupId, members: &[(NextHopId, Weight)]) -> Result<(), KernelError>;
+    async fn delete_nh(&mut self, id: NextHopId) -> Result<(), KernelError>;
+    async fn delete_nh_group(&mut self, id: NextHopGroupId) -> Result<(), KernelError>;
     async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError>;
     fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError>;
 }
@@ -604,17 +732,25 @@ pub enum KernelEvent {
     RouteReplaced(FibRoute), // took the place of one with its prefix and metric
     RouteDeleted(FibRoute),
     RoutesLost,             // ENOBUFS: read everything again
+    NextHopGroupsChanged,   // another process changed ours: read them again
 }
 ```
 
-- Calls take a list and return one result per item, in order.
+- Route writes take a list and return one result per route, in order.
 - Main table only. Every route carries our protocol ID.
+- A kernel supports all the next hop calls or none. It only creates, replaces
+  and deletes what it is told to. Picking ids, sharing next hops between groups
+  and deleting unused ones is the same for every OS, and done by krib.
+- With `nh_objects`, krib finds out at startup how to write routes. If it works,
+  routes point to groups, and one write moves all routes of a group. If it
+  fails, each route has its own gateways, and krib writes every route again
+  when they change.
 
 | Implementation | Notes |
 |---|---|
 | Linux | netlink over `libc`, no crate. One route per request, ACK before the next. The event socket filters out echoes of our own writes and has a 32 MB buffer. |
 | FreeBSD | interfaces and their events over the routing socket. Route calls fail with `Unsupported`. |
-| Memory | a map of routes for tests, with injected errors, others' routes and lost events. |
+| Memory | a map of routes for tests, with injected errors, others' routes and lost events. Next hops and groups are optional. |
 
 ## BGP
 

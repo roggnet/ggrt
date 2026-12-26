@@ -1,0 +1,435 @@
+// Copyright 2026 ggrt Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! In-memory kernel, for tests and dry runs.
+
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::iface::InterfaceInfo;
+use super::kernel::{
+    fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, KernelEventSender,
+    NextHopGroupId, NextHopId, NextHopObject,
+};
+use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
+use crate::net::IpNetwork;
+
+#[derive(Default)]
+struct MemoryState {
+    /// Our routes and their metrics.
+    routes: HashMap<IpNetwork, (KernelRoute, u32)>,
+    /// Other programs' routes, by prefix and metric.
+    others: HashMap<(IpNetwork, u32), FibRoute>,
+    errors: HashMap<IpNetwork, KernelError>,
+    ifaces: Vec<InterfaceInfo>,
+    subscribers: Vec<KernelEventSender>,
+    /// Our next hops and groups. None if not supported.
+    nh_objects: Option<MemoryNextHops>,
+    /// Ids of other programs' next hops and groups.
+    taken_nh_ids: HashSet<NonZeroU32>,
+    /// By gateway, why its next hop is refused.
+    gateway_errors: HashMap<IpAddr, KernelError>,
+    nh_group_error: Option<KernelError>,
+    /// Routes written since the start.
+    route_writes: usize,
+}
+
+#[derive(Default)]
+struct MemoryNextHops {
+    nhs: HashMap<NextHopId, Gateway>,
+    groups: HashMap<NextHopGroupId, Vec<(NextHopId, Weight)>>,
+}
+
+/// Kernel routes kept in memory. Clones share the same state.
+#[derive(Clone, Default)]
+pub struct MemoryKernel {
+    state: Arc<Mutex<MemoryState>>,
+}
+
+impl MemoryKernel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A kernel that has next hop groups.
+    pub fn with_nh_groups() -> Self {
+        let kernel = Self::default();
+        kernel.lock().nh_objects = Some(MemoryNextHops::default());
+        kernel
+    }
+
+    /// The next hop groups we wrote.
+    pub fn nh_groups(&self) -> HashMap<NextHopGroupId, Vec<KernelNextHop>> {
+        let state = self.lock();
+        let Some(MemoryNextHops { nhs, groups }) = &state.nh_objects else {
+            return HashMap::new();
+        };
+        let groups = groups.iter().map(|(id, members)| {
+            let members = members.iter().filter_map(|(nh_id, weight)| {
+                let gateway = *nhs.get(nh_id)?;
+                let weight = *weight;
+                Some(KernelNextHop { gateway, weight })
+            });
+            (*id, members.collect())
+        });
+        groups.collect()
+    }
+
+    /// The gateway of each next hop we wrote.
+    pub fn nh_gateways(&self) -> Vec<Gateway> {
+        let state = self.lock();
+        let nhs = state.nh_objects.iter().flat_map(|objects| &objects.nhs);
+        nhs.map(|(_, gateway)| *gateway).collect()
+    }
+
+    /// Another program takes an id for a next hop or group.
+    pub fn take_nh_id(&self, id: NonZeroU32) {
+        self.lock().taken_nh_ids.insert(id);
+    }
+
+    /// Refuses next hops for a gateway with `error`, or stops refusing them
+    /// with `None`.
+    pub fn set_gateway_error(&self, addr: IpAddr, error: Option<KernelError>) {
+        let mut state = self.lock();
+        match error {
+            Some(error) => state.gateway_errors.insert(addr, error),
+            None => state.gateway_errors.remove(&addr),
+        };
+    }
+
+    /// How many routes were written since the start.
+    pub fn route_writes(&self) -> usize {
+        self.lock().route_writes
+    }
+
+    /// Fails every write of a next hop group with `error`, or stops failing
+    /// with `None`.
+    pub fn set_nh_group_error(&self, error: Option<KernelError>) {
+        self.lock().nh_group_error = error;
+    }
+
+    /// Deletes the next hops for a gateway, as the kernel does when its link
+    /// goes down: with no event.
+    pub fn remove_gateway(&self, addr: IpAddr) {
+        self.lock().delete_nhs(|_, gateway| gateway.addr == addr);
+    }
+
+    /// Installed routes.
+    pub fn routes(&self) -> HashMap<IpNetwork, KernelRoute> {
+        let state = self.lock();
+        let routes = state.routes.iter();
+        routes
+            .map(|(prefix, (route, _))| (*prefix, route.clone()))
+            .collect()
+    }
+
+    /// The next hops of each installed route, from its group if it has one.
+    pub fn route_nhs(&self) -> HashMap<IpNetwork, Vec<KernelNextHop>> {
+        let groups = self.nh_groups();
+        let routes = self.routes().into_iter();
+        routes
+            .map(|(prefix, route)| match route.nhs {
+                KernelNextHops::Group(id) => (prefix, groups.get(&id).cloned().unwrap_or_default()),
+                KernelNextHops::Inline(nhs) => (prefix, nhs),
+            })
+            .collect()
+    }
+
+    /// The metric of the installed route for `prefix`.
+    pub fn metric(&self, prefix: &IpNetwork) -> Option<u32> {
+        self.lock().routes.get(prefix).map(|(_, metric)| *metric)
+    }
+
+    /// Removes our route, as the kernel does when a link goes down: with no
+    /// event.
+    pub fn remove_route(&self, prefix: &IpNetwork) {
+        self.lock().routes.remove(prefix);
+    }
+
+    /// Deletes our route as another program does, with an event.
+    pub fn delete_route_by_other(&self, prefix: &IpNetwork) {
+        let mut state = self.lock();
+        if let Some((route, metric)) = state.routes.remove(prefix) {
+            let deleted = fib_route(&route, metric);
+            state.notify(KernelEvent::RouteDeleted(deleted));
+        }
+    }
+
+    /// Adds or replaces another program's route, with an event if `notify`.
+    pub fn add_other_route(&self, route: FibRoute, notify: bool) {
+        let mut state = self.lock();
+        let replaced = state
+            .others
+            .insert((route.prefix, route.metric), route.clone());
+        if notify {
+            state.notify(match replaced {
+                Some(_) => KernelEvent::RouteReplaced(route),
+                None => KernelEvent::RouteAdded(route),
+            });
+        }
+    }
+
+    /// Deletes another program's route, with an event if `notify`.
+    pub fn delete_other_route(&self, prefix: IpNetwork, metric: u32, notify: bool) {
+        let mut state = self.lock();
+        if let Some(route) = state.others.remove(&(prefix, metric)) {
+            if notify {
+                state.notify(KernelEvent::RouteDeleted(route));
+            }
+        }
+    }
+
+    /// Tells subscribers that another program changed our next hop groups.
+    pub fn nh_groups_changed(&self) {
+        self.lock().notify(KernelEvent::NextHopGroupsChanged);
+    }
+
+    /// Tells subscribers that route events were lost, as on `ENOBUFS`.
+    pub fn lose_route_events(&self) {
+        self.lock().notify(KernelEvent::RoutesLost);
+    }
+
+    /// Fails every add of `prefix` with `error`, or stops failing with `None`.
+    /// `Permission` also fails the startup delete.
+    pub fn set_error(&self, prefix: IpNetwork, error: Option<KernelError>) {
+        let mut state = self.lock();
+        match error {
+            Some(error) => state.errors.insert(prefix, error),
+            None => state.errors.remove(&prefix),
+        };
+    }
+
+    /// Replaces the interfaces and tells subscribers.
+    pub fn set_ifaces(&self, ifaces: Vec<InterfaceInfo>) {
+        let mut state = self.lock();
+        state.ifaces = ifaces;
+        state.notify(KernelEvent::InterfacesChanged);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, MemoryState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl MemoryState {
+    fn notify(&mut self, event: KernelEvent) {
+        self.subscribers
+            .retain(|events_tx| events_tx.send(event.clone()));
+    }
+
+    /// Fails if another next hop or group has the id.
+    fn check_nh_id(&self, id: NonZeroU32) -> Result<(), KernelError> {
+        let ours = self.nh_objects.as_ref().is_some_and(|objects| {
+            objects.nhs.contains_key(&NextHopId::from(id))
+                || objects.groups.contains_key(&NextHopGroupId::from(id))
+        });
+        if ours || self.taken_nh_ids.contains(&id) {
+            return Err(KernelError::Exists);
+        }
+        Ok(())
+    }
+
+    fn write_nh_group(
+        &mut self,
+        id: NextHopGroupId,
+        members: &[(NextHopId, Weight)],
+    ) -> Result<(), KernelError> {
+        if let Some(error) = &self.nh_group_error {
+            return Err(error.clone());
+        }
+        let objects = self.nh_objects.as_mut().ok_or(KernelError::Unsupported)?;
+        let known = members
+            .iter()
+            .all(|(nh_id, _)| objects.nhs.contains_key(nh_id));
+        if members.is_empty() || !known {
+            return Err(KernelError::Io(libc::EINVAL));
+        }
+        objects.groups.insert(id, members.to_vec());
+        Ok(())
+    }
+
+    /// Deletes next hops, also from the groups that have them, like Linux. A
+    /// group left empty goes away, and the routes that use it.
+    fn delete_nhs(&mut self, delete: impl Fn(&NextHopId, &Gateway) -> bool) {
+        let Some(MemoryNextHops { nhs, groups }) = &mut self.nh_objects else {
+            return;
+        };
+        nhs.retain(|id, gateway| !delete(id, gateway));
+        groups.retain(|_, members| {
+            members.retain(|(nh_id, _)| nhs.contains_key(nh_id));
+            !members.is_empty()
+        });
+        self.delete_routes_without_group();
+    }
+
+    fn delete_routes_without_group(&mut self) {
+        let Some(MemoryNextHops { groups, .. }) = &self.nh_objects else {
+            return;
+        };
+        self.routes.retain(|_, (route, _)| {
+            route
+                .nhs
+                .nh_group()
+                .is_none_or(|id| groups.contains_key(&id))
+        });
+    }
+}
+
+impl Kernel for MemoryKernel {
+    async fn add_routes(
+        &mut self,
+        metric: u32,
+        routes: &[KernelRoute],
+    ) -> Vec<Result<(), KernelError>> {
+        let mut state = self.lock();
+        routes
+            .iter()
+            .map(|route| {
+                if let Some(error) = state.errors.get(&route.prefix) {
+                    return Err(error.clone());
+                }
+                let objects = state.nh_objects.as_ref();
+                if let KernelNextHops::Group(id) = route.nhs {
+                    if !objects.is_some_and(|objects| objects.groups.contains_key(&id)) {
+                        return Err(KernelError::Io(libc::EINVAL));
+                    }
+                }
+                state.route_writes += 1;
+                state.routes.insert(route.prefix, (route.clone(), metric));
+                Ok(())
+            })
+            .collect()
+    }
+
+    /// A route with another metric is not ours to delete: `NotFound`.
+    async fn delete_routes(
+        &mut self,
+        metric: u32,
+        prefixes: &[IpNetwork],
+    ) -> Vec<Result<(), KernelError>> {
+        let mut state = self.lock();
+        prefixes
+            .iter()
+            .map(|prefix| match state.routes.get(prefix) {
+                Some((_, installed)) if *installed == metric => {
+                    state.routes.remove(prefix);
+                    Ok(())
+                }
+                _ => Err(KernelError::NotFound),
+            })
+            .collect()
+    }
+
+    async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
+        let mut state = self.lock();
+        let prefixes: Vec<IpNetwork> = state.routes.keys().copied().collect();
+        for prefix in prefixes {
+            match state.errors.get(&prefix) {
+                Some(KernelError::Permission) => return Err(KernelError::Permission),
+                Some(_) => {}
+                None => {
+                    state.routes.remove(&prefix);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
+        let state = self.lock();
+        let ours = state
+            .routes
+            .values()
+            .map(|(route, metric)| fib_route(route, *metric));
+        Ok(ours.chain(state.others.values().cloned()).collect())
+    }
+
+    async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
+        let state = self.lock();
+        let objects = state.nh_objects.as_ref().ok_or(KernelError::Unsupported)?;
+        let nhs = objects
+            .nhs
+            .iter()
+            .map(|(id, gateway)| NextHopObject::NextHop(*id, *gateway));
+        let groups = objects
+            .groups
+            .iter()
+            .map(|(id, members)| NextHopObject::Group(*id, members.clone()));
+        Ok(nhs.chain(groups).collect())
+    }
+
+    async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError> {
+        let mut state = self.lock();
+        state.check_nh_id(id.into())?;
+        if let Some(error) = state.gateway_errors.get(&gateway.addr) {
+            return Err(error.clone());
+        }
+        let objects = state.nh_objects.as_mut().ok_or(KernelError::Unsupported)?;
+        objects.nhs.insert(id, *gateway);
+        Ok(())
+    }
+
+    async fn create_nh_group(
+        &mut self,
+        id: NextHopGroupId,
+        members: &[(NextHopId, Weight)],
+    ) -> Result<(), KernelError> {
+        let mut state = self.lock();
+        state.check_nh_id(id.into())?;
+        state.write_nh_group(id, members)
+    }
+
+    async fn replace_nh_group(
+        &mut self,
+        id: NextHopGroupId,
+        members: &[(NextHopId, Weight)],
+    ) -> Result<(), KernelError> {
+        let mut state = self.lock();
+        let objects = state.nh_objects.as_ref().ok_or(KernelError::Unsupported)?;
+        if !objects.groups.contains_key(&id) {
+            return Err(KernelError::NotFound);
+        }
+        state.write_nh_group(id, members)
+    }
+
+    async fn delete_nh(&mut self, id: NextHopId) -> Result<(), KernelError> {
+        let mut state = self.lock();
+        let objects = state.nh_objects.as_ref().ok_or(KernelError::Unsupported)?;
+        if !objects.nhs.contains_key(&id) {
+            return Err(KernelError::NotFound);
+        }
+        state.delete_nhs(|nh_id, _| *nh_id == id);
+        Ok(())
+    }
+
+    /// Deletes the routes that use it too, like Linux.
+    async fn delete_nh_group(&mut self, id: NextHopGroupId) -> Result<(), KernelError> {
+        let mut state = self.lock();
+        let objects = state.nh_objects.as_mut().ok_or(KernelError::Unsupported)?;
+        objects.groups.remove(&id).ok_or(KernelError::NotFound)?;
+        state.delete_routes_without_group();
+        Ok(())
+    }
+
+    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
+        Ok(self.lock().ifaces.clone())
+    }
+
+    fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
+        self.lock().subscribers.push(events_tx);
+        Ok(())
+    }
+}

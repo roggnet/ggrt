@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError};
+use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId};
 use super::{InterfaceIndex, NextHop, RouteProtocol, Weight};
 use crate::net::prefix::PrefixMap;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
@@ -85,9 +85,24 @@ impl From<FibRoute> for Route {
 pub enum FibState {
     #[default]
     NotInstalled,
-    Installed,
+    /// With the next hop group it points to, if any.
+    Installed(Option<NextHopGroupId>),
     /// The kernel refused it.
     Failed(KernelError),
+}
+
+impl FibState {
+    pub fn is_installed(&self) -> bool {
+        matches!(self, FibState::Installed(_))
+    }
+
+    /// The next hop group our route in the kernel points to.
+    pub fn nh_group(&self) -> Option<NextHopGroupId> {
+        match self {
+            FibState::Installed(id) => *id,
+            FibState::NotInstalled | FibState::Failed(_) => None,
+        }
+    }
 }
 
 /// Everything about a prefix.
@@ -290,6 +305,7 @@ impl RouteTable {
                     ours: false,
                     kind: *kind,
                     nhs: nhs.clone(),
+                    nh_group: None,
                 }),
                 Route::Protocol { .. } => None,
             })
@@ -300,14 +316,14 @@ impl RouteTable {
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::kernel::{Neighbor, Via};
+    use crate::krib::kernel::{Gateway, Via};
 
     fn kernel_route(metric: u32, gateway: &str) -> Route {
         Route::Kernel {
             metric,
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
-                via: Via::Gateway(Neighbor {
+                via: Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: iface_index(1),
                     onlink: false,
@@ -405,7 +421,7 @@ mod tests {
                 .map(|route| match route.kind {
                     FibRouteKind::Blackhole => "blackhole".to_string(),
                     _ => match route.nhs[0].via {
-                        Via::Gateway(neighbor) => neighbor.addr.to_string(),
+                        Via::Gateway(gateway) => gateway.addr.to_string(),
                         Via::Interface(_) => "interface".to_string(),
                     },
                 });

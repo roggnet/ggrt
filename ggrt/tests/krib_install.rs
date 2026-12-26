@@ -19,9 +19,9 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{ListRoutesRequest, RibType, Route, SessionConfig};
 use ggrt::krib::{
-    self, FibNextHop, FibRoute, FibRouteKind, InterfaceIndex, InterfaceInfo, KernelNextHop,
-    KernelRoute, KribChange, MemoryKernel, Neighbor, NextHop, ProtocolRoute, RouteInstall,
-    RouteProtocol, Via, Weight,
+    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo,
+    KernelNextHop, KernelNextHops, KernelRoute, KribChange, MemoryKernel, NextHop, ProtocolRoute,
+    RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::IpNetwork;
 use std::collections::{BTreeMap, HashMap};
@@ -69,14 +69,14 @@ fn installed(prefixes: &[&str], gateway: &str) -> HashMap<IpNetwork, KernelRoute
             let prefix: IpNetwork = prefix.parse().unwrap();
             let route = KernelRoute {
                 prefix,
-                nhs: vec![KernelNextHop {
-                    neighbor: Neighbor {
+                nhs: KernelNextHops::Inline(vec![KernelNextHop {
+                    gateway: Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex: lo_index(),
                         onlink: false,
                     },
                     weight: Weight::ONE,
-                }],
+                }]),
             };
             (prefix, route)
         })
@@ -208,14 +208,14 @@ async fn test_link_local_nh_follows_session_iface() {
         let prefix: IpNetwork = "2001:db9::/32".parse().unwrap();
         let route = KernelRoute {
             prefix,
-            nhs: vec![KernelNextHop {
-                neighbor: Neighbor {
+            nhs: KernelNextHops::Inline(vec![KernelNextHop {
+                gateway: Gateway {
                     addr: IpAddr::V6(link_local),
                     ifindex: InterfaceIndex::new(idx).unwrap(),
                     onlink: false,
                 },
                 weight: Weight::ONE,
-            }],
+            }]),
         };
         HashMap::from([(prefix, route)])
     };
@@ -273,7 +273,7 @@ fn other_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
         kind: FibRouteKind::Unicast,
         nhs: vec![FibNextHop {
             via: gateway.map_or(Via::Interface(lo_index()), |gateway| {
-                Via::Gateway(Neighbor {
+                Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: lo_index(),
                     onlink: false,
@@ -281,6 +281,7 @@ fn other_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
             }),
             weight: Weight::ONE,
         }],
+        nh_group: None,
     }
 }
 
@@ -335,14 +336,14 @@ async fn test_ibgp_next_hop_resolves_through_kernel_routes() {
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let route = KernelRoute {
             prefix,
-            nhs: vec![KernelNextHop {
-                neighbor: Neighbor {
+            nhs: KernelNextHops::Inline(vec![KernelNextHop {
+                gateway: Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: lo_index(),
                     onlink: false,
                 },
                 weight: Weight::ONE,
-            }],
+            }]),
         };
         HashMap::from([(prefix, route)])
     };
