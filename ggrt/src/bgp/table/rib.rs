@@ -179,6 +179,18 @@ fn best_changed(old: Option<&Arc<Path>>, new: Option<&Arc<Path>>) -> bool {
     }
 }
 
+/// What to do with a path on import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportDecision {
+    /// Put it in the Loc-RIB.
+    Accept { igp_metric: u32 },
+    /// Keep it out of the Loc-RIB.
+    Reject,
+    /// We don't know yet if it can be used. Until then, the path it replaces
+    /// stays in the Loc-RIB.
+    Wait,
+}
+
 /// The routes received with each next hop, per source. Only prefixes.
 pub type RoutesByNextHop = HashMap<(RouteSource, NextHopAddr), HashSet<RouteKey>>;
 
@@ -463,7 +475,7 @@ impl<A: PathIdAllocator> Rib<A> {
         routes: &mut Vec<PendingRoute>,
         limits: &HashMap<AfiSafi, usize>,
         check: impl FnOnce(&mut [PendingRoute]),
-        import: impl Fn(&RouteKey, &mut Path) -> Option<u32>,
+        import: impl Fn(&RouteKey, &mut Path) -> ImportDecision,
     ) -> (RouteDelta, HashSet<AfiSafi>) {
         let mut over_limit = HashSet::new();
         routes.retain(|route| match route {
@@ -500,7 +512,7 @@ impl<A: PathIdAllocator> Rib<A> {
         peer_ip: IpAddr,
         keys: Option<&[RouteKey]>,
         check: impl FnOnce(&mut [PendingRoute]),
-        import: impl Fn(&RouteKey, &mut Path) -> Option<u32>,
+        import: impl Fn(&RouteKey, &mut Path) -> ImportDecision,
     ) -> RouteDelta {
         let mut routes: Vec<PendingRoute> = match keys {
             Some(keys) => keys
@@ -540,13 +552,12 @@ impl<A: PathIdAllocator> Rib<A> {
     }
 
     /// Apply the peer's routes to the Loc-RIB in order, so a later route
-    /// for the same key wins. `import` returns a path's IGP metric, or None to
-    /// reject it.
+    /// for the same key wins.
     fn import(
         &mut self,
         peer_ip: IpAddr,
         routes: &[PendingRoute],
-        import: impl Fn(&RouteKey, &mut Path) -> Option<u32>,
+        import: impl Fn(&RouteKey, &mut Path) -> ImportDecision,
     ) -> RouteDelta {
         let affected: Vec<RouteKey> = routes
             .iter()
@@ -576,10 +587,14 @@ impl<A: PathIdAllocator> Rib<A> {
                     path: received,
                 }) => {
                     let mut path = (**received).clone();
-                    let Some(igp_metric) = import(key, &mut path) else {
-                        debug!(route_key = ?key, peer_ip = %peer_ip, "route rejected on import");
-                        self.remove_peer_path(key, peer_ip, received.remote_path_id);
-                        continue;
+                    let igp_metric = match import(key, &mut path) {
+                        ImportDecision::Accept { igp_metric } => igp_metric,
+                        ImportDecision::Reject => {
+                            debug!(route_key = ?key, peer_ip = %peer_ip, "route rejected on import");
+                            self.remove_peer_path(key, peer_ip, received.remote_path_id);
+                            continue;
+                        }
+                        ImportDecision::Wait => continue,
                     };
                     let path = Arc::new(path);
                     if self.upsert_path(key, AcceptedPath { path, igp_metric }) {
@@ -789,6 +804,8 @@ mod tests {
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    const ACCEPT: ImportDecision = ImportDecision::Accept { igp_metric: 0 };
+
     type PathIds = Vec<(RouteKey, Option<PathId>)>;
 
     fn test_peer_ip() -> IpAddr {
@@ -831,7 +848,10 @@ mod tests {
             &mut routes,
             &limits,
             |_| {},
-            |_, _| accept.then_some(0),
+            |_, _| match accept {
+                true => ACCEPT,
+                false => ImportDecision::Reject,
+            },
         );
         over_limit
     }
@@ -885,24 +905,27 @@ mod tests {
             &mut routes,
             &HashMap::new(),
             |_| {},
-            |_, _| Some(10),
+            |_, _| ImportDecision::Accept { igp_metric: 10 },
         );
         update(&mut rib, vec![announce(1, None)], true);
 
-        // (name, IGP metric of the peer's path, None if unusable, is it best,
-        // reported in changed and best_changed)
+        let accept = |igp_metric| ImportDecision::Accept { igp_metric };
+        // (name, decision for the peer's path, is it best, reported in changed
+        // and best_changed)
         let steps = [
-            ("metric changes, still best", Some(5), true, false),
-            ("same metric", Some(5), true, false),
-            ("metric is higher", Some(20), false, true),
-            ("metric changes, still not best", Some(30), false, false),
-            ("metric is lower", Some(5), true, true),
-            ("unusable", None, false, true),
-            ("still unusable", None, false, false),
-            ("usable", Some(5), true, true),
+            ("metric changes, still best", accept(5), true, false),
+            ("same metric", accept(5), true, false),
+            ("metric is higher", accept(20), false, true),
+            ("metric changes, still not best", accept(30), false, false),
+            ("metric is lower", accept(5), true, true),
+            ("rejected", ImportDecision::Reject, false, true),
+            ("still rejected", ImportDecision::Reject, false, false),
+            ("waits, not used before", ImportDecision::Wait, false, false),
+            ("accepted", accept(5), true, true),
+            ("waits, used before", ImportDecision::Wait, true, false),
         ];
-        for (name, igp_metric, is_best, reported) in steps {
-            let delta = rib.reimport(test_peer_ip(), Some(&[key(1)]), |_| {}, |_, _| igp_metric);
+        for (name, decision, is_best, reported) in steps {
+            let delta = rib.reimport(test_peer_ip(), Some(&[key(1)]), |_| {}, |_, _| decision);
             let loc = rib.loc();
             let best = loc.get_best_path(&key(1)).unwrap();
             assert_eq!(best.is_from_peer(test_peer_ip()), is_best, "{}", name);
@@ -1041,7 +1064,12 @@ mod tests {
             (
                 "reimport rejects",
                 |rib| {
-                    rib.reimport(test_peer_ip(), Some(&[key(1), key(3)]), |_| {}, |_, _| None);
+                    rib.reimport(
+                        test_peer_ip(),
+                        Some(&[key(1), key(3)]),
+                        |_| {},
+                        |_, _| ImportDecision::Reject,
+                    );
                 },
                 vec![(key(2), None)],
                 all.clone(),
@@ -1049,9 +1077,9 @@ mod tests {
             (
                 "reimport all rejects, then accepts",
                 |rib| {
-                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| None);
+                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| ImportDecision::Reject);
                     assert!(rib.loc().is_empty());
-                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| Some(0));
+                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| ACCEPT);
                 },
                 all.clone(),
                 all.clone(),

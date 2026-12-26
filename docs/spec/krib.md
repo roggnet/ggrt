@@ -625,8 +625,10 @@ BGP is a client of krib, like every protocol:
 
 - To krib: its best routes, one batch per Loc-RIB change. The send never
   blocks the server loop.
-- From krib: interfaces, by asking, a message when one changes, and whether
-  next hops can be reached. BGP never reads the kernel.
+- From krib: events. BGP subscribes to the next hops its peers use, and krib
+  sends the state of each one, and sends it again when it changes. krib also
+  sends the interfaces when one changes. BGP never reads the kernel.
+- When a session starts, BGP looks up its interface in krib.
 
 How a best path becomes a `ProtocolRoute`:
 
@@ -660,8 +662,8 @@ session's.
 
 The interface can change while the session stays up: someone moves our address
 from eth0 to eth1, or deletes eth0 and creates it again, which gives it a new
-index. When a link or address changes, BGP looks up the interface of each
-session again, and moves the peer's link-local next hops to the new one. While
+index. When a link or address changes, krib sends BGP all interfaces. BGP finds
+the one of each session again, and moves the peer's link-local next hops to the new one. While
 no interface matches, BGP keeps the old one.
 
 ### Next hop tracking
@@ -669,7 +671,7 @@ no interface matches, BGP keeps the old one.
 BGP must not use a path whose next hop can't be reached (RFC 4271
 Section 9.1.2). If two paths are otherwise equal, it prefers the one with
 the lower metric to its next hop (Section 9.1.2.2 (e)). krib knows whether a
-next hop can be reached and at what metric, so BGP asks krib about the next
+next hop can be reached and at what metric, so BGP subscribes to the next
 hop of every path it receives.
 
 ```rust
@@ -690,11 +692,11 @@ pub struct NextHopUpdate {
 
 pub enum KribEvent {
     NextHopUpdates(Vec<NextHopUpdate>),
-    InterfacesChanged,
+    InterfacesChanged(Vec<InterfaceInfo>),
 }
 
 impl KribClient {
-    pub async fn track_nhs(&self, nhs: Vec<NextHop>) -> Vec<NextHopState>;
+    pub fn track_nhs(&self, nhs: Vec<NextHop>);
     pub fn untrack_nhs(&self, nhs: Vec<NextHop>);
     pub fn watch(&self) -> mpsc::UnboundedReceiver<KribEvent>;
 }
@@ -702,8 +704,9 @@ impl KribClient {
 
 Say a peer sends `10.0.0.0/24` with next hop `10.255.0.1`:
 
-1. BGP hasn't seen `10.255.0.1` before, so it asks krib to track it. krib
-   answers `Unreachable`.
+1. BGP hasn't seen `10.255.0.1` before, so it subscribes to it with
+   `track_nhs`. BGP doesn't wait: it goes on with other work until krib sends
+   the first state. Here it is `Unreachable`.
 2. BGP keeps the path in the Adj-RIB-In, but not in the Loc-RIB. It isn't
    installed or sent to other peers.
 3. OSPF adds a route to `10.255.0.1`. krib sends BGP the new state:
@@ -717,9 +720,22 @@ Say a peer sends `10.0.0.0/24` with next hop `10.255.0.1`:
 If only the metric changes and the best path stays the same, we send peers
 nothing.
 
-krib also sends the state each time BGP starts to track a next hop. If an older
-state is still waiting to be read, the newer one comes after it, so BGP always
-ends up with the right one.
+BGP learns states only from these events. If several for a next hop are waiting
+to be read, the last one is right.
+
+In BGP, a next hop is in one of these states:
+
+| State | Next state | Paths with this next hop |
+|---|---|---|
+| `Pending`: krib hasn't sent a state yet | what krib sends, or `Unreachable` after 30 seconds | not used yet |
+| `Reachable` | what krib sends | used |
+| `Unreachable`, `Loop` | what krib sends | not used |
+
+While a next hop is `Pending`, the peer's old path stays in use. Say the peer
+moves `10.0.0.0/24` from `10.255.0.1` to `10.255.0.2`, which BGP hasn't seen
+before. BGP uses the path through `10.255.0.1` until krib sends the state. If it
+dropped the old path at once, peers would get a withdrawal, and right after it
+the same prefix again.
 
 krib decides the state like this:
 
@@ -795,7 +811,8 @@ So BGP keeps one of the two:
 - If one is already in use when the other arrives, the first one stays.
 - If both become usable at the same time, BGP drops the route with the lowest
   next hop. Here that is `10.2.0.0/16`, because `10.1.0.1` is lower than
-  `10.2.0.1`. `10.1.0.0/16` stays.
+  `10.2.0.1`. Then it subscribes to `10.2.0.1` again, so that krib sends
+  its state once more. It isn't in a loop anymore, so `10.1.0.0/16` stays.
 
 Why not drop both? Two routes like these are almost always a misconfiguration,
 but there are two reasons to keep one:

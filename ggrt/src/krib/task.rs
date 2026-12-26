@@ -105,8 +105,8 @@ impl<B: Kernel> KribTask<B> {
             KribOp::FibLookup(addr, reply) => {
                 let _ = reply.send(self.rib.kernel_lookup(addr));
             }
-            KribOp::TrackNextHops(nhs, reply) => {
-                let _ = reply.send(self.rib.track_nhs(&nhs));
+            KribOp::TrackNextHops(nhs) => {
+                self.rib.track_nhs(&nhs);
                 self.send_nh_changes();
             }
             KribOp::UntrackNextHops(nhs) => self.rib.untrack_nhs(&nhs),
@@ -171,7 +171,7 @@ impl<B: Kernel> KribTask<B> {
         }
         self.ifaces = ifaces;
         self.rib.set_up_ifaces(up_ifaces(&self.ifaces));
-        self.send_event(KribEvent::InterfacesChanged);
+        self.send_event(KribEvent::InterfacesChanged(self.ifaces.clone()));
         Ok(true)
     }
 
@@ -329,7 +329,8 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::{
         FibNextHop, FibRoute, FibRouteKind, KernelNextHop, KribChange, MemoryKernel, Neighbor,
-        NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteProtocol, Via, Weight,
+        NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteLookup, RouteProtocol, Via,
+        Weight,
     };
 
     fn net(s: &str) -> IpNetwork {
@@ -1201,29 +1202,32 @@ mod tests {
         let nh = NextHop::Recursive("10.255.0.1".parse().unwrap());
         let update = |state| KribEvent::NextHopUpdates(vec![NextHopUpdate { nh, state }]);
         let igp_route = other_route("10.255.0.0/16", 5, "192.0.2.9");
-        let track = || async { krib.track_nhs(vec![nh]).await.remove(0) };
+        let reachable = NextHopState::Reachable {
+            metric: 5,
+            lookups: vec![RouteLookup {
+                addr: "10.255.0.1".parse().unwrap(),
+                prefix: igp_route.prefix,
+                metric: 5,
+            }],
+        };
 
-        // Tracking sends the state too.
-        assert_eq!(track().await, NextHopState::Unreachable);
-        assert_eq!(
-            events_rx.recv().await,
-            Some(update(NextHopState::Unreachable))
-        );
-
+        // Tracking it again sends its state again.
+        for _ in 0..2 {
+            krib.track_nhs(vec![nh]);
+            assert_eq!(
+                events_rx.recv().await,
+                Some(update(NextHopState::Unreachable))
+            );
+        }
         kernel.add_other_route(igp_route.clone(), true);
-        let reachable = track().await;
-        assert!(matches!(
-            reachable,
-            NextHopState::Reachable { metric: 5, .. }
-        ));
+        assert_eq!(events_rx.recv().await, Some(update(reachable.clone())));
         kernel.delete_other_route(igp_route.prefix, igp_route.metric, true);
-        assert_eq!(track().await, NextHopState::Unreachable);
 
-        // It changes while untracked, with old states not read yet: the last
+        // It changes while untracked, with an old state not read yet: the last
         // one sent is right.
         krib.untrack_nhs(vec![nh]);
         kernel.add_other_route(igp_route, true);
-        assert_eq!(track().await, reachable);
+        krib.track_nhs(vec![nh]);
         krib.shutdown().await;
         let mut last = None;
         while let Some(event) = events_rx.recv().await {

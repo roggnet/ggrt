@@ -63,7 +63,7 @@ use crate::net::{create_tcp_listener, IpNetwork};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
-use krib::Krib;
+use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
 use std::collections::{HashMap, HashSet};
@@ -827,6 +827,7 @@ impl BgpServer {
         metrics_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            let pending_nh_deadline = self.krib.pending_nh_deadline();
             tokio::select! {
                 // Handle incoming BGP connections
                 Ok((stream, _)) = listener.accept() => {
@@ -855,6 +856,8 @@ impl BgpServer {
                 Some(event) = self.krib.events_rx.recv() => {
                     self.handle_krib_event(event).await;
                 }
+
+                now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now).await,
 
                 _ = metrics_interval.tick() => {
                     let snapshot = self.collect_metrics_snapshot();

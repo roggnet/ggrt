@@ -24,12 +24,12 @@ use std::sync::Arc;
 use tracing::info;
 
 use super::kernel::FibRoute;
-use super::resolve::{split_weights, Neighbors, ResolvedNextHop, Resolver};
+use super::resolve::{split_weights, Neighbors, Resolver};
 use super::table_nh::NextHopTable;
 use super::table_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
-    InterfaceIndex, KernelNextHop, KernelRoute, NextHop, NextHopState, NextHopUpdate,
-    ProtocolRoute, RouteProtocol, Weight,
+    InterfaceIndex, KernelNextHop, KernelRoute, NextHop, NextHopUpdate, ProtocolRoute,
+    RouteProtocol, Weight,
 };
 use crate::net::IpNetwork;
 
@@ -211,18 +211,12 @@ impl Rib {
         }
     }
 
-    /// Starts to track next hops, and returns the current state of each.
-    pub fn track_nhs(&mut self, nhs: &[NextHop]) -> Vec<NextHopState> {
+    /// Starts to track next hops.
+    pub fn track_nhs(&mut self, nhs: &[NextHop]) {
         for nh in nhs {
             self.next_hops.track(*nh);
         }
         self.resolve_next_hops();
-        nhs.iter()
-            .map(|nh| {
-                let result = self.next_hops.result(nh);
-                result.map_or(NextHopState::Unreachable, ResolvedNextHop::state)
-            })
-            .collect()
     }
 
     pub fn untrack_nhs(&mut self, nhs: &[NextHop]) {
@@ -516,6 +510,7 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::{fib_route, FibNextHop, FibRouteKind, KernelError, Neighbor, Via};
+    use crate::krib::NextHopState;
     use crate::net::prefix::Prefix;
     use crate::net::Ipv4Net;
     use rand::rngs::StdRng;
@@ -1177,7 +1172,8 @@ mod tests {
                     if tracked.remove(&nh).is_some() {
                         rib.untrack_nhs(&[nh]);
                     } else {
-                        tracked.insert(nh, rib.track_nhs(&[nh]).remove(0));
+                        rib.track_nhs(&[nh]);
+                        tracked.insert(nh, NextHopState::Unreachable);
                     }
                 }
                 0..=3 => {

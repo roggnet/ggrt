@@ -145,9 +145,8 @@ pub enum KribEvent {
     /// next hop, and each time its state changes. If there are several updates
     /// for the same next hop, the last one is the current state.
     NextHopUpdates(Vec<NextHopUpdate>),
-    /// A link or address changed. Look up an interface again to get what is
-    /// new.
-    InterfacesChanged,
+    /// A link or address changed. Has every interface.
+    InterfacesChanged(Vec<InterfaceInfo>),
 }
 
 /// The state of a tracked next hop.
@@ -240,8 +239,8 @@ pub enum KribOp {
     InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
-    /// Tracks next hops. The answer has their states, in order.
-    TrackNextHops(Vec<NextHop>, oneshot::Sender<Vec<NextHopState>>),
+    /// Tracks next hops, and sends their states as an event.
+    TrackNextHops(Vec<NextHop>),
     UntrackNextHops(Vec<NextHop>),
     /// Send events to this channel.
     Watch(mpsc::UnboundedSender<KribEvent>),
@@ -337,15 +336,10 @@ impl KribClient {
         self.route_install.metric()
     }
 
-    /// Tracks next hops, and returns their states, in order. All unreachable
-    /// if krib has stopped.
-    pub async fn track_nhs(&self, nhs: Vec<NextHop>) -> Vec<NextHopState> {
-        let count = nhs.len();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let _ = self.tx.send(KribOp::TrackNextHops(nhs, reply_tx));
-        reply_rx
-            .await
-            .unwrap_or_else(|_| vec![NextHopState::Unreachable; count])
+    /// Tracks next hops. Their states come as an event, also of those that
+    /// are already tracked.
+    pub fn track_nhs(&self, nhs: Vec<NextHop>) {
+        let _ = self.tx.send(KribOp::TrackNextHops(nhs));
     }
 
     pub fn untrack_nhs(&self, nhs: Vec<NextHop>) {

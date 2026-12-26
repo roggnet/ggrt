@@ -35,14 +35,14 @@ struct NextHopEntry {
     result: Option<ResolvedNextHop>,
     /// Groups that have it.
     groups: HashSet<Arc<NextHopGroup>>,
-    /// A protocol wants to know when it resolves differently.
-    tracked: bool,
 }
 
 /// The next hops of every group in use, and those a protocol tracks.
 #[derive(Default)]
 pub struct NextHopTable {
     nhs: HashMap<NextHop, NextHopEntry>,
+    /// Next hops whose state a protocol wants to know.
+    tracked: HashSet<NextHop>,
     /// Addresses of direct and recursive next hops, to find those inside a
     /// prefix.
     ipv4: PrefixTrie<Ipv4Net, ()>,
@@ -67,17 +67,16 @@ impl NextHopTable {
     /// Tracks a next hop, and tells the protocol its state. A new one has to
     /// be resolved.
     pub fn track(&mut self, nh: NextHop) {
-        self.get_or_insert(nh).tracked = true;
+        self.get_or_insert(nh);
+        self.tracked.insert(nh);
         self.changed.insert(nh);
     }
 
     /// No protocol tracks `nh` anymore. Removes it if no group has it.
     pub fn untrack(&mut self, nh: &NextHop) {
-        if let Some(resolved) = self.nhs.get_mut(nh) {
-            resolved.tracked = false;
-            self.changed.remove(nh);
-            self.remove_if_unused(nh);
-        }
+        self.tracked.remove(nh);
+        self.changed.remove(nh);
+        self.remove_if_unused(nh);
     }
 
     fn get_or_insert(&mut self, nh: NextHop) -> &mut NextHopEntry {
@@ -110,7 +109,7 @@ impl NextHopTable {
         let unused = self
             .nhs
             .get(nh)
-            .is_some_and(|resolved| resolved.groups.is_empty() && !resolved.tracked);
+            .is_some_and(|entry| entry.groups.is_empty() && !self.tracked.contains(nh));
         if !unused {
             return;
         }
@@ -190,7 +189,7 @@ impl NextHopTable {
         }
         let before = resolved.result.replace(result.clone())?;
         debug!(?nh, ?before, after = ?result, "next hop resolves differently");
-        if resolved.tracked && before.state() != result.state() {
+        if self.tracked.contains(nh) && before.state() != result.state() {
             self.changed.insert(*nh);
         }
         Some(before)
@@ -228,7 +227,7 @@ impl NextHopTable {
         let mut expected: HashMap<NextHop, HashSet<Arc<NextHopGroup>>> = HashMap::new();
         let mut link_local: HashMap<InterfaceIndex, HashSet<NextHop>> = HashMap::new();
         let mut hosts = HashSet::new();
-        for (nh, _) in self.nhs.iter().filter(|(_, resolved)| resolved.tracked) {
+        for nh in &self.tracked {
             expected.entry(*nh).or_default();
         }
         for group in groups {

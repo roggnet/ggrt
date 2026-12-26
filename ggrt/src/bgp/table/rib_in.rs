@@ -78,7 +78,7 @@ impl<'a> AdjRibIn<'a> {
 #[cfg(test)]
 mod tests {
     use crate::bgp::peer::PendingRoute;
-    use crate::bgp::table::{Rib, RouteKey, RoutePath};
+    use crate::bgp::table::{ImportDecision, Rib, RouteKey, RoutePath};
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::bgpls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
@@ -184,7 +184,7 @@ mod tests {
                     &mut routes,
                     &HashMap::new(),
                     |_| {},
-                    |_, _| None,
+                    |_, _| ImportDecision::Reject,
                 );
             }
             let adj_rib_in = rib.adj_in(peer(1));
@@ -238,7 +238,7 @@ mod tests {
             &mut routes,
             &HashMap::new(),
             |_| {},
-            |_, _| Some(0),
+            |_, _| ImportDecision::Accept { igp_metric: 0 },
         );
 
         let adj_rib_in = rib.adj_in(peer(1));

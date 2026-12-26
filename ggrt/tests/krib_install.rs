@@ -525,6 +525,34 @@ async fn test_best_path_follows_nh_state() {
     assert!(kernel.routes().is_empty(), "blackhole next hop installed");
 }
 
+/// A peer moves a route to a next hop we haven't seen: other peers get the new
+/// path, without a withdrawal first.
+#[tokio::test]
+async fn test_new_nh_does_not_withdraw_route() {
+    let kernel = kernel_with_lo();
+    kernel.add_other_route(other_route("10.255.0.0/16", Some("127.0.0.9")), false);
+    let peers = [("127.0.0.2", 65001), ("127.0.0.4", 65004)];
+    let (server, mut sessions) = setup_peers(&kernel, &peers).await;
+    for (nh, origin) in [
+        ("10.255.0.1", 65010),
+        ("10.255.0.2", 65011),
+        ("10.255.0.3", 65012),
+    ] {
+        let as_path = vec![origin];
+        announce(&mut sessions[0], &[24, 10, 0, 0], nh, as_path, Some(100)).await;
+        // An End-of-RIB has no routes.
+        let update = loop {
+            let update = sessions[1].read_update().await;
+            if !update.nlri_list().is_empty() || !update.withdrawn_routes().is_empty() {
+                break update;
+            }
+        };
+        assert!(update.withdrawn_routes().is_empty(), "{}", nh);
+        let expected = Some(u32::from(origin));
+        poll_best(&server, "127.0.0.4", "10.0.0.0/24", expected, nh).await;
+    }
+}
+
 /// Announces 10.0.0.0/24 and 2001:db9::/32 with these next hops.
 async fn announce_both(peer: &mut FakePeer, ipv4_nh: &str, ipv6_nh: &str) {
     let ipv4 = attr_next_hop(ipv4_nh.parse().unwrap());

@@ -455,6 +455,13 @@ mod tests {
         rib
     }
 
+    /// What a protocol that tracks `nh` is told.
+    fn state(rib: &mut Rib, nh: NextHop) -> NextHopState {
+        rib.track_nhs(&[nh]);
+        let mut changed = rib.take_changed_nhs().into_iter();
+        changed.find(|update| update.nh == nh).unwrap().state
+    }
+
     /// The gateway and interface of each kernel next hop of the selected
     /// route for `prefix`.
     fn resolved(rib: &mut Rib, prefix: &str) -> Vec<(String, u32)> {
@@ -707,7 +714,7 @@ mod tests {
             ),
         ];
         for (name, nh, expected) in cases {
-            assert_eq!(rib.track_nhs(&[nh]), vec![expected], "{}", name);
+            assert_eq!(state(&mut rib, nh), expected, "{}", name);
         }
     }
 
@@ -737,7 +744,7 @@ mod tests {
         // The last lookup is the kernel's route. (lookups, reachable)
         for (lookups, reachable) in [(MAX_LOOKUPS, true), (MAX_LOOKUPS + 1, false)] {
             let index = length + 1 - lookups as u32;
-            let state = rib.track_nhs(&[recursive(&addr(index, 1))]).remove(0);
+            let state = state(&mut rib, recursive(&addr(index, 1)));
             let is_reachable = matches!(state, NextHopState::Reachable { .. });
             assert_eq!(is_reachable, reachable, "{} lookups", lookups);
         }

@@ -129,7 +129,9 @@ routes costs only as much as that peer's table.
 3. A's import policy accepts, changes or rejects it.
 4. With `service krib`, we check that its next hop can be reached. If it
    can't, the path stays in the Adj-RIB-In and isn't used. When the next hop
-   becomes reachable, the path moves on to step 5.
+   becomes reachable, the path moves on to step 5. We don't wait for krib to
+   send the state of a new next hop: until it does, the peer's old path stays
+   in use.
 5. It goes into the Loc-RIB, and the route's paths are ranked again.
 6. If the best path changed, each other peer's export policy decides what
    to send it. Its Adj-RIB-Out records what was sent, so we know what to
@@ -438,9 +440,9 @@ protocol. Nothing else talks to the kernel.
 ```
 
 - **Interfaces** are always on. krib follows links and addresses from
-  kernel events. BGP asks krib for an interface when it needs one, and
-  keeps no copy of its own. When a link or address changes, BGP checks
-  which interface each session is on again.
+  kernel events. BGP looks up a session's interface in krib when the
+  session starts. With `service krib`, krib also sends BGP the interfaces
+  when a link or address changes, and BGP finds each session's again.
 - **Installs** are on with a `service krib { }` block. BGP's best route
   for each prefix goes into the kernel as a plain route.
 - **Next hops.** A next hop from a `multihop false` peer must be on a
@@ -448,10 +450,10 @@ protocol. Nothing else talks to the kernel.
   eBGP) is looked up in the kernel's routes and ours, and we install the
   gateway we find, never through the default route. If the route to a
   next hop changes, we rewrite our routes through it to match.
-- **Next hop tracking.** BGP asks krib about the next hop of every path it
-  receives: can it be reached, and at what metric? krib tells BGP when the
-  answer changes. BGP then picks the best path again for each prefix with
-  that next hop, and updates krib and its peers.
+- **Next hop tracking.** BGP subscribes to the next hop of every path it
+  receives. krib sends whether it can be reached and at what metric, and
+  sends it again when that changes. BGP then picks the best path again for
+  each prefix with that next hop, and updates krib and its peers.
 - **Our routes in the kernel** all use protocol 210 and one metric (20 by
   default, configurable), in the main table. The metric is ours: we may
   replace or delete any route at it. We never change routes at other

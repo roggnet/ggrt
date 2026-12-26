@@ -25,7 +25,7 @@ use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::Interned;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
-    filter_and_mark_llgr_stale, Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF,
+    filter_and_mark_llgr_stale, ImportDecision, Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::community;
@@ -899,9 +899,7 @@ impl BgpServer {
         // adj-rib-in nor count toward max-prefix
         checks.withdraw_invalid(&mut routes);
 
-        let (delta, over_limit) = self
-            .import_update(peer_ip, &mut routes, &checks, &max_prefix)
-            .await;
+        let (delta, over_limit) = self.import_update(peer_ip, &mut routes, &checks, &max_prefix);
         if self
             .enforce_max_prefix(peer_ip, &over_limit, &max_prefix)
             .await
@@ -969,7 +967,7 @@ impl BgpServer {
     /// "unprocessed"), scrub eBGP attributes, then apply import policy and
     /// the next hop check. Routes that are rejected stay in adj-rib-in only.
     /// Returns the delta and the families over their limit.
-    async fn import_update(
+    fn import_update(
         &mut self,
         peer_ip: IpAddr,
         routes: &mut Vec<PendingRoute>,
@@ -980,7 +978,7 @@ impl BgpServer {
             .iter()
             .map(|(family, setting)| (*family, setting.limit as usize))
             .collect();
-        self.track_announced(peer_ip, routes).await;
+        self.track_announced(peer_ip, routes);
         let Some(peer) = self.peers.get(&peer_ip) else {
             return (RouteDelta::new(), HashSet::new());
         };
@@ -995,9 +993,9 @@ impl BgpServer {
             |routes| checks.scrub(routes),
             |route_key, path| {
                 if !apply_import(vrp_table, local_asn, &peer.import_policies, route_key, path) {
-                    return None;
+                    return ImportDecision::Reject;
                 }
-                krib.igp_metric(iface, route_key, path)
+                krib.import_decision(iface, route_key, path)
             },
         )
     }
@@ -1067,14 +1065,13 @@ impl BgpServer {
             },
             |route_key, path| {
                 if !apply_import(vrp_table, local_asn, import_policies, route_key, path) {
-                    return None;
+                    return ImportDecision::Reject;
                 }
-                let igp_metric = krib.igp_metric(iface, route_key, path)?;
                 let in_llgr = path.stale && llgr_families.contains(&route_key.afi_safi());
                 if in_llgr && !filter_and_mark_llgr_stale(path) {
-                    return None;
+                    return ImportDecision::Reject;
                 }
-                Some(igp_metric)
+                krib.import_decision(iface, route_key, path)
             },
         )
     }

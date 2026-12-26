@@ -114,6 +114,7 @@ mod tests {
     use super::*;
     use crate::bgp::peer::PendingRoute;
     use crate::bgp::table::path_id::PathIdAllocator;
+    use crate::bgp::table::ImportDecision;
     use crate::bgp::table::{PathAttrs, Rib, RouteDelta, RoutePath, RouteSource};
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::bgpls_nlri::LsNlri;
@@ -126,6 +127,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use thin_vec::{thin_vec, ThinVec};
 
+    const ACCEPT: ImportDecision = ImportDecision::Accept { igp_metric: 0 };
+
     impl<A: PathIdAllocator> Rib<A> {
         /// Announce `path` from its peer, accepted by import policy. Returns
         /// false if the Loc-RIB rejected it.
@@ -135,7 +138,7 @@ mod tests {
                 key: key.clone(),
                 path,
             })];
-            let delta = self.apply_peer_update(peer_ip, &routes, |_, _| Some(0));
+            let delta = self.apply_peer_update(peer_ip, &routes, |_, _| ACCEPT);
             delta.changed.contains(&key)
         }
 
@@ -143,7 +146,7 @@ mod tests {
             &mut self,
             peer_ip: IpAddr,
             routes: &[PendingRoute],
-            import: impl Fn(&RouteKey, &mut Path) -> Option<u32>,
+            import: impl Fn(&RouteKey, &mut Path) -> ImportDecision,
         ) -> RouteDelta {
             let mut routes = routes.to_vec();
             self.apply_update(peer_ip, &mut routes, &HashMap::new(), |_| {}, import)
@@ -832,7 +835,7 @@ mod tests {
                 key: RouteKey::Prefix(prefix),
                 path: worse_path,
             })],
-            |_, _| Some(0),
+            |_, _| ACCEPT,
         );
 
         // Best didn't change (peer1's path is still best)
@@ -871,7 +874,7 @@ mod tests {
                 key: RouteKey::Prefix(prefix),
                 path: path_high,
             })],
-            |_prefix, _path| Some(0),
+            |_prefix, _path| ACCEPT,
         );
         assert!(
             delta1.best_changed.contains(&RouteKey::Prefix(prefix)),
@@ -889,7 +892,7 @@ mod tests {
                 key: RouteKey::Prefix(prefix),
                 path: path_low,
             })],
-            |_prefix, _path| Some(0),
+            |_prefix, _path| ACCEPT,
         );
         assert!(
             delta2.best_changed.contains(&RouteKey::Prefix(prefix)),
@@ -924,7 +927,7 @@ mod tests {
             PendingRoute::Withdraw((RouteKey::Prefix(prefix), remote_path_id)),
         ];
 
-        loc_rib.apply_peer_update(peer_ip, &routes, |_, _| Some(0));
+        loc_rib.apply_peer_update(peer_ip, &routes, |_, _| ACCEPT);
 
         assert!(
             loc_rib
@@ -1015,7 +1018,7 @@ mod tests {
         );
 
         let withdraw = [PendingRoute::Withdraw((key.clone(), None))];
-        let delta = loc_rib.apply_peer_update(test_peer_ip(), &withdraw, |_, _| Some(0));
+        let delta = loc_rib.apply_peer_update(test_peer_ip(), &withdraw, |_, _| ACCEPT);
         assert!(delta.best_changed.contains(&key));
         assert_eq!(
             loc_rib
@@ -1119,7 +1122,7 @@ mod tests {
             key: key.clone(),
             path,
         })];
-        let delta = loc_rib.apply_peer_update(test_peer_ip(), &routes, |_key, _path| Some(0));
+        let delta = loc_rib.apply_peer_update(test_peer_ip(), &routes, |_key, _path| ACCEPT);
 
         assert!(loc_rib.loc().get_best_path(&key).is_some());
         assert!(delta.best_changed.contains(&key));
@@ -1137,12 +1140,12 @@ mod tests {
             key: key.clone(),
             path,
         })];
-        loc_rib.apply_peer_update(test_peer_ip(), &routes, |_key, _path| Some(0));
+        loc_rib.apply_peer_update(test_peer_ip(), &routes, |_key, _path| ACCEPT);
         assert!(loc_rib.loc().get_best_path(&key).is_some());
 
         // Withdraw
         let routes = vec![PendingRoute::Withdraw((key.clone(), None))];
-        let delta = loc_rib.apply_peer_update(test_peer_ip(), &routes, |_key, _path| Some(0));
+        let delta = loc_rib.apply_peer_update(test_peer_ip(), &routes, |_key, _path| ACCEPT);
 
         assert!(loc_rib.loc().get_best_path(&key).is_none());
         assert!(delta.best_changed.contains(&key));
