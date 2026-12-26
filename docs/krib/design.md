@@ -203,14 +203,11 @@ Ours has then changed too, so routes with a next hop inside it may need the
 same:
 
 ```
-while a prefix is in to_resolve:
-  take it
-  for each next hop inside it:
-    resolve the next hop again
-    if the result is the same: nothing to do
-    else:
-      add the routes that use it to to_resolve
-      if its gateways changed: mark the groups that have it as changed
+nhs = the next hops inside the prefixes in to_resolve
+if any of them resolves differently now: nhs = all next hops
+for each next hop in nhs:
+  resolve it again
+  if its gateways changed: mark the groups that have it as changed
 ```
 
 The table can have a million routes, so we don't search all of it on every

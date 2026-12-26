@@ -207,7 +207,6 @@ impl NextHopTable {
             .collect()
     }
 
-    #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = &NextHop> {
         self.nhs.keys()
     }

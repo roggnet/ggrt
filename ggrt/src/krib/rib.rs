@@ -203,24 +203,28 @@ impl Rib {
     pub fn resolve_next_hops(&mut self) {
         // The routes don't change in here, so its answers stay right.
         let mut resolver = Resolver::new(&self.routes, &self.up_ifaces);
-        while self.needs_resolving() {
-            let mut nhs = self.next_hops.take_to_resolve();
-            for prefix in mem::take(&mut self.to_resolve) {
-                nhs.extend(self.next_hops.inside(&prefix));
-            }
-            for nh in nhs {
-                let resolved = resolver.resolve(nh);
-                let Some(before) = self.next_hops.set_resolved(&nh, resolved) else {
-                    // The same, or new: a new one's routes are new too, so
-                    // already in both sets.
-                    continue;
-                };
-                let gateways_changed = before.gateways() != resolved.gateways();
+        let mut nhs = self.next_hops.take_to_resolve();
+        for prefix in mem::take(&mut self.to_resolve) {
+            nhs.extend(self.next_hops.inside(&prefix));
+        }
+        // If one changes, others may be reached through a route with it. There
+        // are far fewer next hops than routes, so we resolve them all.
+        if nhs.iter().any(|nh| {
+            let before = self.next_hops.resolved(nh);
+            before.is_some_and(|before| before != resolver.resolve(*nh))
+        }) {
+            nhs = self.next_hops.iter().copied().collect();
+        }
+        for nh in nhs {
+            let resolved = resolver.resolve(nh);
+            let Some(before) = self.next_hops.set_resolved(&nh, resolved) else {
+                // The same, or new: a new one's routes are new too, so their
+                // groups have to be written already.
+                continue;
+            };
+            if before.gateways() != resolved.gateways() {
                 for group in self.next_hops.groups(&nh) {
-                    self.to_resolve.extend(self.groups.routes(group));
-                    if gateways_changed {
-                        self.groups.set_changed(group);
-                    }
+                    self.groups.set_changed(group);
                 }
             }
         }
